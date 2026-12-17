@@ -10759,6 +10759,58 @@ async function threadsApi(pathname, params = {}, accessToken = "", options = {})
   return body;
 }
 
+function xJsonObject(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+async function readXJson(response) {
+  try {
+    return xJsonObject(await response.json());
+  } catch {
+    return null;
+  }
+}
+
+function xProviderMessage(body, status, fallback = "") {
+  const source = xJsonObject(body) || {};
+  const description = typeof source.error_description === "string" ? source.error_description : "";
+  const error = typeof source.error === "string" ? source.error : "";
+  const first = Array.isArray(source.errors) ? source.errors.find(item => xJsonObject(item)) : null;
+  const detail = [first?.detail, first?.message, first?.title, source.detail, source.title]
+    .find(item => typeof item === "string" && item.trim()) || "";
+  const message = String(description || detail || error || fallback || `X API ${status}`).replace(/\s+/g, " ").trim();
+  return message.slice(0, 300) || `X API ${status}`;
+}
+
+function xTokenRejected(token, response) {
+  if (!response?.ok || !token) return true;
+  if (typeof token.error === "string" && token.error) return true;
+  if (token.error && typeof token.error === "object") return true;
+  return Array.isArray(token.errors) && token.errors.length > 0;
+}
+
+function xAccessTokenExpiresAt(expiresIn, now = Date.now()) {
+  const seconds = Number(expiresIn);
+  // X documents expires_in in seconds. User access tokens last about two hours.
+  // Reject missing, zero, and millisecond-sized values so a bad field cannot be stored as a decades-long expiry.
+  const maxSeconds = 24 * 60 * 60;
+  if (!Number.isFinite(seconds) || seconds <= 0 || seconds > maxSeconds) return "";
+  return new Date(now + Math.round(seconds) * 1000).toISOString();
+}
+
+function xGrantedScopes(scope, fallback = []) {
+  const raw = typeof scope === "string" ? scope : Array.isArray(scope) ? scope.join(" ") : "";
+  const granted = raw.split(/[\s,]+/).map(item => item.trim()).filter(Boolean);
+  if (granted.length) return granted;
+  const fallbackRaw = Array.isArray(fallback) ? fallback.join(" ") : String(fallback || "");
+  return fallbackRaw.split(/[\s,]+/).map(item => item.trim()).filter(Boolean);
+}
+
+function xTokenRefreshSkewMs() {
+  const leadMinutes = Math.min(tokenRefreshLeadMinutes, tokenRefreshLeadByPlatformMinutes.x || 15);
+  return leadMinutes * 60 * 1000;
+}
+
 async function xApi(pathname, params = {}, accessToken = "", options = {}) {
   const url = new URL(`https://api.x.com/2${pathname}`);
   const method = options.method || "GET";
@@ -10773,10 +10825,9 @@ async function xApi(pathname, params = {}, accessToken = "", options = {}) {
     },
     body: method === "POST" ? JSON.stringify(params) : undefined
   });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok || body.error || body.errors?.length) {
-    const message = body.error_description || body.error || body.errors?.[0]?.detail || body.errors?.[0]?.title || `X API ${response.status}`;
-    throw new Error(message);
+  const body = await readXJson(response);
+  if (xTokenRejected(body, response)) {
+    throw new Error(xProviderMessage(body, response.status, response.ok ? "X returned an unusable response." : `X API ${response.status}`));
   }
   return body;
 }
@@ -12212,13 +12263,14 @@ async function exchangeInstagramCode(code, redirectUri = instagramRedirectUri())
   };
 }
 
-async function exchangeXCode(code, verifier) {
+async function exchangeXCode(code, verifier, requestedScopes = xScopes) {
   if (!xClientId) throw new Error("X_CLIENT_ID is required for token exchange.");
+  if (!verifier) throw new Error("X PKCE verifier is missing. Start the connection again.");
   const payload = new URLSearchParams({
     grant_type: "authorization_code",
     client_id: xClientId,
     redirect_uri: xRedirectUri(),
-    code,
+    code: cleanOAuthCode(code),
     code_verifier: verifier
   });
   const headers = { "Content-Type": "application/x-www-form-urlencoded" };
@@ -12230,16 +12282,33 @@ async function exchangeXCode(code, verifier) {
     headers,
     body: payload.toString()
   });
-  const token = await response.json().catch(() => ({}));
-  if (!response.ok || token.error) throw new Error(token.error_description || token.error || `X token exchange ${response.status}`);
-  const user = await xApi("/users/me", { "user.fields": "id,name,username,verified,profile_image_url" }, token.access_token);
+  const token = await readXJson(response);
+  if (xTokenRejected(token, response)) {
+    throw new Error(xProviderMessage(token, response.status, token ? `X token exchange ${response.status}` : "X token exchange returned an unusable response."));
+  }
+  if (typeof token.access_token !== "string" || !token.access_token) {
+    throw new Error("X token exchange returned no access token.");
+  }
+  const expiresAt = xAccessTokenExpiresAt(token.expires_in);
+  if (!expiresAt) throw new Error("X token exchange returned an unusable expiry.");
+  let user;
+  try {
+    user = await xApi("/users/me", { "user.fields": "id,name,username,verified,profile_image_url" }, token.access_token);
+  } catch (error) {
+    if (error.message === "X returned an unusable response.") {
+      throw new Error("X /users/me did not return a provider account id.");
+    }
+    throw error;
+  }
+  const profile = user?.data && typeof user.data === "object" ? user.data : null;
+  if (!profile?.id) throw new Error("X /users/me did not return a provider account id.");
   return {
     accessToken: token.access_token,
-    refreshToken: token.refresh_token || "",
-    tokenType: token.token_type || "bearer",
-    expiresIn: token.expires_in || null,
-    scope: token.scope || xScopes.join(" "),
-    user: user.data || null
+    refreshToken: typeof token.refresh_token === "string" ? token.refresh_token : "",
+    tokenType: typeof token.token_type === "string" && token.token_type ? token.token_type : "bearer",
+    expiresAt,
+    scope: xGrantedScopes(token.scope, requestedScopes).join(" "),
+    user: profile
   };
 }
 
@@ -12907,6 +12976,7 @@ async function refreshXAccount(model, account, user = null) {
   if (!account) throw new Error("No X account is stored.");
   const refreshToken = refreshTokenForXAccount(account);
   if (!refreshToken) throw new Error("X refresh token is missing. Reconnect X OAuth.");
+  if (!xClientId) throw new Error("X_CLIENT_ID is not configured.");
   const payload = new URLSearchParams({
     grant_type: "refresh_token",
     refresh_token: refreshToken,
@@ -12921,21 +12991,68 @@ async function refreshXAccount(model, account, user = null) {
     headers,
     body: payload.toString()
   });
-  const token = await response.json().catch(() => ({}));
-  if (!response.ok || token.error) {
-    throw new Error(token.error_description || token.error || `X token refresh ${response.status}`);
+  const token = await readXJson(response);
+  if (xTokenRejected(token, response)) {
+    throw new Error(xProviderMessage(token, response.status, token ? `X token refresh ${response.status}` : "X token refresh returned an unusable response."));
   }
-  account.credential = encryptedToken(token.access_token);
-  account.credentialUpdatedAt = new Date().toISOString();
-  if (token.refresh_token) account.refreshCredential = encryptedToken(token.refresh_token);
-  account.tokenType = token.token_type || account.tokenType || "bearer";
-  account.tokenExpiresAt = token.expires_in ? new Date(Date.now() + token.expires_in * 1000).toISOString() : null;
-  account.scopes = String(token.scope || account.scopes?.join(" ") || "").split(/\s+/).filter(Boolean);
+  if (typeof token.access_token !== "string" || !token.access_token) {
+    throw new Error("X token refresh returned no access token.");
+  }
+  const expiresAt = xAccessTokenExpiresAt(token.expires_in);
+  if (!expiresAt) throw new Error("X token refresh returned an unusable expiry.");
+  const storedAccess = encryptedToken(token.access_token);
+  if (!storedAccess) throw new Error("X token refresh could not be stored.");
+  const nextRefresh = typeof token.refresh_token === "string" && token.refresh_token ? token.refresh_token : "";
+  const storedRefresh = nextRefresh ? encryptedToken(nextRefresh) : null;
+  if (nextRefresh && !storedRefresh) throw new Error("X token refresh could not store the new refresh token.");
+  const previous = {
+    credential: account.credential,
+    credentialUpdatedAt: account.credentialUpdatedAt,
+    refreshCredential: account.refreshCredential,
+    tokenType: account.tokenType,
+    tokenExpiresAt: account.tokenExpiresAt,
+    scopes: account.scopes,
+    status: account.status,
+    connectedAt: account.connectedAt,
+    connectionEvidence: account.connectionEvidence,
+    needsReconnect: account.needsReconnect,
+    lastTokenError: account.lastTokenError,
+    refreshError: account.refreshError,
+    tokenValid: account.tokenValid
+  };
+  const updatedAt = new Date().toISOString();
+  account.credential = storedAccess;
+  account.credentialUpdatedAt = updatedAt;
+  if (storedRefresh) account.refreshCredential = storedRefresh;
+  account.tokenType = typeof token.token_type === "string" && token.token_type ? token.token_type : account.tokenType || "bearer";
+  account.tokenExpiresAt = expiresAt;
+  account.scopes = xGrantedScopes(token.scope, account.scopes);
   account.status = "connected";
-  account.connectedAt = account.connectedAt || new Date().toISOString();
+  account.connectedAt = account.connectedAt || updatedAt;
   account.connectionEvidence = "X access token refreshed server-side.";
   clearProviderTokenErrors(account);
-  await saveModelForUser(model, user);
+  try {
+    await saveModelForUser(model, user);
+  } catch (error) {
+    account.credential = previous.credential;
+    account.credentialUpdatedAt = previous.credentialUpdatedAt;
+    account.refreshCredential = previous.refreshCredential;
+    account.tokenType = previous.tokenType;
+    account.tokenExpiresAt = previous.tokenExpiresAt;
+    account.scopes = previous.scopes;
+    account.status = previous.status;
+    account.connectedAt = previous.connectedAt;
+    account.connectionEvidence = previous.connectionEvidence;
+    if (previous.needsReconnect) account.needsReconnect = previous.needsReconnect;
+    else delete account.needsReconnect;
+    if (previous.lastTokenError) account.lastTokenError = previous.lastTokenError;
+    else delete account.lastTokenError;
+    if (previous.refreshError) account.refreshError = previous.refreshError;
+    else delete account.refreshError;
+    if (previous.tokenValid === false) account.tokenValid = false;
+    else delete account.tokenValid;
+    throw error;
+  }
   return account;
 }
 
@@ -13061,8 +13178,9 @@ async function verifyXAccount(model, account, user = null) {
     return account;
   }
   const userBody = await xApi("/users/me", { "user.fields": "id,name,username,verified,profile_image_url" }, accessToken);
-  const profile = userBody?.data || null;
-  if (profile?.id) account.providerAccountId = profile.id;
+  const profile = userBody?.data && typeof userBody.data === "object" ? userBody.data : null;
+  if (!profile?.id) throw new Error("X /users/me did not return a provider account id.");
+  account.providerAccountId = String(profile.id);
   if (profile?.username) account.handle = `@${profile.username}`;
   if (profile?.name) {
     account.name = profile.name;
@@ -13246,9 +13364,15 @@ async function refreshYouTubeAccount(model, account, user = null) {
 async function usableXAccount(model, options = {}) {
   const account = usableProviderAccount(model, "x", { user: options.user || null });
   if (!account) return null;
-  if (tokenExpiresSoon(account.tokenExpiresAt) || !tokenForXAccount(account)) {
+  if (tokenExpiresSoon(account.tokenExpiresAt, xTokenRefreshSkewMs()) || !tokenForXAccount(account)) {
     if (!options.refresh) return account;
-    return refreshXAccount(model, account, options.user || null);
+    try {
+      return await refreshXAccount(model, account, options.user || null);
+    } catch (error) {
+      account.needsReconnect = true;
+      await markProviderReconnectNeeded(model, account, "X", error.message, options.user || null);
+      throw error;
+    }
   }
   if (options.validate && tokenForXAccount(account)) {
     try {
@@ -17203,7 +17327,7 @@ function threadsRedirectUri() {
 }
 
 function xRedirectUri() {
-  return `${xPublicAppUrl}/api/oauth/x/callback`;
+  return `${configuredPublicBaseUrl(xPublicAppUrl)}/api/oauth/x/callback`;
 }
 
 function tiktokRedirectUri() {
@@ -17259,7 +17383,7 @@ function secureThreadsOAuthReady() {
 }
 
 function secureXOAuthReady() {
-  return xPublicAppUrl.startsWith("https://") || xPublicAppUrl.startsWith("http://127.0.0.1") || xPublicAppUrl.startsWith("http://localhost");
+  return xRedirectUri().startsWith("https://");
 }
 
 function secureTikTokOAuthReady() {
@@ -17315,7 +17439,7 @@ function threadsSecurityWarning() {
 
 function xSecurityWarning() {
   if (secureXOAuthReady()) return null;
-  return "X OAuth requires an exact callback URL in the X Developer Console. Set X_PUBLIC_APP_URL or PUBLIC_APP_URL to the URL serving /api/oauth/x/callback, then add the matching callback in X user authentication settings.";
+  return "X OAuth requires an HTTPS callback. Set X_PUBLIC_APP_URL or PUBLIC_APP_URL to the HTTPS URL that serves /api/oauth/x/callback, then add that exact callback in X user authentication settings.";
 }
 
 function tiktokSecurityWarning() {
@@ -17438,7 +17562,18 @@ function oauthQuery(params = {}) {
 }
 
 function xOAuthScopesForMode(mode = "") {
-  return /^(write|post|publish)$/i.test(String(mode || "")) ? xWriteScopes : xScopes;
+  const text = String(mode || "").trim();
+  if (/^(write|post|publish)$/i.test(text)) return xWriteScopes;
+  if (/(^|[\s,])tweet\.write($|[\s,])/i.test(text)) return xWriteScopes;
+  return xScopes;
+}
+
+function xOAuthRequest(url) {
+  const requestedScopes = xOAuthScopesForMode(xOAuthModeFromRequest(url));
+  return {
+    requestedScopes,
+    oauthMode: requestedScopes === xWriteScopes ? "write" : "read"
+  };
 }
 
 function xOAuthModeFromRequest(url) {
@@ -18889,7 +19024,9 @@ async function attemptQueuedVariantPublish(model, item, options = {}) {
       const tweetText = textValue.replace(/\s+/g, " ").slice(0, 280);
       if (!live) return { ok: true, provider: "x", dryRun: true, account: publicAccount(account), wouldPost: { text: tweetText }, ...base };
       const response = await xApi("/tweets", { text: tweetText }, tokenForXAccount(account), { method: "POST" });
-      return { ok: true, provider: "x", dryRun: false, response, ...base };
+      const providerPostId = String(response?.data?.id || "");
+      if (!providerPostId) return publishBlocked("x", item, "X did not return a post id.");
+      return { ok: true, provider: "x", dryRun: false, response, providerPostId, ...base };
     }
 
     if (item.variant.platform === "discord") {
@@ -20656,10 +20793,9 @@ async function route(req, res) {
       if (!secureXOAuthReady()) return json(res, 409, { ok: false, error: xSecurityWarning() });
       if (!xClientId) return json(res, 409, { ok: false, error: "X_CLIENT_ID is not configured." });
       const verifier = codeVerifier();
-      const mode = xOAuthModeFromRequest(url);
-      const requestedScopes = xOAuthScopesForMode(mode);
-      state = createOAuthState(model, "x", "x", { ...oauthOwnerFields(session), codeVerifier: verifier, requestedScopes, oauthMode: mode || "read" }, { opaque: true });
-      authUrl = xOAuthUrl(state, codeChallenge(verifier), { scopes: requestedScopes });
+      const xRequest = xOAuthRequest(url);
+      state = createOAuthState(model, "x", "x", { ...oauthOwnerFields(session), codeVerifier: verifier, requestedScopes: xRequest.requestedScopes, oauthMode: xRequest.oauthMode }, { opaque: true });
+      authUrl = xOAuthUrl(state, codeChallenge(verifier), { scopes: xRequest.requestedScopes });
     } else if (provider === "tiktok") {
       if (!secureTikTokOAuthReady()) return json(res, 409, { ok: false, error: tiktokSecurityWarning() });
       if (!tiktokClientKey) return json(res, 409, { ok: false, error: "TIKTOK_CLIENT_KEY is not configured." });
@@ -20872,21 +21008,21 @@ async function route(req, res) {
   }
 
   if (url.pathname === "/api/oauth/x/start" && req.method === "GET") {
+    const xCallback = escapeHtml(xRedirectUri());
     if (!secureXOAuthReady()) {
-      return html(res, 200, `<h1>X callback URL needed</h1><p>${xSecurityWarning()}</p><p>Current X callback:</p><p><code>${xRedirectUri()}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>X callback URL needed</h1><p>${escapeHtml(xSecurityWarning() || "")}</p><p>Current X callback:</p><p><code>${xCallback}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     if (!xClientId) {
-      return html(res, 200, `<h1>X client id needed</h1><p>Add <code>X_CLIENT_ID</code> and, for confidential clients, <code>X_CLIENT_SECRET</code> to <code>.env</code>, then restart Social Cues.</p><p>Use this callback URL in X user authentication settings:</p><p><code>${xRedirectUri()}</code></p><p>Read connect scopes: <code>${xScopes.join(" ")}</code></p><p>Write upgrade scopes: <code>${xWriteScopes.join(" ")}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>X client id needed</h1><p>Add <code>X_CLIENT_ID</code> and, for confidential clients, <code>X_CLIENT_SECRET</code> to <code>.env</code>, then restart Social Cues.</p><p>Use this callback URL in X user authentication settings:</p><p><code>${xCallback}</code></p><p>Read connect scopes: <code>${escapeHtml(xScopes.join(" "))}</code></p><p>Write upgrade scopes: <code>${escapeHtml(xWriteScopes.join(" "))}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const model = await getModel();
     const session = await oauthStartSession(model, req);
     if (runtimeMode === "vercel" && !session) return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then connect X from inside the app.</p><p><a href="/app">Back to Social Cues</a></p>`);
     const verifier = codeVerifier();
-    const mode = xOAuthModeFromRequest(url);
-    const requestedScopes = xOAuthScopesForMode(mode);
-    const state = createOAuthState(model, "x", "x", { ...oauthOwnerFields(session), codeVerifier: verifier, requestedScopes, oauthMode: mode || "read" }, { opaque: true });
+    const xRequest = xOAuthRequest(url);
+    const state = createOAuthState(model, "x", "x", { ...oauthOwnerFields(session), codeVerifier: verifier, requestedScopes: xRequest.requestedScopes, oauthMode: xRequest.oauthMode }, { opaque: true });
     await saveModel(model);
-    res.writeHead(302, { Location: xOAuthUrl(state, codeChallenge(verifier), { scopes: requestedScopes }) });
+    res.writeHead(302, { Location: xOAuthUrl(state, codeChallenge(verifier), { scopes: xRequest.requestedScopes }) });
     return res.end();
   }
 
@@ -20902,37 +21038,72 @@ async function route(req, res) {
     }
     const sharedModel = await getModel();
     const session = await sessionFromRequest(sharedModel, req);
-    const stateCheck = consumeOAuthState(sharedModel, "x", state, { session });
+    const stateCheck = consumeOAuthState(sharedModel, "x", state, {
+      session,
+      allowSignedRecovery: false,
+      requireSessionOwner: true
+    });
     if (!stateCheck.ok) {
-      await saveModel(sharedModel);
+      if (!localWorkspacePersistence) await saveModel(sharedModel);
       return html(res, 400, `<h1>X OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
-    const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
+    if (!owner?.id) {
+      recordOAuthEvent(sharedModel, {
+        provider: "x",
+        platform: "x",
+        event: "callback_complete",
+        outcome: "rejected",
+        record: stateCheck.record,
+        error: "X OAuth returned without a recoverable Social Cues workspace owner."
+      });
+      if (!localWorkspacePersistence) await saveModel(sharedModel);
+      return html(res, 400, `<h1>X workspace could not be recovered</h1><p>Sign in to Social Cues and start the X connection again from Accounts.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    if (!stateCheck.record?.codeVerifier) {
+      recordOAuthEvent(sharedModel, {
+        provider: "x",
+        platform: "x",
+        event: "callback_complete",
+        outcome: "rejected",
+        record: stateCheck.record,
+        error: "X PKCE verifier is missing. Start the connection again."
+      });
+      if (!localWorkspacePersistence) await saveModel(sharedModel);
+      return html(res, 400, `<h1>X OAuth state rejected</h1><p>X PKCE verifier is missing. Start the connection again.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    const model = await modelForSession({ user: owner }, sharedModel);
     const ownerPatch = accountOwnerPatch(owner);
     model.connectedAccounts = model.connectedAccounts || [];
-    let account = model.connectedAccounts.find(item => item.platform === "x" && (!owner || ownedByUser(item, owner.id)));
+    let account = model.connectedAccounts.find(item => item.platform === "x" && ownedByUser(item, owner.id));
     if (!account) {
-      account = { id: "acct-x", platform: "x", name: "X", handle: "", status: "not connected", connectedAt: null, ...ownerPatch };
+      account = { id: uid("acct"), platform: "x", name: "X", handle: "", status: "not connected", connectedAt: null, ...ownerPatch };
       model.connectedAccounts.push(account);
     }
     model.integrations = model.integrations || {};
     let exchangeSucceeded = false;
     try {
-      const token = await exchangeXCode(code, stateCheck.record.codeVerifier || "");
+      const token = await exchangeXCode(code, stateCheck.record.codeVerifier, stateCheck.record.requestedScopes || xScopes);
+      const storedAccess = encryptedToken(token.accessToken);
+      if (!storedAccess) throw new Error("X access token could not be stored.");
+      const storedRefresh = token.refreshToken ? encryptedToken(token.refreshToken) : null;
+      if (token.refreshToken && !storedRefresh) throw new Error("X refresh token could not be stored.");
+      if (!token.expiresAt) throw new Error("X token exchange returned an unusable expiry.");
       account.status = "connected";
-      account.handle = token.user?.username ? `@${token.user.username}` : token.user?.name || "X";
+      account.handle = token.user?.username ? `@${String(token.user.username).replace(/^@/, "")}` : token.user?.name || "X";
       account.name = token.user?.name || account.name || "X";
+      account.displayName = token.user?.name || account.displayName || account.name;
       account.connectedAt = new Date().toISOString();
       account.oauthProvider = "x";
       Object.assign(account, ownerPatch);
-      account.providerAccountId = token.user?.id || null;
-      account.scopes = String(token.scope || "").split(/\s+/).filter(Boolean);
-      account.credential = encryptedToken(token.accessToken);
+      account.providerAccountId = String(token.user.id);
+      account.scopes = xGrantedScopes(token.scope, stateCheck.record.requestedScopes || xScopes);
+      account.credential = storedAccess;
       account.credentialUpdatedAt = account.connectedAt;
-      account.refreshCredential = token.refreshToken ? encryptedToken(token.refreshToken) : null;
+      if (storedRefresh) account.refreshCredential = storedRefresh;
       account.tokenType = token.tokenType;
-      account.tokenExpiresAt = token.expiresIn ? new Date(Date.now() + token.expiresIn * 1000).toISOString() : null;
+      account.tokenExpiresAt = token.expiresAt;
+      account.connectionEvidence = `X OAuth verified ${account.handle || account.name} as provider account ${account.providerAccountId}.`;
       clearProviderTokenErrors(account);
       model.activeProviderAccounts = { ...(model.activeProviderAccounts || {}), x: account.providerAccountId };
       model.integrations.x = "X connected and token stored";
@@ -20946,7 +21117,7 @@ async function route(req, res) {
       model.integrations.x = account.connectionEvidence;
     }
     renewOAuthReturnSession(res, sharedModel, model, owner, stateCheck.record, req, session);
-    if (owner && model !== sharedModel) await saveModel(sharedModel);
+    if (owner && model !== sharedModel && !localWorkspacePersistence) await saveModel(sharedModel);
     await saveModelForUser(model, owner);
     if (exchangeSucceeded && owner) {
       let persistenceCheck = await confirmPersistedProviderAccount(owner, "x", account.providerAccountId, sharedModel, account);
@@ -20956,7 +21127,25 @@ async function route(req, res) {
       }
       if (!persistenceCheck.ok) model.integrations.x = "X authorized; secure token storage still needs attention.";
     }
-    return html(res, 200, oauthReturnBody("X", model.integrations.x, { provider: "x" }), "/app");
+    recordOAuthEvent(sharedModel, {
+      provider: "x",
+      platform: "x",
+      event: "callback_complete",
+      outcome: exchangeSucceeded ? "connected" : "error",
+      record: stateCheck.record,
+      error: exchangeSucceeded ? "" : model.integrations.x
+    });
+    if (!localWorkspacePersistence) await saveModel(sharedModel);
+    else if (owner && model !== sharedModel) {
+      model.oauthEvents = cloneJson(sharedModel.oauthEvents || []);
+      model.oauthConsumedStates = cloneJson(sharedModel.oauthConsumedStates || []);
+      await saveModelForUser(model, owner);
+    }
+    return html(res, 200, oauthReturnBody("X", model.integrations.x, {
+      provider: "x",
+      status: exchangeSucceeded ? "connected" : "error",
+      title: exchangeSucceeded ? "X connected" : "X connection failed"
+    }), "/app");
   }
 
   if ((url.pathname === "/api/oauth/tiktok/start" || url.pathname === "/api/oauth/short-video/start") && req.method === "GET") {
@@ -28412,9 +28601,15 @@ async function route(req, res) {
   if (url.pathname === "/api/x/me" && req.method === "GET") {
     const context = await requireXAccountForRead(req, res, "read X account identity");
     if (!context) return;
-    const { account, accessToken, session } = context;
-    const body = await xApi("/users/me", { "user.fields": "id,name,username,verified,public_metrics,profile_image_url,created_at" }, accessToken);
-    const user = body?.data || {};
+    const { account, accessToken } = context;
+    let body;
+    try {
+      body = await xApi("/users/me", { "user.fields": "id,name,username,verified,public_metrics,profile_image_url,created_at" }, accessToken);
+    } catch (error) {
+      return json(res, 502, { ok: false, error: error.message });
+    }
+    const user = body?.data && typeof body.data === "object" ? body.data : null;
+    if (!user?.id) return json(res, 502, { ok: false, error: "X did not return a provider account id." });
     return json(res, 200, {
       ok: true,
       account: publicAccount(account),
@@ -28583,7 +28778,13 @@ async function route(req, res) {
     if (input.approved !== true && input.confirm !== "SEND_X_REPLY") {
       return json(res, 409, { ok: false, error: "Set approved:true or confirm:SEND_X_REPLY before sending the reply.", wouldPost: payload });
     }
-    const response = await xApi("/tweets", payload, accessToken, { method: "POST" });
+    let response;
+    try {
+      response = await xApi("/tweets", payload, accessToken, { method: "POST" });
+    } catch (error) {
+      return json(res, 502, { ok: false, error: error.message });
+    }
+    if (!response?.data?.id) return json(res, 502, { ok: false, error: "X did not return a post id." });
     if (session?.user) {
       await recordDurableResponseAction(session.user, {
         provider: "x",
@@ -28649,8 +28850,14 @@ async function route(req, res) {
         liveSubmitRequires: "Send { live: true } after explicit user approval."
       });
     }
-    const response = await xApi("/tweets", { text: textValue }, tokenForXAccount(account), { method: "POST" });
-    return json(res, 200, { ok: true, provider: "x", response });
+    let response;
+    try {
+      response = await xApi("/tweets", { text: textValue }, tokenForXAccount(account), { method: "POST" });
+    } catch (error) {
+      return json(res, 502, { ok: false, error: error.message });
+    }
+    if (!response?.data?.id) return json(res, 502, { ok: false, error: "X did not return a post id." });
+    return json(res, 200, { ok: true, provider: "x", response, providerPostId: String(response.data.id) });
   }
 
   if (url.pathname === "/api/meta/catalog/readiness" && req.method === "GET") {
