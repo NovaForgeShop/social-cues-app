@@ -6706,7 +6706,7 @@ function workspaceModelIdForUser(user = {}) {
 
 const workspaceScopedCollectionKeys = ["campaigns", "quickPosts", "actions", "proof", "mediaAssets", "mediaRenderJobs", "publishQueue", "analyticsSnapshots", "providerStateSnapshots", "activity"];
 const serverRetainedWorkspaceCollectionKeys = new Set(["mediaAssets", "mediaRenderJobs", "publishQueue", "analyticsSnapshots", "providerStateSnapshots"]);
-const sharedRegistryKeys = ["authUsers", "authPromoClaims", "deviceSessions", "oauthStates", "heygenOAuthStates", "oauthEvents", "metaDeletionRequests", "billing", "integrations"];
+const sharedRegistryKeys = ["authUsers", "authPromoClaims", "deviceSessions", "oauthStates", "oauthConsumedStates", "heygenOAuthStates", "oauthEvents", "metaDeletionRequests", "billing", "integrations"];
 
 function cloneJson(value) {
   return JSON.parse(JSON.stringify(value ?? null));
@@ -6940,6 +6940,7 @@ function safeWorkspaceSnapshot(model, user = {}) {
   delete safe.authUsers;
   delete safe.authPromoClaims;
   delete safe.oauthStates;
+  delete safe.oauthConsumedStates;
   delete safe.heygenOAuthStates;
   delete safe.oauthEvents;
   delete safe.metaDeletionRequests;
@@ -7693,7 +7694,7 @@ async function clearNormalizedProviderRowsForPlatform(user = {}, platform = "") 
 
 function mergeWorkspaceRuntimeFields(workspaceModel = {}, sharedModel = {}, user = {}) {
   const merged = JSON.parse(JSON.stringify(workspaceModel || {}));
-  for (const key of ["authUsers", "deviceSessions", "oauthStates", "oauthEvents", "metaDeletionRequests"]) {
+  for (const key of ["authUsers", "deviceSessions", "oauthStates", "oauthConsumedStates", "oauthEvents", "metaDeletionRequests"]) {
     if (sharedModel?.[key] !== undefined) merged[key] = cloneJson(sharedModel[key]);
   }
   if (sharedModel?.billing && !merged.billing) merged.billing = sharedModel.billing;
@@ -14911,6 +14912,7 @@ function publicModel(model, session = null) {
     safe.metaHealth.assetSync.synced = safe.metaHealth.assetSync.synced.map(publicAccount);
   }
   delete safe.oauthStates;
+  delete safe.oauthConsumedStates;
   delete safe.heygenOAuthStates;
   delete safe.oauthEvents;
   if (Array.isArray(safe.metaDeletionRequests)) {
@@ -15095,6 +15097,7 @@ function mergePublicModelUpdate(incoming, existing, user = null) {
     merged.workspace = nextWorkspace;
   }
   if (existing.oauthStates && !merged.oauthStates) merged.oauthStates = existing.oauthStates;
+  if (existing.oauthConsumedStates && !merged.oauthConsumedStates) merged.oauthConsumedStates = existing.oauthConsumedStates;
   if (existing.oauthEvents && !merged.oauthEvents) merged.oauthEvents = existing.oauthEvents;
   if (existing.metaDeletionRequests && !merged.metaDeletionRequests) merged.metaDeletionRequests = existing.metaDeletionRequests;
   if (existing.authUsers) merged.authUsers = existing.authUsers;
@@ -15551,8 +15554,10 @@ async function syncMetaAssetsFromToken(model, token, options = {}) {
     const pages = await metaGraph("/me/accounts", {
       fields: "id,name,category,access_token,tasks,instagram_business_account{id,username,name,profile_picture_url},connected_instagram_account{id,username,name,profile_picture_url}"
     }, token);
-    result.pagesReturned = (pages.data || []).length;
-    for (const page of pages.data || []) {
+    const pageList = pages && typeof pages === "object" && Array.isArray(pages.data) ? pages.data : [];
+    result.pagesReturned = pageList.length;
+    for (const page of pageList) {
+      if (!page || typeof page !== "object" || !page.id) continue;
       const pageToken = page.access_token || "";
       result.synced.push(upsertConnectedAccount(model, {
         id: `acct-facebook-${page.id}`,
@@ -16757,8 +16762,22 @@ function requestPublicBaseUrl(req, configured = publicAppUrl) {
   return configuredUrl;
 }
 
-function metaRedirectUri(req) {
-  return `${requestPublicBaseUrl(req, metaPublicAppUrl)}/api/oauth/meta/callback`;
+function configuredPublicBaseUrl(configured = publicAppUrl) {
+  const configuredUrl = String(configured || "").replace(/\/$/, "");
+  let configuredHost = "";
+  try {
+    configuredHost = new URL(configuredUrl).host;
+  } catch {
+    configuredHost = "";
+  }
+  if (!configuredUrl || /^127\.0\.0\.1(?::|$)/.test(configuredHost) || /^localhost(?::|$)/i.test(configuredHost)) {
+    return brandHomeUrl;
+  }
+  return configuredUrl;
+}
+
+function metaRedirectUri() {
+  return `${configuredPublicBaseUrl(metaPublicAppUrl)}/api/oauth/meta/callback`;
 }
 
 function instagramRedirectUri(req) {
@@ -16792,6 +16811,12 @@ function decodeOAuthState(state = "") {
   }
 }
 
+const oauthPendingStateCap = 200;
+const oauthConsumedStateCap = 200;
+const oauthStateReplayError = "OAuth state was already used. Start the connection again.";
+const oauthStateOwnerRequiredError = "Sign in to the same Social Cues account that started this connection, then try again.";
+const oauthStateOwnerMismatchError = "OAuth state belongs to a different signed-in Social Cues user. Start the connection again from the app.";
+
 function createOAuthState(model, provider, platform, extra = {}, options = {}) {
   const payload = {
     provider,
@@ -16807,11 +16832,12 @@ function createOAuthState(model, provider, platform, extra = {}, options = {}) {
       ...payload,
       sig: signedOAuthStatePayload(payload)
     })).toString("base64url");
-  model.oauthStates = (model.oauthStates || []).filter(item => Date.parse(item.expiresAt || "") > Date.now()).slice(-20);
+  model.oauthStates = (model.oauthStates || []).filter(item => Date.parse(item.expiresAt || "") > Date.now());
   model.oauthStates.push({
     state,
     ...payload
   });
+  model.oauthStates = model.oauthStates.slice(-oauthPendingStateCap);
   recordOAuthEvent(model, {
     provider,
     platform,
@@ -16830,6 +16856,42 @@ function createOAuthState(model, provider, platform, extra = {}, options = {}) {
   return state;
 }
 
+function oauthConsumedEntryActive(entry, now = Date.now()) {
+  if (!entry || !entry.provider || entry.state === undefined || entry.state === null || entry.state === "") return false;
+  const expiresAt = Date.parse(entry.expiresAt || "");
+  if (!Number.isFinite(expiresAt)) return true;
+  return expiresAt > now;
+}
+
+function activeOAuthConsumedStates(model, now = Date.now()) {
+  return (Array.isArray(model?.oauthConsumedStates) ? model.oauthConsumedStates : [])
+    .filter(entry => oauthConsumedEntryActive(entry, now))
+    .slice(-oauthConsumedStateCap);
+}
+
+function oauthStateWasConsumed(model, provider, state, now = Date.now()) {
+  return activeOAuthConsumedStates(model, now).some(entry => entry.provider === provider && entry.state === state);
+}
+
+function rememberConsumedOAuthState(model, provider, state, expiresAt, now = Date.now()) {
+  const entries = activeOAuthConsumedStates(model, now)
+    .filter(entry => !(entry.provider === provider && entry.state === state));
+  entries.push({
+    provider,
+    state,
+    expiresAt: expiresAt || new Date(now + 15 * 60 * 1000).toISOString()
+  });
+  model.oauthConsumedStates = entries.slice(-oauthConsumedStateCap);
+}
+
+function oauthStateOwnerBinding(sessionUserId, ownerUserId) {
+  const sessionId = String(sessionUserId || "");
+  const ownerId = String(ownerUserId || "");
+  if (!sessionId || !ownerId) return { ok: false, error: oauthStateOwnerRequiredError };
+  if (sessionId !== ownerId) return { ok: false, error: oauthStateOwnerMismatchError };
+  return { ok: true };
+}
+
 function validateSignedOAuthState(provider, state, options = {}) {
   const decoded = decodeOAuthState(state);
   if (!decoded || typeof decoded.sig !== "string") return { ok: false, error: "OAuth state was not issued by this backend." };
@@ -16838,14 +16900,29 @@ function validateSignedOAuthState(provider, state, options = {}) {
   if (!timingSafeEqualText(sig, expected)) return { ok: false, error: "OAuth state signature could not be verified." };
   if (payload.provider !== provider) return { ok: false, error: "OAuth state was issued for a different provider." };
   if (Date.parse(payload.expiresAt || "") < Date.now()) return { ok: false, error: "OAuth state expired. Start the connection again." };
-  const sessionUserId = options.session?.user?.id || "";
-  if (runtimeMode === "vercel" && payload.ownerUserId && String(payload.ownerUserId) !== String(sessionUserId)) {
-    return { ok: false, error: "OAuth state belongs to a different signed-in Social Cues user. Start the connection again from the app." };
+  const sessionUserId = String(options.session?.user?.id || "");
+  const recoveryOwnerUserId = String(payload.ownerUserId || payload.userId || "");
+  if (runtimeMode === "vercel") {
+    const ownerCheck = oauthStateOwnerBinding(sessionUserId, recoveryOwnerUserId);
+    if (!ownerCheck.ok) return { ok: false, error: ownerCheck.error };
   }
   return { ok: true, record: payload, recoveredFromSignedState: true };
 }
 
 function consumeOAuthState(model, provider, state, options = {}) {
+  if (oauthStateWasConsumed(model, provider, state)) {
+    const result = { ok: false, error: oauthStateReplayError };
+    recordOAuthEvent(model, {
+      provider,
+      platform: provider,
+      event: "state_validation",
+      outcome: "rejected",
+      state,
+      record: {},
+      error: result.error
+    });
+    return result;
+  }
   const states = model.oauthStates || [];
   const index = states.findIndex(item => item.provider === provider && item.state === state);
   if (index < 0) {
@@ -16853,6 +16930,7 @@ function consumeOAuthState(model, provider, state, options = {}) {
       return { ok: false, error: "OAuth state was not issued by this backend or was already used." };
     }
     const signed = validateSignedOAuthState(provider, state, options);
+    if (signed.ok) rememberConsumedOAuthState(model, provider, state, signed.record?.expiresAt);
     recordOAuthEvent(model, {
       provider,
       platform: signed.record?.platform || provider,
@@ -16882,32 +16960,22 @@ function consumeOAuthState(model, provider, state, options = {}) {
   const sessionUserId = String(options.session?.user?.id || "");
   const recordOwnerUserId = String(record.ownerUserId || record.userId || "");
   const enforceSessionOwner = runtimeMode === "vercel" || options.requireSessionOwner === true;
-  if (enforceSessionOwner && options.requireSessionOwner && (!sessionUserId || !recordOwnerUserId)) {
-    const result = { ok: false, error: "Sign in to the same Social Cues account that started this connection, then try again." };
-    recordOAuthEvent(model, {
-      provider,
-      platform: record.platform || provider,
-      event: "state_validation",
-      outcome: "rejected",
-      state,
-      record,
-      error: result.error
-    });
-    return result;
+  if (enforceSessionOwner) {
+    const ownerCheck = oauthStateOwnerBinding(sessionUserId, recordOwnerUserId);
+    if (!ownerCheck.ok) {
+      recordOAuthEvent(model, {
+        provider,
+        platform: record.platform || provider,
+        event: "state_validation",
+        outcome: "rejected",
+        state,
+        record,
+        error: ownerCheck.error
+      });
+      return { ok: false, error: ownerCheck.error };
+    }
   }
-  if (enforceSessionOwner && sessionUserId && recordOwnerUserId && sessionUserId !== recordOwnerUserId) {
-    const result = { ok: false, error: "OAuth state belongs to a different signed-in Social Cues user. Start the connection again from the app." };
-    recordOAuthEvent(model, {
-      provider,
-      platform: record.platform || provider,
-      event: "state_validation",
-      outcome: "rejected",
-      state,
-      record,
-      error: result.error
-    });
-    return result;
-  }
+  rememberConsumedOAuthState(model, provider, state, record.expiresAt);
   recordOAuthEvent(model, {
     provider,
     platform: record.platform || provider,
@@ -17011,6 +17079,7 @@ function renewOAuthReturnSession(res, sharedModel, workspaceModel, owner, record
     workspaceModel.authUsers = cloneJson(sharedModel.authUsers || []);
     workspaceModel.deviceSessions = cloneJson(sharedModel.deviceSessions || []);
     workspaceModel.oauthStates = cloneJson(sharedModel.oauthStates || []);
+    workspaceModel.oauthConsumedStates = cloneJson(sharedModel.oauthConsumedStates || []);
     workspaceModel.currentUser = publicAppUser(owner);
   }
   const durablePersistenceVerified = record.provider === "heygen" && record.persistenceVerified === true;
@@ -20626,7 +20695,7 @@ async function route(req, res) {
     const stateCheck = consumeOAuthState(sharedModel, "threads", state, { session });
     if (!stateCheck.ok) {
       await saveModel(sharedModel);
-      return html(res, 400, `<h1>Threads OAuth state rejected</h1><p>${stateCheck.error}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, `<h1>Threads OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     if (!owner?.id) {
@@ -20748,7 +20817,7 @@ async function route(req, res) {
     const stateCheck = consumeOAuthState(sharedModel, "x", state, { session });
     if (!stateCheck.ok) {
       await saveModel(sharedModel);
-      return html(res, 400, `<h1>X OAuth state rejected</h1><p>${stateCheck.error}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, `<h1>X OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
@@ -20850,7 +20919,7 @@ async function route(req, res) {
     if (!stateCheck.ok) {
       await saveModel(sharedModel);
       oauthRuntimeLog("tiktok", "state_rejected", { reason: stateCheck.error });
-      return html(res, 400, `<h1>TikTok OAuth state rejected</h1><p>${stateCheck.error}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, `<h1>TikTok OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
@@ -20945,7 +21014,7 @@ async function route(req, res) {
     const stateCheck = consumeOAuthState(sharedModel, "pinterest", state, { session });
     if (!stateCheck.ok) {
       await saveModel(sharedModel);
-      return html(res, 400, `<h1>Pinterest OAuth state rejected</h1><p>${stateCheck.error}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, `<h1>Pinterest OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
@@ -21020,7 +21089,7 @@ async function route(req, res) {
     const stateCheck = consumeOAuthState(sharedModel, "etsy", state, { session });
     if (!stateCheck.ok) {
       await saveModel(sharedModel);
-      return html(res, 400, `<h1>Etsy OAuth state rejected</h1><p>${stateCheck.error}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, `<h1>Etsy OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
@@ -21353,7 +21422,7 @@ async function route(req, res) {
     const stateCheck = consumeOAuthState(sharedModel, "shopify", state, { session });
     if (!stateCheck.ok) {
       await saveModel(sharedModel);
-      return html(res, 400, `<h1>Shopify OAuth state rejected</h1><p>${stateCheck.error}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, `<h1>Shopify OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
@@ -21425,7 +21494,7 @@ async function route(req, res) {
     const stateCheck = consumeOAuthState(sharedModel, "twitch", state, { session });
     if (!stateCheck.ok) {
       await saveModel(sharedModel);
-      return html(res, 400, `<h1>Twitch OAuth state rejected</h1><p>${stateCheck.error}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, `<h1>Twitch OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
@@ -21501,7 +21570,7 @@ async function route(req, res) {
     const stateCheck = consumeOAuthState(sharedModel, "canva", state, { session });
     if (!stateCheck.ok) {
       await saveModel(sharedModel);
-      return html(res, 400, `<h1>Canva OAuth state rejected</h1><p>${stateCheck.error}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, `<h1>Canva OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
@@ -21580,7 +21649,7 @@ async function route(req, res) {
     });
     if (!stateCheck.ok) {
       await saveModel(sharedModel);
-      return html(res, 400, `<h1>YouTube OAuth state rejected</h1><p>${stateCheck.error}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, `<h1>YouTube OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
@@ -21663,6 +21732,7 @@ async function route(req, res) {
     // OAuth audit evidence, and owner-scoped accounts from one tracked baseline.
     if (localWorkspacePersistence && owner && model !== sharedModel) {
       model.oauthEvents = cloneJson(sharedModel.oauthEvents || []);
+      model.oauthConsumedStates = cloneJson(sharedModel.oauthConsumedStates || []);
     }
     if (owner && model !== sharedModel && !localWorkspacePersistence) await saveModel(sharedModel);
     await saveModelForUser(model, owner);
@@ -21734,7 +21804,7 @@ async function route(req, res) {
     const stateCheck = consumeOAuthState(sharedModel, "instagram", state, { session });
     if (!stateCheck.ok) {
       await saveModel(sharedModel);
-      return html(res, 400, `<h1>Instagram OAuth state rejected</h1><p>${stateCheck.error}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, `<h1>Instagram OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
@@ -21782,7 +21852,7 @@ async function route(req, res) {
     });
     if (!stateCheck.ok) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
-      return html(res, 400, `<h1>Meta OAuth state rejected</h1><p>${stateCheck.error}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, `<h1>Meta OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
@@ -21790,7 +21860,7 @@ async function route(req, res) {
     let exchangeError = null;
     if (metaAppSecret) {
       try {
-        connected = await connectMetaAssets(model, code, stateCheck.record.redirectUri || metaRedirectUri(req), owner);
+        connected = await connectMetaAssets(model, code, stateCheck.record.redirectUri || metaRedirectUri(), owner);
       } catch (error) {
         exchangeError = error;
       }
@@ -21803,7 +21873,7 @@ async function route(req, res) {
         connectedAt: new Date().toISOString(),
         status: "oauth-code-only",
         error: exchangeError ? exchangeError.message : null,
-        scopes: stateCheck.record.requestedScopes || metaScopesForPlatform(stateCheck.record.platform || platform)
+        scopes: stateCheck.record.requestedScopes || metaScopesForPlatform(stateCheck.record.platform || "meta")
       };
     }
     renewOAuthReturnSession(res, sharedModel, model, owner, stateCheck.record, req, session);
@@ -21811,6 +21881,7 @@ async function route(req, res) {
     // callback audit, and Meta assets through one revision-checked save.
     if (localWorkspacePersistence && owner && model !== sharedModel) {
       model.oauthEvents = cloneJson(sharedModel.oauthEvents || []);
+      model.oauthConsumedStates = cloneJson(sharedModel.oauthConsumedStates || []);
     }
     if (owner && model !== sharedModel && !localWorkspacePersistence) await saveModel(sharedModel);
     await saveModelForUser(model, owner);

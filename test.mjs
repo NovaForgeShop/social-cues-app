@@ -329,6 +329,7 @@ const SYNTHETIC_META_ATOMIC_USER_ID = "240000000000002";
 const SYNTHETIC_META_ATOMIC_PAGE_ID = "240000000000003";
 const SYNTHETIC_META_ATOMIC_INSTAGRAM_ID = "240000000000004";
 const META_CALLBACK_UNISSUED_ERROR = "OAuth state was not issued by this backend or was already used.";
+const META_CALLBACK_REPLAY_ERROR = "OAuth state was already used. Start the connection again.";
 const META_CALLBACK_OWNER_REQUIRED_ERROR = "Sign in to the same Social Cues account that started this connection, then try again.";
 const META_CALLBACK_OWNER_MISMATCH_ERROR = "OAuth state belongs to a different signed-in Social Cues user. Start the connection again from the app.";
 const META_ASSETS_GRANTED_SCOPES = Object.freeze([
@@ -1405,7 +1406,7 @@ async function runMetaOAuthStartScenario() {
       throw new Error("Meta start fixture did not durably bind OAuth states to the authenticated owner workspace");
     }
     if ([modelBefore, modelAfterNormal, modelAfterTesting]
-      .some(response => /"oauthStates"|"oauthEvents"/u.test(JSON.stringify(response.body)))) {
+      .some(response => /"oauthStates"|"oauthConsumedStates"|"oauthEvents"/u.test(JSON.stringify(response.body)))) {
       throw new Error("Meta start fixture exposed a private OAuth ledger through the public model");
     }
 
@@ -1699,7 +1700,7 @@ async function runGoogleOAuthStartScenario() {
     }
     const publicModels = [ownerBeforeDenials, foreignBeforeDenials, ownerAfterDenials, foreignAfterDenials,
       ownerAfterYouTube, ownerAfterBusiness, foreignAfterStarts];
-    if (publicModels.some(response => /"oauthStates"|"oauthEvents"/u.test(JSON.stringify(response.body)))) {
+    if (publicModels.some(response => /"oauthStates"|"oauthConsumedStates"|"oauthEvents"/u.test(JSON.stringify(response.body)))) {
       throw new Error("Google start fixture exposed a private OAuth ledger through the public model");
     }
     const rawStates = [youtube.state, business.state];
@@ -3158,7 +3159,7 @@ async function runMetaCallbackRejectionScenario() {
     if (!ownerState) throw new Error("Meta callback fixture start omitted state");
     const publicModel = await shopifyScenarioResponse(scenarioBaseUrl, "/api/model", ownerAuth);
     if (publicModel.status !== 200
-      || /"oauthStates"|"oauthEvents"/u.test(JSON.stringify(publicModel.body))
+      || /"oauthStates"|"oauthConsumedStates"|"oauthEvents"/u.test(JSON.stringify(publicModel.body))
       || JSON.stringify(publicModel.body).includes(ownerState)) {
       throw new Error("Meta callback fixture exposed the private OAuth ledger through the public model");
     }
@@ -3252,14 +3253,26 @@ async function runMetaCallbackRejectionScenario() {
     if ((documentAfterValid.shared?.oauthStates || []).some(record => record.state === ownerState)) {
       throw new Error("Meta callback valid control left the consumed state active");
     }
-    assertMetaCallbackPrivateMarkersAbsent(rawAfterValid, privateMarkers, "post-control persistence and audit");
+    const consumedOwnerStates = (documentAfterValid.shared?.oauthConsumedStates || [])
+      .filter(entry => entry.provider === "meta" && entry.state === ownerState);
+    if (consumedOwnerStates.length !== 1 || !consumedOwnerStates[0].expiresAt) {
+      throw new Error("Meta callback valid control did not record the consumed OAuth state");
+    }
+    if (JSON.stringify(documentAfterValid.shared?.oauthEvents || []).includes(ownerState)) {
+      throw new Error("Meta callback audit log stored the raw OAuth state");
+    }
+    assertMetaCallbackPrivateMarkersAbsent(
+      rawAfterValid,
+      privateMarkers.filter(marker => marker !== ownerState),
+      "post-control persistence and audit"
+    );
     assertMetaCallbackPrivateMarkersAbsent(mockDelta, privateMarkers, "provider mock evidence");
 
     const replay = await assertRejected(
       "replayed owner state",
       `/api/oauth/meta/callback?${codeQuery}&state=${encodeURIComponent(ownerState)}`,
       ownerAuth,
-      META_CALLBACK_UNISSUED_ERROR
+      META_CALLBACK_REPLAY_ERROR
     );
     result = {
       rejectionStatuses: Object.fromEntries(rejectionResults.map(item => [item.label, item.status])),
@@ -3445,7 +3458,7 @@ async function runMetaCallbackAtomicPersistenceScenario() {
     const afterSource = await readFile(modelPath, "utf8");
     if (replay.status !== 400
       || !replay.text.includes("<h1>Meta OAuth state rejected</h1>")
-      || !replay.text.includes(META_CALLBACK_UNISSUED_ERROR)
+      || !replay.text.includes(META_CALLBACK_REPLAY_ERROR)
       || replay.headers["set-cookie"]
       || beforeSource !== afterSource
       || JSON.stringify(await shopifyScenarioExternalAttempts(providerMockLogPath)) !== JSON.stringify(beforeMocks)
@@ -3713,7 +3726,20 @@ async function runMetaCallbackAtomicPersistenceScenario() {
       || !oauthResults.some(event => event.outcome === "stored")) {
       throw new Error("Meta callback atomic fixture did not retain encrypted accounts and sanitized audit evidence");
     }
-    assertMetaCallbackPrivateMarkersAbsent(rawModelSource, privateMarkers, "durable workspace and OAuth audit");
+    const consumedReplayStates = (rawModel.shared?.oauthConsumedStates || [])
+      .filter(entry => entry.provider === "meta" && [failedState, successState].includes(entry.state));
+    if (consumedReplayStates.length !== 2) {
+      throw new Error("Meta callback atomic fixture did not retain both consumed OAuth states");
+    }
+    if (JSON.stringify(rawModel.shared?.oauthEvents || []).includes(failedState)
+      || JSON.stringify(rawModel.shared?.oauthEvents || []).includes(successState)) {
+      throw new Error("Meta callback atomic fixture stored a raw OAuth state in the audit log");
+    }
+    assertMetaCallbackPrivateMarkersAbsent(
+      rawModelSource,
+      privateMarkers.filter(marker => marker !== failedState && marker !== successState),
+      "durable workspace and OAuth audit"
+    );
     const providerMocks = await shopifyScenarioExternalAttempts(providerMockLogPath);
     const expectedMockKinds = [
       "meta-token-exchange-failure-mock-p24",
@@ -4086,9 +4112,14 @@ async function runGoogleCallbackPersistenceScenario() {
       youtubeStartResult.state,
       businessStartResult.state
     ];
+    const consumedGoogleStates = [failedStartState, youtubeStartResult.state, businessStartResult.state].filter(Boolean);
+    const consumedGoogleRecords = (rawModel.shared?.oauthConsumedStates || [])
+      .filter(entry => entry.provider === "youtube" && consumedGoogleStates.includes(entry.state));
     if (rawTokenAccounts.length < 3
       || rawTokenAccounts.some(account => account.credential?.alg !== "aes-256-gcm")
-      || rawForbiddenMarkers.some(marker => marker && rawModelSource.includes(marker))
+      || rawForbiddenMarkers.filter(marker => !consumedGoogleStates.includes(marker)).some(marker => marker && rawModelSource.includes(marker))
+      || consumedGoogleRecords.length !== consumedGoogleStates.length
+      || consumedGoogleStates.some(state => JSON.stringify(rawModel.shared?.oauthEvents || []).includes(state))
       || !oauthResults.some(event => event.platform === "youtube" && event.outcome === "failed")
       || !oauthResults.some(event => event.platform === "youtube" && event.outcome === "stored")
       || !oauthResults.some(event => event.platform === "google_business" && event.outcome === "stored")
@@ -6945,7 +6976,7 @@ try {
   const anonymousModelSource = JSON.stringify(anonymousModel);
   const anonymousForbiddenFields = [
     "workspace", "workspaces", "campaigns", "quickPosts", "connectedAccounts",
-    "authUsers", "authPromoClaims", "oauthStates", "oauthEvents"
+    "authUsers", "authPromoClaims", "oauthStates", "oauthConsumedStates", "oauthEvents"
   ];
   if (anonymousModelResponse.status !== 401 || anonymousModel.ok !== false || !/sign in/i.test(anonymousModel.error || "")) {
     throw new Error("anonymous model read must fail closed with a sanitized authentication-required response");
@@ -6984,6 +7015,7 @@ try {
   if (Object.prototype.hasOwnProperty.call(model, "authPromoClaims")) throw new Error("model exposed promo claim ledger");
   if (JSON.stringify(model).includes('"token":') || JSON.stringify(model).includes('"accessToken":') || JSON.stringify(model).includes('"refreshToken":')) throw new Error("model leaked token material");
   if (JSON.stringify(model).includes('"oauthStates"')) throw new Error("model leaked oauth state ledger");
+  if (JSON.stringify(model).includes('"oauthConsumedStates"')) throw new Error("model leaked consumed oauth state ledger");
   if (JSON.stringify(model).includes('"oauthEvents"')) throw new Error("model leaked OAuth debug event ledger");
   const coreModelExternalRequests = (await externalHttpRequestAttempts()).length - coreModelRequestsBefore;
   if (coreModelExternalRequests !== 0) throw new Error("core model authentication fixture attempted an external request");
@@ -9668,6 +9700,7 @@ try {
   const exported = await request("/api/export");
   if (JSON.stringify(exported).includes('"token":') || JSON.stringify(exported).includes('"accessToken":') || JSON.stringify(exported).includes('"refreshToken":')) throw new Error("export leaked token material");
   if (JSON.stringify(exported).includes('"oauthStates"')) throw new Error("export leaked oauth state ledger");
+  if (JSON.stringify(exported).includes('"oauthConsumedStates"')) throw new Error("export leaked consumed oauth state ledger");
   if (JSON.stringify(exported).includes('"oauthEvents"')) throw new Error("export leaked OAuth debug event ledger");
 
   const analytics = await request("/api/analyze", {
