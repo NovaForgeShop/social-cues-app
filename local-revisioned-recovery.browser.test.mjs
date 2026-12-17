@@ -3,7 +3,7 @@ import { randomUUID, createHash } from "node:crypto";
 import { mkdir, readFile, writeFile, access } from "node:fs/promises";
 import path from "node:path";
 import { chromium } from "playwright";
-import { createLocalPilot, projectRoot, syntheticPromoCode } from "./scripts/run-local-pilot.mjs";
+import { createLocalPilot, projectRoot } from "./scripts/run-local-pilot.mjs";
 
 const output = path.join(projectRoot, ".tmp", "p11-two-context-" + Date.now());
 await mkdir(output, { recursive: true });
@@ -12,7 +12,7 @@ const evidence = { checks: 0, applicationRoutesMocked: false, injectedFailures: 
   externalBrowserRequestsDispatched: 0, browserExternalBlocked: 0, phases: [], saveRequests: [], cleanupComplete: false };
 const check = (condition, label) => { assert.ok(condition, label); evidence.checks++; };
 const phase = label => { evidence.phases.push(label); console.log("P11 browser: " + label); };
-const email = "p11-" + randomUUID() + "@example.test", password = "Synthetic-only-" + randomUUID() + "!";
+const email = "barton.cory.m+p11-" + randomUUID() + "@gmail.com", password = "Synthetic-only-" + randomUUID() + "!";
 let browser, ca, cb, a, b, failed;
 const settle = page => page.evaluate(async () => { await hostedModelSaveChain.catch(() => {}); });
 const getModel = page => page.evaluate(async () => (await authedFetch("/api/model")).json());
@@ -50,7 +50,7 @@ try {
   phase("fresh signup/onboarding and two actual sessions");
   await a.goto(pilot.url + "/portal?stay=1"); await a.locator("#createBtn").click();
   await a.locator("#nameInput").fill("Synthetic P11"); await a.locator("#emailInput").fill(email);
-  await a.locator("#passwordInput").fill(password); await a.locator("#promoInput").fill(syntheticPromoCode);
+  await a.locator("#passwordInput").fill(password);
   await a.locator("#createBtn").click(); await a.waitForURL(/\/app/); await a.waitForLoadState("networkidle");
   await a.locator("#businessNameInput").fill("Synthetic concurrency"); await a.locator("#websiteInput").fill("https://example.test/p11");
   await a.locator("#completeOnboarding").click(); await a.waitForFunction(() => !document.body.classList.contains("onboarding-scene")); await settle(a);

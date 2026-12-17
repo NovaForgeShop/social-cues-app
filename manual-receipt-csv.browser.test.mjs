@@ -3,12 +3,12 @@ import { randomUUID, createHash } from "node:crypto";
 import { mkdir, readFile, writeFile, access } from "node:fs/promises";
 import path from "node:path";
 import { chromium, webkit } from "playwright";
-import { createLocalPilot, projectRoot, syntheticPromoCode, syntheticSecondPromoCode } from "./scripts/run-local-pilot.mjs";
+import { createLocalPilot, projectRoot } from "./scripts/run-local-pilot.mjs";
 
 const output = path.join(projectRoot, ".tmp", "p13-browser-" + Date.now());
 await mkdir(output, { recursive: true });
 const pilot = await createLocalPilot();
-const email = "p13-" + randomUUID() + "@example.test", password = "Synthetic-only-" + randomUUID() + "!";
+const email = "barton.cory.m+p13-" + randomUUID() + "@gmail.com", password = "Synthetic-only-" + randomUUID() + "!";
 const evidence = { checks: 0, applicationRoutesMocked: false, phases: [], requests: [], externalBrowserBlocked: 0,
   injectedFailures: ["Suppress a successful local import response once", "Hold then suppress a successful normal queued save",
     "Change in-page workspace context while a real review GET is held", "Remove in-page conditional capability"], cleanupComplete: false };
@@ -57,7 +57,7 @@ try {
   ca = await context(desktop, "A", { width: 1440, height: 1000 }); cb = await context(mobile, "B", { width: 390, height: 844 });
   a = await ca.newPage(); b = await cb.newPage();
   phase("fresh actual signup and saved campaign, queue and frozen evidence fixtures");
-  await signup(a, email, syntheticPromoCode);
+  await signup(a, email, "");
   await a.evaluate(async () => {
     const campaign = { id: "synthetic-p13-campaign", title: "Synthetic CSV campaign", brief: "Retained original brief", variants: [
       { id: "synthetic-p13-facebook", platform: "facebook", copy: "Retained approved copy", status: "approved", approvedAt: "2026-09-01T12:00:00Z", tags: [], flags: [] },
@@ -195,7 +195,7 @@ try {
   check(await b.locator("#confirmManualCsv").isDisabled(), "missing conditional capability disables confirmation");
   await b.locator("#cancelManualCsv").click(); await b.reload({ waitUntil: "networkidle" });
   cc = await context(desktop, "C", { width: 1200, height: 900 }); c = await cc.newPage();
-  await signup(c, "p13-other-" + randomUUID() + "@example.test", syntheticSecondPromoCode);
+  await signup(c, "barton.cory.m+p13-other-" + randomUUID() + "@gmail.com", "");
   const otherBytes = await bytes(), otherPosts = evidence.requests.length; await open(c, mixed);
   check(await c.locator("#confirmManualCsv").isDisabled() && await c.locator("[data-csv-select]:not(:disabled)").count() === 0, "other actual workspace cannot map these campaign IDs");
   check((await bytes()).equals(otherBytes) && evidence.requests.length === otherPosts, "other workspace preview writes nothing");

@@ -5,16 +5,14 @@ import path from "node:path";
 import { chromium, webkit } from "playwright";
 import {
   createLocalPilot,
-  projectRoot,
-  syntheticPromoCode,
-  syntheticSecondPromoCode
+  projectRoot
 } from "./scripts/run-local-pilot.mjs";
 
 const output = path.join(projectRoot, ".tmp", "p14-browser-" + Date.now());
 await mkdir(output, { recursive: true });
 const pilot = await createLocalPilot();
 const password = "Synthetic-only-" + randomUUID() + "!";
-const primaryEmail = "p14-" + randomUUID() + "@example.test";
+const primaryEmail = "barton.cory.m+p14-" + randomUUID() + "@gmail.com";
 const evidence = {
   checks: 0,
   applicationRoutesMocked: false,
@@ -138,7 +136,7 @@ try {
   b = await primaryMobileContext.newPage();
 
   phase("fresh authenticated workspace with mixed manual and excluded evidence");
-  await signup(a, primaryEmail, syntheticPromoCode);
+  await signup(a, primaryEmail, "");
   await a.evaluate(async fixtures => {
     const campaign = {
       id: fixtures.campaignId,
@@ -384,7 +382,7 @@ try {
   phase("a separate authenticated workspace cannot review the primary workspace receipts");
   otherContext = await newContext(desktop, "C", { width: 1200, height: 900 });
   c = await otherContext.newPage();
-  await signup(c, "p14-other-" + randomUUID() + "@example.test", syntheticSecondPromoCode);
+  await signup(c, "barton.cory.m+p14-other-" + randomUUID() + "@gmail.com", "");
   const otherBytes = await bytes();
   const otherPosts = evidence.modelPosts.length;
   await openExport(c);

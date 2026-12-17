@@ -144,6 +144,13 @@ export async function runPilotRehearsal() {
         const copy = 'SYNTHETIC PILOT ONLY\nFirst line, "reviewed".\nNo actual post or performance claim.';
         await page.locator("#variantList [data-copy]").first().fill(copy);
         await responseAfter("/api/model", () => page.locator('#variantList [data-status="approved"]').first().click());
+        await page.waitForFunction(async expected => {
+          const response = await fetch("/api/model", { credentials: "same-origin", cache: "no-store" });
+          if (!response.ok) return false;
+          const body = await response.json();
+          const campaign = (body.campaigns || []).find(item => item.title === "SYNTHETIC pilot campaign");
+          return Boolean(campaign?.variants?.some(item => item.copy === expected && item.status === "approved"));
+        }, copy);
         const approvedModel = await model();
         const campaign = approvedModel.campaigns.find(item => item.title === "SYNTHETIC pilot campaign");
         const variant = campaign.variants.find(item => item.copy === copy);
@@ -212,8 +219,10 @@ export async function runPilotRehearsal() {
         await page.waitForFunction(() => document.querySelector("#selfLaunchFeedback").dataset.state === "success");
         const draftModel = await model();
         const evidenceDraft = draftModel.campaigns.find(item => item.evidenceSnapshot?.sourceRecordIds.includes(receipt.id));
-        check(evidenceDraft?.brief === previewText && evidenceDraft.variants.length > 0
-          && evidenceDraft.variants.every(item => item.status === "draft" && item.copy === previewText), "real saved draft exactly matches preview and remains unapproved");
+        const evidenceCaption = evidenceDraft?.variants?.[0]?.copy || "";
+        check(evidenceCaption && evidenceDraft.brief === evidenceCaption && evidenceDraft.variants.length > 0
+          && !previewText.split("\n").filter(line => /^(Source record|Recorded post URL|Recorded posting time|Operator note)/.test(line)).some(line => evidenceCaption.includes(line))
+          && evidenceDraft.variants.every(item => item.status === "draft" && item.copy === evidenceCaption), "real saved draft starts from a neutral caption and remains unapproved");
         check(isDeepStrictEqual(evidenceDraft.evidenceSnapshot, previewSnapshot), "real server preserves selected source IDs and factual snapshot");
         check(JSON.stringify(draftModel.proof) === JSON.stringify(resultModel.proof), "draft creation does not change proof records");
         check(JSON.stringify({ variants: draftModel.campaigns.find(item => item.id === campaign.id).variants,
