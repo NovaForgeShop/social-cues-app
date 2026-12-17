@@ -289,6 +289,7 @@ const instagramAppSecret = envValue("INSTAGRAM_APP_SECRET");
 const instagramApiVersion = process.env.INSTAGRAM_API_VERSION || metaApiVersion;
 const threadsAppId = envValue("THREADS_APP_ID");
 const threadsAppSecret = envValue("THREADS_APP_SECRET");
+const threadsPublicAppUrl = (process.env.THREADS_PUBLIC_APP_URL || publicAppUrl).replace(/\/$/, "");
 const xPublicAppUrl = (process.env.X_PUBLIC_APP_URL || publicAppUrl).replace(/\/$/, "");
 const xClientId = envValue("X_CLIENT_ID");
 const xClientSecret = envValue("X_CLIENT_SECRET");
@@ -10707,10 +10708,26 @@ async function instagramGraph(pathname, params = {}, accessToken = "", options =
   return body;
 }
 
-async function threadsApi(pathname, params = {}, accessToken = "", options = {}) {
+function threadsGraphBase(pathname = "") {
+  // Token exchange and refresh are unversioned. Profile, publishing, insights, and replies stay on the versioned Graph host.
+  if (pathname === "/access_token" || pathname === "/refresh_access_token" || String(pathname).includes("/oauth/")) {
+    return "https://graph.threads.net";
+  }
   const version = process.env.THREADS_API_VERSION || "v1.0";
-  const base = pathname.includes("/oauth/") ? "https://graph.threads.net" : `https://graph.threads.net/${version}`;
-  const url = new URL(`${base}${pathname}`);
+  return `https://graph.threads.net/${version}`;
+}
+
+function threadsApiErrorMessage(body, status) {
+  if (!body || typeof body !== "object") return `Threads API ${status}`;
+  const nested = body.error;
+  if (typeof nested === "string" && nested) return body.error_message || body.error_description || nested;
+  if (nested && typeof nested === "object") return nested.message || nested.error_user_msg || `Threads API ${status}`;
+  if (typeof body.error_message === "string" && body.error_message) return body.error_message;
+  return "";
+}
+
+async function threadsApi(pathname, params = {}, accessToken = "", options = {}) {
+  const url = new URL(`${threadsGraphBase(pathname)}${pathname}`);
   const method = options.method || "GET";
   const payload = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
@@ -10730,11 +10747,15 @@ async function threadsApi(pathname, params = {}, accessToken = "", options = {})
     headers: method === "POST" ? { "Content-Type": "application/x-www-form-urlencoded" } : undefined,
     body: method === "POST" ? payload.toString() : undefined
   });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok || body.error) {
-    const message = body.error?.message || `Threads API ${response.status}`;
-    throw new Error(message);
+  let body = {};
+  try {
+    const parsed = await response.json();
+    body = parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    body = {};
   }
+  const message = threadsApiErrorMessage(body, response.status);
+  if (!response.ok || message) throw new Error(message || `Threads API ${response.status}`);
   return body;
 }
 
@@ -12803,6 +12824,15 @@ async function verifyThreadsAccountIdentity(account, user = null) {
   return { profile, changed: applyVerifiedThreadsProfile(account, profile, user), skipped: false };
 }
 
+function threadsExpiryFromSeconds(expiresIn, now = Date.now()) {
+  const seconds = Number(expiresIn);
+  // Threads documents expires_in in seconds, about 60 days for a long-lived token.
+  // Reject missing, zero, and millisecond-sized values so a bad field cannot be stored as a decades-long expiry.
+  const maxSeconds = 90 * 24 * 60 * 60;
+  if (!Number.isFinite(seconds) || seconds <= 0 || seconds > maxSeconds) return "";
+  return new Date(now + Math.round(seconds) * 1000).toISOString();
+}
+
 async function refreshThreadsAccount(model, account, user = null) {
   if (!account) throw new Error("No Threads account is stored.");
   const accessToken = tokenForThreadsAccount(account);
@@ -12812,19 +12842,41 @@ async function refreshThreadsAccount(model, account, user = null) {
     grant_type: "th_refresh_token",
     access_token: accessToken
   });
-  if (!token?.access_token) throw new Error("Threads token renewal returned no access token.");
+  if (!token?.access_token || typeof token.access_token !== "string") throw new Error("Threads token renewal returned no access token.");
+  const expiresAt = threadsExpiryFromSeconds(token.expires_in);
+  if (!expiresAt) throw new Error("Threads token renewal returned an unusable expiry.");
+  const stored = encryptedToken(token.access_token);
+  if (!stored) throw new Error("Threads token renewal could not be stored.");
+  const previous = {
+    credential: account.credential,
+    credentialUpdatedAt: account.credentialUpdatedAt,
+    tokenType: account.tokenType,
+    tokenExpiresAt: account.tokenExpiresAt,
+    status: account.status,
+    connectedAt: account.connectedAt,
+    connectionEvidence: account.connectionEvidence
+  };
   const updatedAt = new Date().toISOString();
-  account.credential = encryptedToken(token.access_token);
+  account.credential = stored;
   account.credentialUpdatedAt = updatedAt;
   account.tokenType = token.token_type || account.tokenType || "bearer";
-  account.tokenExpiresAt = token.expires_in
-    ? new Date(Date.now() + Number(token.expires_in) * 1000).toISOString()
-    : account.tokenExpiresAt || null;
+  account.tokenExpiresAt = expiresAt;
   account.status = "connected";
   account.connectedAt = account.connectedAt || updatedAt;
   account.connectionEvidence = "Threads long-lived access token renewed server-side.";
   clearProviderTokenErrors(account);
-  await saveModelForUser(model, user);
+  try {
+    await saveModelForUser(model, user);
+  } catch (error) {
+    account.credential = previous.credential;
+    account.credentialUpdatedAt = previous.credentialUpdatedAt;
+    account.tokenType = previous.tokenType;
+    account.tokenExpiresAt = previous.tokenExpiresAt;
+    account.status = previous.status;
+    account.connectedAt = previous.connectedAt;
+    account.connectionEvidence = previous.connectionEvidence;
+    throw error;
+  }
   return account;
 }
 
@@ -13254,6 +13306,7 @@ async function usableThreadsAccount(model, options = {}) {
     try {
       return await refreshThreadsAccount(model, account, options.user || null);
     } catch (error) {
+      account.needsReconnect = true;
       await markProviderReconnectNeeded(model, account, "Threads", error.message, options.user || null);
       throw error;
     }
@@ -13776,31 +13829,40 @@ async function requireThreadsAccountForRead(req, res, purpose = "read Threads da
   return { sharedModel, model, session, account, accessToken: tokenForThreadsAccount(account), verifiedProfile };
 }
 
-async function exchangeThreadsCode(code) {
+async function exchangeThreadsCode(code, redirectUri = threadsRedirectUri()) {
   if (!threadsAppId || !threadsAppSecret) throw new Error("THREADS_APP_ID and THREADS_APP_SECRET are required for token exchange.");
+  const callbackUri = redirectUri || threadsRedirectUri();
   const shortLived = await threadsApi("/oauth/access_token", {
     client_id: threadsAppId,
     client_secret: threadsAppSecret,
     grant_type: "authorization_code",
-    redirect_uri: threadsRedirectUri(),
+    redirect_uri: callbackUri,
     code
   }, "", { method: "POST" });
+  if (!shortLived?.access_token || typeof shortLived.access_token !== "string") {
+    throw new Error("Threads authorization-code exchange returned no access token.");
+  }
   const longLived = await threadsApi("/access_token", {
     grant_type: "th_exchange_token",
     client_secret: threadsAppSecret,
     access_token: shortLived.access_token
   });
-  const accessToken = longLived.access_token || shortLived.access_token;
-  const me = await threadsApi("/me", { fields: "id,username,name" }, accessToken);
+  if (!longLived?.access_token || typeof longLived.access_token !== "string") {
+    throw new Error("Threads long-lived token exchange returned no access token.");
+  }
+  const expiresAt = threadsExpiryFromSeconds(longLived.expires_in);
+  if (!expiresAt) throw new Error("Threads long-lived token exchange returned an unusable expiry.");
+  const me = await threadsApi("/me", { fields: "id,username,name" }, longLived.access_token);
   if (!me?.id) throw new Error("Threads /me returned no provider account id; the connection cannot be stored safely.");
   const rawScopes = longLived.scope || shortLived.scope || "";
   const returnedScopes = Array.isArray(rawScopes)
     ? rawScopes
     : String(rawScopes).split(/[\s,]+/).map(scope => scope.trim()).filter(Boolean);
   return {
-    accessToken,
+    accessToken: longLived.access_token,
     tokenType: longLived.token_type || shortLived.token_type || "bearer",
-    expiresIn: longLived.expires_in || shortLived.expires_in || null,
+    expiresIn: Number(longLived.expires_in),
+    expiresAt,
     // A successful /me proves threads_basic. Other scopes require token-response evidence.
     scopes: [...new Set(["threads_basic", ...returnedScopes])],
     user: me
@@ -17137,7 +17199,7 @@ function instagramOAuthUrl(state = "", redirectUri = instagramRedirectUri()) {
 }
 
 function threadsRedirectUri() {
-  return `${publicAppUrl}/api/oauth/threads/callback`;
+  return `${configuredPublicBaseUrl(threadsPublicAppUrl)}/api/oauth/threads/callback`;
 }
 
 function xRedirectUri() {
@@ -17193,7 +17255,7 @@ function secureInstagramOAuthReady(req) {
 }
 
 function secureThreadsOAuthReady() {
-  return publicAppUrl.startsWith("https://");
+  return threadsRedirectUri().startsWith("https://");
 }
 
 function secureXOAuthReady() {
@@ -17248,7 +17310,7 @@ function instagramSecurityWarning(req) {
 
 function threadsSecurityWarning() {
   if (secureThreadsOAuthReady()) return null;
-  return "Threads OAuth requires an HTTPS callback for this flow. Set PUBLIC_APP_URL to the HTTPS URL that serves /api/oauth/threads/callback, then add the matching callback URL in the Threads dashboard.";
+  return "Threads OAuth requires an HTTPS callback for this flow. Set THREADS_PUBLIC_APP_URL or PUBLIC_APP_URL to the HTTPS URL that serves /api/oauth/threads/callback, then add the matching callback URL in the Threads dashboard.";
 }
 
 function xSecurityWarning() {
@@ -18798,10 +18860,20 @@ async function attemptQueuedVariantPublish(model, item, options = {}) {
           ? { media_type: "IMAGE", image_url: imageUrl, text: threadText }
           : { media_type: "TEXT", text: threadText };
       if (!live) return { ok: true, provider: "threads", dryRun: true, account: publicAccount(account), wouldCreate: payload, ...base };
-      const token = tokenForThreadsAccount(account);
-      const container = await threadsApi(`/${account.providerAccountId}/threads`, payload, token, { method: "POST" });
-      const publish = await threadsApi(`/${account.providerAccountId}/threads_publish`, { creation_id: container.id }, token, { method: "POST" });
-      return { ok: true, provider: "threads", dryRun: false, account: publicAccount(account), container, publish, providerPostId: publish.id || null, ...base };
+      let liveAccount = account;
+      try {
+        liveAccount = await usableThreadsAccount(model, { refresh: true, user: options.user || null });
+      } catch (error) {
+        return publishBlocked("threads", item, `Reconnect Threads OAuth before Social Cues can publish. ${error.message}`, { connectRoute: "/api/oauth/threads/start" });
+      }
+      if (!liveAccount || !isRealConnectedAccount(liveAccount) || !tokenForThreadsAccount(liveAccount)) {
+        return publishBlocked("threads", item, "Connect Threads OAuth before Social Cues can publish.", { connectRoute: "/api/oauth/threads/start", requiredScopes: ["threads_basic", "threads_content_publish"] });
+      }
+      const token = tokenForThreadsAccount(liveAccount);
+      const container = await threadsApi(`/${liveAccount.providerAccountId}/threads`, payload, token, { method: "POST" });
+      if (!container?.id) return publishBlocked("threads", item, "Threads did not return a creation id.");
+      const publish = await threadsApi(`/${liveAccount.providerAccountId}/threads_publish`, { creation_id: container.id }, token, { method: "POST" });
+      return { ok: true, provider: "threads", dryRun: false, account: publicAccount(liveAccount), container, publish, providerPostId: publish.id || null, ...base };
     }
 
     if (item.variant.platform === "x") {
@@ -20577,7 +20649,8 @@ async function route(req, res) {
     if (provider === "threads") {
       if (!secureThreadsOAuthReady()) return json(res, 409, { ok: false, error: threadsSecurityWarning() });
       if (!threadsAppId) return json(res, 409, { ok: false, error: "THREADS_APP_ID is not configured." });
-      state = createOAuthState(model, "threads", "threads", oauthOwnerFields(session));
+      const redirectUri = threadsRedirectUri();
+      state = createOAuthState(model, "threads", "threads", { ...oauthOwnerFields(session), redirectUri });
       authUrl = threadsOAuthUrl(state);
     } else if (provider === "x") {
       if (!secureXOAuthReady()) return json(res, 409, { ok: false, error: xSecurityWarning() });
@@ -20662,19 +20735,21 @@ async function route(req, res) {
   }
 
   if (url.pathname === "/api/oauth/threads/start" && req.method === "GET") {
+    const threadsCallback = escapeHtml(threadsRedirectUri());
     if (!secureThreadsOAuthReady()) {
-      return html(res, 200, `<h1>HTTPS callback needed</h1><p>${threadsSecurityWarning()}</p><p>Current Threads callback:</p><p><code>${threadsRedirectUri()}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>HTTPS callback needed</h1><p>${escapeHtml(threadsSecurityWarning() || "")}</p><p>Current Threads callback:</p><p><code>${threadsCallback}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     if (!threadsAppId) {
-      return html(res, 200, `<h1>Threads app id needed</h1><p>Add <code>THREADS_APP_ID</code> and <code>THREADS_APP_SECRET</code> to <code>outputs/Social Cues-testable-app/.env</code>, then restart Social Cues.</p><p>Use this redirect URI in Threads app settings:</p><p><code>${threadsRedirectUri()}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>Threads app id needed</h1><p>Add <code>THREADS_APP_ID</code> and <code>THREADS_APP_SECRET</code> to <code>outputs/Social Cues-testable-app/.env</code>, then restart Social Cues.</p><p>Use this redirect URI in Threads app settings:</p><p><code>${threadsCallback}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     if (url.searchParams.get("setup") === "1") {
-      return html(res, 200, `<h1>Threads redirect whitelist</h1><p>Meta blocks Threads OAuth until this exact callback is saved in the Threads app Client OAuth Settings:</p><p><code>${threadsRedirectUri()}</code></p><p>Turn on <strong>Client OAuth Login</strong> and <strong>Web OAuth Login</strong>, then add the callback under <strong>Valid OAuth Redirect URIs</strong>.</p><p>Reported symptom: <code>error_code 1349168 URL Blocked</code>.</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>Threads redirect whitelist</h1><p>Meta blocks Threads OAuth until this exact callback is saved in the Threads app Client OAuth Settings:</p><p><code>${threadsCallback}</code></p><p>Turn on <strong>Client OAuth Login</strong> and <strong>Web OAuth Login</strong>, then add the callback under <strong>Valid OAuth Redirect URIs</strong>.</p><p>Reported symptom: <code>error_code 1349168 URL Blocked</code>.</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const model = await getModel();
     const session = await oauthStartSession(model, req);
     if (runtimeMode === "vercel" && !session) return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then connect Threads from inside the app.</p><p><a href="/app">Back to Social Cues</a></p>`);
-    const state = createOAuthState(model, "threads", "threads", oauthOwnerFields(session));
+    const redirectUri = threadsRedirectUri();
+    const state = createOAuthState(model, "threads", "threads", { ...oauthOwnerFields(session), redirectUri });
     await saveModel(model);
     res.writeHead(302, { Location: threadsOAuthUrl(state) });
     return res.end();
@@ -20692,9 +20767,13 @@ async function route(req, res) {
     }
     const sharedModel = await getModel();
     const session = await sessionFromRequest(sharedModel, req);
-    const stateCheck = consumeOAuthState(sharedModel, "threads", state, { session });
+    const stateCheck = consumeOAuthState(sharedModel, "threads", state, {
+      session,
+      allowSignedRecovery: !localWorkspacePersistence,
+      requireSessionOwner: Boolean(localWorkspacePersistence)
+    });
     if (!stateCheck.ok) {
-      await saveModel(sharedModel);
+      if (!localWorkspacePersistence) await saveModel(sharedModel);
       return html(res, 400, `<h1>Threads OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
@@ -20722,19 +20801,22 @@ async function route(req, res) {
     let exchangeSucceeded = false;
     let persistenceCheck = null;
     try {
-      const token = await exchangeThreadsCode(code);
+      const token = await exchangeThreadsCode(code, stateCheck.record.redirectUri || threadsRedirectUri());
+      const expiresAt = token.expiresAt || threadsExpiryFromSeconds(token.expiresIn);
+      if (!expiresAt) throw new Error("Threads long-lived token exchange returned an unusable expiry.");
       account.status = "connected";
-      account.handle = token.user?.username ? `@${token.user.username}` : token.user?.name || "Threads";
+      account.handle = token.user?.username ? `@${String(token.user.username)}` : token.user?.name || "Threads";
       account.name = token.user?.name || account.name || "Threads";
       account.connectedAt = new Date().toISOString();
       account.oauthProvider = "threads";
       Object.assign(account, ownerPatch);
-      account.providerAccountId = token.user?.id || null;
+      account.providerAccountId = token.user?.id ? String(token.user.id) : null;
       account.scopes = token.scopes;
       account.credential = encryptedToken(token.accessToken);
       account.tokenType = token.tokenType;
-      account.tokenExpiresAt = token.expiresIn ? new Date(Date.now() + token.expiresIn * 1000).toISOString() : null;
+      account.tokenExpiresAt = expiresAt;
       account.connectionEvidence = `Threads OAuth verified ${account.handle || account.name} as provider account ${account.providerAccountId}.`;
+      clearProviderTokenErrors(account);
       model.integrations.threads = "Threads connected and token stored";
       exchangeSucceeded = true;
     } catch (exchangeError) {
@@ -20746,7 +20828,8 @@ async function route(req, res) {
       model.integrations.threads = account.connectionEvidence;
     }
     renewOAuthReturnSession(res, sharedModel, model, owner, stateCheck.record, req, session);
-    if (owner && model !== sharedModel) await saveModel(sharedModel);
+    // Saving the shared model and the owner view as two revisions conflicts on the local workspace store.
+    if (owner && model !== sharedModel && !localWorkspacePersistence) await saveModel(sharedModel);
     await saveModelForUser(model, owner);
     if (exchangeSucceeded) {
       persistenceCheck = await confirmPersistedProviderAccount(owner, "threads", account.providerAccountId, sharedModel, account);
@@ -20775,7 +20858,12 @@ async function route(req, res) {
         persistencePending: Boolean(persistenceCheck?.pending)
       }
     });
-    await saveModel(sharedModel);
+    if (!localWorkspacePersistence) await saveModel(sharedModel);
+    else if (owner && model !== sharedModel) {
+      model.oauthEvents = cloneJson(sharedModel.oauthEvents || []);
+      model.oauthConsumedStates = cloneJson(sharedModel.oauthConsumedStates || []);
+      await saveModelForUser(model, owner);
+    }
     return html(res, 200, oauthReturnBody("Threads", model.integrations.threads, {
       provider: "threads",
       status: exchangeSucceeded ? "connected" : "error",
@@ -28804,6 +28892,7 @@ async function route(req, res) {
       return json(res, 409, { ok: false, error: "Set approved:true or confirm:SEND_THREADS_REPLY before sending the reply.", wouldCreate: payload });
     }
     const container = await threadsApi(`/${account.providerAccountId}/threads`, payload, accessToken, { method: "POST" });
+    if (!container?.id) return json(res, 502, { ok: false, error: "Threads did not return a creation id." });
     const publish = await threadsApi(`/${account.providerAccountId}/threads_publish`, { creation_id: container.id }, accessToken, { method: "POST" });
     if (session?.user) {
       await recordDurableResponseAction(session.user, {
@@ -28874,10 +28963,20 @@ async function route(req, res) {
     if (!live) return json(res, 200, { ok: true, dryRun: true, provider: "threads", account: publicAccount(account), gate, wouldCreate: payload, liveSubmitRequires: "Send { live: true, approved: true } only after explicit user approval and Threads publish permission." });
     if (!approved) return json(res, 409, { ok: false, provider: "threads", error: "Set approved:true or confirm:SEND_THREADS_POST before live Threads publish.", gate, wouldCreate: payload });
     if (!gate.ready) return respondGate(res, gate);
-    const token = tokenForThreadsAccount(account);
-    const container = await threadsApi(`/${account.providerAccountId}/threads`, payload, token, { method: "POST" });
-    const publish = await threadsApi(`/${account.providerAccountId}/threads_publish`, { creation_id: container.id }, token, { method: "POST" });
-    return json(res, 200, { ok: true, dryRun: false, provider: "threads", account: publicAccount(account), container, publish });
+    let liveAccount = account;
+    try {
+      liveAccount = await usableThreadsAccount(model, { refresh: true, user: session?.user || null });
+    } catch (error) {
+      return json(res, 409, { ok: false, error: `Reconnect Threads OAuth before Social Cues can publish. ${error.message}`, connectRoute: "/api/oauth/threads/start" });
+    }
+    if (!liveAccount || !tokenForThreadsAccount(liveAccount)) {
+      return json(res, 409, { ok: false, error: "Reconnect Threads OAuth before Social Cues can publish.", connectRoute: "/api/oauth/threads/start" });
+    }
+    const token = tokenForThreadsAccount(liveAccount);
+    const container = await threadsApi(`/${liveAccount.providerAccountId}/threads`, payload, token, { method: "POST" });
+    if (!container?.id) return json(res, 502, { ok: false, error: "Threads did not return a creation id." });
+    const publish = await threadsApi(`/${liveAccount.providerAccountId}/threads_publish`, { creation_id: container.id }, token, { method: "POST" });
+    return json(res, 200, { ok: true, dryRun: false, provider: "threads", account: publicAccount(liveAccount), container, publish });
   }
 
   if (url.pathname === "/api/responses" && req.method === "GET") {

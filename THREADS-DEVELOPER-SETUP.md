@@ -10,11 +10,13 @@ Local app URL:
 http://127.0.0.1:4177
 ```
 
-OAuth redirect URI:
+OAuth redirect URI sent to Threads:
 
 ```text
-http://127.0.0.1:4177/api/oauth/threads/callback
+https://socialcuesapp.com/api/oauth/threads/callback
 ```
+
+This is the address to save under Valid OAuth Redirect URIs. Social Cues builds it from `THREADS_PUBLIC_APP_URL`, then `PUBLIC_APP_URL`, and uses `https://socialcuesapp.com` when those are missing or point at this computer. It does not follow the browser's address.
 
 Social Cues status check:
 
@@ -33,4 +35,4 @@ Do not put `THREADS_APP_SECRET` in browser code or chat.
 
 ## Current Backend State
 
-Social Cues can start the Threads OAuth redirect and receive the callback. The callback records that Threads returned an authorization code. The next production step is token exchange, encrypted token storage, Threads user id storage, and connecting scheduled Social Cues Queue items to the Threads publishing API.
+Social Cues starts the Threads login, exchanges the return code for a long-lived token, stores that token encrypted, and refreshes it before it expires. The Threads dashboard must whitelist the redirect URI above, with Client OAuth Login and Web OAuth Login turned on.
