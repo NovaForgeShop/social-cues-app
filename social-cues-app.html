@@ -2024,7 +2024,7 @@
           <button class="secondary" id="previewSelfLaunch" type="button">Preview selected evidence</button>
           <div id="selfLaunchPreview" hidden>
             <p id="selfLaunchSnapshotMeta"></p>
-            <pre id="selfLaunchPreviewText" tabindex="0" aria-label="Selected evidence and draft text"></pre>
+            <pre id="selfLaunchPreviewText" tabindex="0" aria-label="Selected evidence (private; not copied into the draft caption)"></pre>
           </div>
           <div class="actions" style="justify-content:flex-start">
             <button class="primary" id="createSelfLaunch" type="button" disabled>Create editable draft</button>
@@ -6067,6 +6067,11 @@
           capturedAt: snapshot.capturedAt, text: selfLaunchEvidenceText(snapshot) };
       } catch { return unavailable; }
     }
+    // Customer-facing caption for a new evidence draft. Deliberately independent of record
+    // contents: source IDs, URLs, times and operator notes stay in evidenceSnapshot (private).
+    function selfLaunchDraftCaption(snapshot) {
+      return "Draft caption: write the customer-facing post here.\nSelected evidence stays private in Saved evidence and is not copied into this caption.";
+    }
     // End self-launch evidence pure helpers.
 
     function renderSavedEvidence(campaign) {
@@ -6099,7 +6104,8 @@
       $("#selfLaunchPreview").hidden = !state.preview;
       $("#selfLaunchPreviewText").textContent = state.preview?.text || "";
       $("#selfLaunchSnapshotMeta").textContent = state.preview
-        ? "Snapshot: " + state.preview.snapshot.capturedAt + ". Draft platforms: " + state.preview.platforms.map(item => item.name || item.id).join(", ") : "";
+        ? "Snapshot: " + state.preview.snapshot.capturedAt + ". Draft platforms: " + state.preview.platforms.map(item => item.name || item.id).join(", ")
+          + ". Evidence stays private; the new draft starts with a neutral caption." : "";
       $("#openSelfLaunchDraft").hidden = !state.createdId;
       $$("#manualProofList [data-evidence-proof]").forEach(input => {
         input.checked = state.selectedIds.includes(input.dataset.evidenceProof);
@@ -6123,13 +6129,14 @@
     }
 
     function buildSelfLaunchDraft(preview) {
-      const campaign = buildCampaignFromIdea("Social Cues self-launch: selected manual evidence", preview.text, "Launch product");
+      const caption = selfLaunchDraftCaption(preview.snapshot);
+      const campaign = buildCampaignFromIdea("Social Cues self-launch: selected manual evidence", caption, "Launch product");
       campaign.evidenceSnapshot = clone(preview.snapshot);
       campaign.variants = preview.platforms.map(platform => ({
         id: uid(platform.id),
         platform: platform.id,
         status: "draft",
-        copy: preview.text,
+        copy: caption,
         tags: clone(platform.tags || []),
         videoSpec: platformVideoSpec(platform.id),
         videoHashtags: videoHashtags(platform.id, campaign),
@@ -6138,7 +6145,7 @@
         fit: platform.fit,
         connector: platform.connector,
         disclosure: campaign.disclosure,
-        flags: claimFlags(preview.text),
+        flags: claimFlags(caption),
         updatedAt: new Date().toISOString()
       }));
       return campaign;

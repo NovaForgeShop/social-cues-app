@@ -89,7 +89,8 @@ test("draft builder reuses local campaign metadata and never generic success-sto
   const source = block("function buildSelfLaunchDraft(", "async function createSelfLaunchCampaign(");
   assert.match(source, /buildCampaignFromIdea\(/);
   assert.match(source, /evidenceSnapshot = clone\(preview.snapshot\)/);
-  assert.match(source, /copy: preview.text/);
+  assert.match(source, /copy: caption/);
+  assert.doesNotMatch(source, /copy: preview\.text|buildCampaignFromIdea\([^)]*preview\.text/);
   assert.match(source, /status: "draft"/);
   assert.doesNotMatch(source, /fetch\(|platformCopy\(|saveModel\(/);
   const save = block("async function createSelfLaunchCampaign(", "function comingSoonCopy(");

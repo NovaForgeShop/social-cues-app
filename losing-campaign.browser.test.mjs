@@ -3,12 +3,12 @@ import { randomUUID, createHash } from "node:crypto";
 import { mkdir, readFile, writeFile, access } from "node:fs/promises";
 import path from "node:path";
 import { chromium, webkit } from "playwright";
-import { createLocalPilot, projectRoot, syntheticPromoCode, syntheticSecondPromoCode } from "./scripts/run-local-pilot.mjs";
+import { createLocalPilot, projectRoot } from "./scripts/run-local-pilot.mjs";
 
 const output = path.join(projectRoot, ".tmp", "p12-browser-" + Date.now());
 await mkdir(output, { recursive: true });
 const pilot = await createLocalPilot();
-const email = "p12-" + randomUUID() + "@example.test", password = "Synthetic-only-" + randomUUID() + "!";
+const email = "barton.cory.m+p12-" + randomUUID() + "@gmail.com", password = "Synthetic-only-" + randomUUID() + "!";
 const evidence = { checks: 0, applicationRoutesMocked: false, injectedFailures: ["Browser suppresses an actually successful creation response once",
   "During each copy-preview phase, queue a real normal save and delay then suppress its successful response"],
   phases: [], requests: [], externalBrowserDispatched: 0, externalBrowserBlocked: 0, cleanupComplete: false };
@@ -61,7 +61,7 @@ try {
   ca = await context(desktop, "A", { width: 1440, height: 1000 }); cb = await context(mobile, "B", { width: 390, height: 844 });
   a = await ca.newPage(); b = await cb.newPage();
   phase("fresh synthetic signup and real campaign/evidence fixture");
-  await signup(a, email, syntheticPromoCode); await studio(a); await a.locator("#newCampaign").click(); await settle(a);
+  await signup(a, email, ""); await studio(a); await a.locator("#newCampaign").click(); await settle(a);
   await a.evaluate(async () => {
     const campaign = activeCampaign(); campaign.title = "SYNTHETIC P12 saved campaign"; campaign.brief = "Initial saved text";
     campaign.variants = [{ id: "synthetic-original-variant", campaignId: campaign.id, platform: "facebook", copy: "Original approved copy", status: "approved",
@@ -230,7 +230,7 @@ try {
 
   phase("another authenticated account cannot import the file into its workspace");
   cc = await context(desktop, "C", { width: 1200, height: 900 }); c = await cc.newPage();
-  await signup(c, "p12-other-" + randomUUID() + "@example.test", syntheticSecondPromoCode);
+  await signup(c, "barton.cory.m+p12-other-" + randomUUID() + "@gmail.com", "");
   const otherBefore = await bytes(), postsBeforeOther = evidence.requests.length;
   await importFile(c, thirdFile.path, "error");
   check((await c.locator("#losingCampaignStatus").textContent()).includes("different workspace") && await c.locator("#createLosingCampaign").isDisabled(), "cross-account workspace context rejects before creation");

@@ -132,7 +132,9 @@ for (const profile of [
     check(attempts.slice(0, 3).every(item => item.campaigns.find(c => c.evidenceSnapshot).id === pending.id), "all retries use the same campaign identity");
     check(persisted.campaigns.filter(item => item.id === pending.id).length === 1, "retry after lost response does not duplicate draft");
     check(attempts.slice(0, 3).every(item => JSON.stringify(item.campaigns.find(c => c.evidenceSnapshot).variants) === JSON.stringify(draft.variants)), "retry preserves variant identities and contents");
-    check(draft.brief === previewText && draft.variants.every(item => item.copy === previewText && item.status === "draft"), "preview exactly matches editable brief and unapproved variants");
+    const caption = draft.variants[0]?.copy || "";
+    check(caption && draft.brief === caption && !["Source record:", "SYNTHETIC operator note", "https://example.test/", "Recorded posting time"].some(item => caption.includes(item))
+      && draft.variants.every(item => item.copy === caption && item.status === "draft"), "editable brief and unapproved variants start from a neutral caption without private evidence");
     check(JSON.stringify(draft.evidenceSnapshot) === JSON.stringify(previewSnapshot), "saved draft retains the exact selected snapshot");
     check(await preservedState() === before, "successful creation preserves source proof approval queue and readiness");
     check(await page.locator("#createSelfLaunch").isDisabled() && await page.locator("#previewSelfLaunch").isDisabled(), "completed form cannot accidentally create another draft");
@@ -146,9 +148,9 @@ for (const profile of [
     check(JSON.stringify(persisted.campaigns.find(item => item.id === draft.id).evidenceSnapshot) === snapshotBeforeCorrection, "source correction does not rewrite existing draft snapshot");
     check(await page.locator("#selfLaunchPreviewText").innerText() === previewText, "reviewed snapshot stays frozen after source correction");
     await page.locator("#openSelfLaunchDraft").click();
-    check(await page.locator("#campaignTitleInput").isVisible() && await page.locator("#briefInput").inputValue() === previewText, "created campaign opens in existing editable campaign lane");
+    check(await page.locator("#campaignTitleInput").isVisible() && await page.locator("#briefInput").inputValue() === caption, "created campaign opens in existing editable campaign lane");
     const save = page.waitForResponse(response => new URL(response.url()).pathname === "/api/model" && response.request().method() === "POST");
-    await page.locator("#briefInput").fill(previewText + "\nSYNTHETIC operator edit.");
+    await page.locator("#briefInput").fill(caption + "\nSYNTHETIC operator edit.");
     await page.locator("#saveCampaign").click();
     await save;
     check(persisted.campaigns.find(item => item.id === draft.id).brief.endsWith("SYNTHETIC operator edit."), "operator can edit draft through existing save flow");

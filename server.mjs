@@ -75,6 +75,7 @@ import {
   HeyGenDurableRepositoryError,
   sanitizeHeyGenDurableRepositoryError
 } from "./heygen-durable-repository.mjs";
+import { maintainWorkerRuns } from "./worker-run-maintenance.mjs";
 import http from "node:http";
 import crypto from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -20615,7 +20616,7 @@ async function route(req, res) {
     const code = url.searchParams.get("code");
     const state = url.searchParams.get("state") || "";
     if (error) {
-      return html(res, 200, `<h1>Threads connection stopped</h1><p>${error}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>Threads connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     if (!code) {
       return html(res, 200, `<h1>No Threads code received</h1><p>Threads did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
@@ -20737,7 +20738,7 @@ async function route(req, res) {
     const code = url.searchParams.get("code");
     const state = url.searchParams.get("state") || "";
     if (error) {
-      return html(res, 200, `<h1>X connection stopped</h1><p>${error}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>X connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     if (!code) {
       return html(res, 200, `<h1>No X code received</h1><p>X did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
@@ -20837,7 +20838,7 @@ async function route(req, res) {
     });
     if (error) {
       oauthRuntimeLog("tiktok", "callback_provider_error", { returnedError: error });
-      return html(res, 200, `<h1>TikTok connection stopped</h1><p>${error}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>TikTok connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     if (!code) {
       oauthRuntimeLog("tiktok", "callback_missing_code", { hasState: Boolean(state) });
@@ -20934,7 +20935,7 @@ async function route(req, res) {
     const code = url.searchParams.get("code");
     const state = url.searchParams.get("state") || "";
     if (error) {
-      return html(res, 200, `<h1>Pinterest connection stopped</h1><p>${error}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>Pinterest connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     if (!code) {
       return html(res, 200, `<h1>No Pinterest code received</h1><p>Pinterest did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
@@ -21009,7 +21010,7 @@ async function route(req, res) {
     const code = url.searchParams.get("code");
     const state = url.searchParams.get("state") || "";
     if (error) {
-      return html(res, 200, `<h1>Etsy connection stopped</h1><p>${error}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>Etsy connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     if (!code) {
       return html(res, 200, `<h1>No Etsy code received</h1><p>Etsy did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
@@ -21339,7 +21340,7 @@ async function route(req, res) {
     const state = url.searchParams.get("state") || "";
     const shop = normalizeShopifyShop(url.searchParams.get("shop") || shopifyShopDomain);
     if (error) {
-      return html(res, 200, `<h1>Shopify connection stopped</h1><p>${error}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>Shopify connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     if (!code || !shop) {
       return html(res, 200, `<h1>Shopify callback incomplete</h1><p>Shopify did not return both an authorization code and a valid shop domain.</p><p><a href="/app">Back to Social Cues</a></p>`);
@@ -21414,7 +21415,7 @@ async function route(req, res) {
     const code = url.searchParams.get("code");
     const state = url.searchParams.get("state") || "";
     if (error) {
-      return html(res, 200, `<h1>Twitch connection stopped</h1><p>${error}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>Twitch connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     if (!code) {
       return html(res, 200, `<h1>No Twitch code received</h1><p>Twitch did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
@@ -21490,7 +21491,7 @@ async function route(req, res) {
     const code = url.searchParams.get("code");
     const state = url.searchParams.get("state") || "";
     if (error) {
-      return html(res, 200, `<h1>Canva connection stopped</h1><p>${error}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>Canva connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     if (!code) {
       return html(res, 200, `<h1>No Canva code received</h1><p>Canva did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
@@ -21566,7 +21567,7 @@ async function route(req, res) {
     const code = url.searchParams.get("code");
     const state = url.searchParams.get("state") || "";
     if (error) {
-      return html(res, 200, `<h1>YouTube connection stopped</h1><p>${error}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>YouTube connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     if (!code) {
       return html(res, 200, `<h1>No YouTube code received</h1><p>Google did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
@@ -21723,7 +21724,7 @@ async function route(req, res) {
     const code = url.searchParams.get("code");
     const state = url.searchParams.get("state") || "";
     if (error) {
-      return html(res, 200, `<h1>Instagram connection stopped</h1><p>${error}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>Instagram connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     if (!code) {
       return html(res, 200, `<h1>No Instagram code received</h1><p>Instagram did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
@@ -21759,7 +21760,7 @@ async function route(req, res) {
     if (account) {
       return html(res, 200, oauthReturnBody("Instagram", `Social Cues exchanged the Instagram authorization code, encrypted the token material, and stored ${account.handle || account.name || "the Instagram account"}.`, { provider: "instagram", title: "Instagram connected" }), "/app");
     }
-    return html(res, 200, `<h1>Instagram returned an authorization code</h1><p>Social Cues captured the callback but could not complete token exchange yet.</p><p>${exchangeError ? exchangeError.message : "Add the Instagram app secret and retry."}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    return html(res, 200, `<h1>Instagram returned an authorization code</h1><p>Social Cues captured the callback but could not complete token exchange yet.</p><p>${escapeHtml(exchangeError ? exchangeError.message : "Add the Instagram app secret and retry.")}</p><p><a href="/app">Back to Social Cues</a></p>`);
   }
 
   if (url.pathname === "/api/oauth/meta/callback" && req.method === "GET") {
@@ -21767,7 +21768,7 @@ async function route(req, res) {
     const code = url.searchParams.get("code");
     const state = url.searchParams.get("state") || "";
     if (error) {
-      return html(res, 200, `<h1>Meta connection stopped</h1><p>${error}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>Meta connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     if (!code) {
       return html(res, 200, `<h1>No Meta code received</h1><p>Meta did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
@@ -21817,7 +21818,7 @@ async function route(req, res) {
       const items = connected.map(account => `<li>${account.name} (${account.platform})</li>`).join("");
       return html(res, 200, oauthReturnBody("Meta", `Social Cues exchanged the authorization code, encrypted the token material, and stored the accounts it could discover from the granted permissions.<ul>${items}</ul>`, { provider: "meta", title: "Meta connected" }), "/app");
     }
-    return html(res, 200, `<h1>Meta returned an authorization code</h1><p>Social Cues captured the callback but could not complete token exchange yet.</p><p>${exchangeError ? exchangeError.message : "Add the Meta app secret and retry."}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    return html(res, 200, `<h1>Meta returned an authorization code</h1><p>Social Cues captured the callback but could not complete token exchange yet.</p><p>${escapeHtml(exchangeError ? exchangeError.message : "Add the Meta app secret and retry.")}</p><p><a href="/app">Back to Social Cues</a></p>`);
   }
 
   if (url.pathname === "/api/supabase/status" && req.method === "GET") {
@@ -23613,11 +23614,34 @@ async function route(req, res) {
       return json(res, 401, { ok: false, error: "Worker authorization failed." });
     }
     const input = req.method === "POST" ? await bodyJson(req) : {};
+    // Retention and stale-run repair stay inside this authorized cron. They use
+    // the existing service-role client, keep the latest run, and never block the tick.
+    let workerRunMaintenance = { ok: true, skipped: true, reason: "not-run", abandoned: 0, deleted: 0 };
+    try {
+      workerRunMaintenance = await maintainWorkerRuns({
+        request: (pathname, options) => optionalSupabaseRequest(pathname, options),
+        enabled: supabaseEnabled
+      });
+      if (!workerRunMaintenance.ok) {
+        console.log(JSON.stringify({
+          event: "worker_run_maintenance_incomplete",
+          reason: workerRunMaintenance.reason || "incomplete",
+          abandoned: workerRunMaintenance.abandoned || 0,
+          deleted: workerRunMaintenance.deleted || 0
+        }));
+      }
+    } catch (error) {
+      console.log(JSON.stringify({
+        event: "worker_run_maintenance_failed",
+        message: String(error?.message || error).slice(0, 300)
+      }));
+      workerRunMaintenance = { ok: false, skipped: true, reason: "error", abandoned: 0, deleted: 0 };
+    }
     const result = await runDurableWorkerTick({
       trigger: runtimeMode === "vercel" ? "vercel-cron" : "local-manual",
       limit: Math.max(1, Math.min(Number(input.limit || workerBatchSize), 25))
     });
-    return json(res, result.ready ? 200 : 503, result);
+    return json(res, result.ready ? 200 : 503, { ...result, workerRunMaintenance });
   }
 
   if (url.pathname === "/api/workers/status" && req.method === "GET") {
