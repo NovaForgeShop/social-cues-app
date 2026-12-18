@@ -22807,7 +22807,11 @@ async function route(req, res) {
       const durable = Boolean(persistence.repository);
       const application = heygenApplicationFor({
         repository: persistence.repository,
-        persistStateLedger: async () => saveModelForUser(context.model, context.session.user)
+        persistStateLedger: async () => {
+          if (Array.isArray(context.model.heygenOAuthStates)) {
+            context.sharedModel.heygenOAuthStates = cloneJson(context.model.heygenOAuthStates);
+          }
+        }
       });
       if (!durable) {
         context.model.heygenOAuthStates = Array.isArray(context.model.heygenOAuthStates) ? context.model.heygenOAuthStates : [];
@@ -22825,7 +22829,10 @@ async function route(req, res) {
         } catch {
           // The shared owner-bound state is already consumed.
         }
-        await saveModel(context.model);
+        if (!durable && Array.isArray(context.model.heygenOAuthStates)) {
+          context.sharedModel.heygenOAuthStates = cloneJson(context.model.heygenOAuthStates);
+        }
+        await saveModel(context.sharedModel);
         if (providerError) return html(res, 200, `<h1>HeyGen connection stopped</h1><p>${escapeHtml(providerError)}</p><p><a href="/app">Back to Social Cues</a></p>`);
         if (!code) return html(res, 200, `<h1>No HeyGen code received</h1><p>HeyGen did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
         return html(res, 400, `<h1>HeyGen OAuth state rejected</h1><p>${escapeHtml("HeyGen PKCE verifier is missing. Start the connection again.")}</p><p><a href="/app">Back to Social Cues</a></p>`);
@@ -22860,8 +22867,11 @@ async function route(req, res) {
         persistenceVerified: durable
       }, req, context.session);
       if (!durable) {
-        if (context.model !== context.sharedModel && !localWorkspacePersistence) await saveModel(context.sharedModel);
+        if (Array.isArray(context.model.heygenOAuthStates)) {
+          context.sharedModel.heygenOAuthStates = cloneJson(context.model.heygenOAuthStates);
+        }
         await saveModelForUser(context.model, context.session.user);
+        if (!localWorkspacePersistence) await saveModel(context.sharedModel);
         const persistenceProof = await confirmPersistedProviderAccount(
           context.session.user,
           "heygen",
@@ -22885,7 +22895,10 @@ async function route(req, res) {
         title: "HeyGen connected"
       }), "/app");
     } catch (error) {
-      await saveModel(context.model);
+      if (Array.isArray(context.model?.heygenOAuthStates)) {
+        context.sharedModel.heygenOAuthStates = cloneJson(context.model.heygenOAuthStates);
+      }
+      await saveModel(context.sharedModel);
       const failure = publicHeygenFailure(error);
       return html(res, failure.status, `<h1>HeyGen connection unavailable</h1><p>${escapeHtml(failure.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }

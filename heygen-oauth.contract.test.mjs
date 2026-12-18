@@ -131,12 +131,15 @@ test("HeyGen redirect URI is canonical, state is owner-bound, and PKCE stays ser
   assert.match(callback, /allowSignedRecovery: false/);
   assert.match(callback, /requireSessionOwner: true/);
   assert.match(callback, /if \(providerError \|\| !code \|\| !stateCheck\.record\?\.codeVerifier\)/);
-  assert.match(callback, /await saveModel\(context\.model\)/);
+  assert.match(callback, /consumeOAuthState\(context\.sharedModel, "heygen"/);
+  assert.match(callback, /await saveModel\(context\.sharedModel\)/);
+  assert.doesNotMatch(callback, /saveModel\(context\.model\)/);
   assert.match(callback, /<h1>HeyGen connection stopped<\/h1><p>\$\{escapeHtml\(providerError\)\}<\/p>/);
   assert.match(callback, /<h1>HeyGen OAuth state rejected<\/h1><p>\$\{escapeHtml\(stateCheck\.error\)\}<\/p>/);
   assert.match(callback, /ledger: durable \? undefined : context\.model\.heygenOAuthStates/);
   assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("HeyGen connection stopped"));
-  assert.ok(callback.indexOf("await saveModel(context.model)") < callback.indexOf("No HeyGen code received"));
+  assert.ok(callback.indexOf("await saveModel(context.sharedModel)") < callback.indexOf("No HeyGen code received"));
+  assert.ok(callback.indexOf("await saveModel(context.sharedModel)") < callback.indexOf("HeyGen connection unavailable"));
   const refresh = block(serverSource, "async function refreshHeyGenAccount(", "async function usableHeyGenAccount(");
   assert.equal(refresh.includes("delete account.credential"), false);
   assert.equal(refresh.includes("delete account.refreshCredential"), false);
@@ -540,6 +543,16 @@ globalThis.fetch = async (input, init = {}) => {
     assert.equal(wrongOwnerCalls.some(call => call.grantType === "authorization_code" && call.code === "heygen-ok" && call.codeVerifier === wrongOwnerStart.verifier), false);
 
     const cancelled = await startHeyGen();
+    const sharedBeforeCancel = await readDocument();
+    sharedBeforeCancel.shared.authPromoClaims = [{ id: "promo-keep", code: "KEEPME", email: "keep@example.com" }];
+    sharedBeforeCancel.shared.heygenOAuthStates = Array.isArray(sharedBeforeCancel.shared.heygenOAuthStates) ? sharedBeforeCancel.shared.heygenOAuthStates : [];
+    sharedBeforeCancel.shared.heygenOAuthStates.push({ provider: "heygen", stateHash: "shared-ledger-keep", actorId: "other-user" });
+    sharedBeforeCancel.shared.billing = sharedBeforeCancel.shared.billing || {};
+    sharedBeforeCancel.shared.billing.paidEmails = [{ email: "paid@example.com", active: true }];
+    sharedBeforeCancel.shared.billing.webhookEvents = [{ id: "wh-keep" }];
+    sharedBeforeCancel.shared.billing.stripeEvents = [{ id: "st-keep" }];
+    sharedBeforeCancel.shared.billing.lastStripeCheckout = { id: "cs-keep" };
+    await writeFile(path.join(dataDir, "model.json"), JSON.stringify(sharedBeforeCancel));
     const cancelledResponse = await fetch(`${base}/api/oauth/heygen/callback?error=access_denied&error_description=${encodeURIComponent("<script>alert(1)</script>")}&state=${encodeURIComponent(cancelled.state)}`, {
       headers: authHeaders
     });
@@ -548,7 +561,14 @@ globalThis.fetch = async (input, init = {}) => {
     assert.match(cancelledText, /HeyGen connection stopped/);
     assert.match(cancelledText, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
     assert.equal(cancelledText.includes("<script>"), false);
-    const cancelledRecords = walkRecords(await readDocument(), value => value.state === cancelled.state);
+    const sharedAfterCancel = await readDocument();
+    assert.deepEqual(sharedAfterCancel.shared.authPromoClaims, [{ id: "promo-keep", code: "KEEPME", email: "keep@example.com" }]);
+    assert.equal(sharedAfterCancel.shared.heygenOAuthStates.some(item => item.stateHash === "shared-ledger-keep"), true);
+    assert.deepEqual(sharedAfterCancel.shared.billing.paidEmails, [{ email: "paid@example.com", active: true }]);
+    assert.deepEqual(sharedAfterCancel.shared.billing.webhookEvents, [{ id: "wh-keep" }]);
+    assert.deepEqual(sharedAfterCancel.shared.billing.stripeEvents, [{ id: "st-keep" }]);
+    assert.deepEqual(sharedAfterCancel.shared.billing.lastStripeCheckout, { id: "cs-keep" });
+    const cancelledRecords = walkRecords(sharedAfterCancel, value => value.state === cancelled.state);
     assert.equal(cancelledRecords.some(item => item.codeVerifier), false);
     const callsBeforeCancelReplay = (await readCalls()).length;
     const cancelledReplay = await finishHeyGen("heygen-ok", cancelled.state);
