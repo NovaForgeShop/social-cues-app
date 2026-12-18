@@ -1563,21 +1563,21 @@ async function runGoogleOAuthStartScenario() {
       || location.searchParams.get("access_type") !== "offline"
       || location.searchParams.get("include_granted_scopes") !== "true"
       || location.searchParams.get("prompt") !== "consent select_account"
+      || location.searchParams.get("code_challenge_method") !== "S256"
+      || !location.searchParams.get("code_challenge")
+      || location.searchParams.has("code_verifier")
       || JSON.stringify(scopes) !== JSON.stringify(expectedScopes)
-      || !state) {
+      || !/^state-[A-Za-z0-9_-]+$/.test(state)) {
       throw new Error(`Google start fixture changed the authenticated ${platform} redirect contract`);
     }
-    let signedPayload;
+    let decodedState = null;
     try {
-      signedPayload = JSON.parse(Buffer.from(state, "base64url").toString("utf8"));
+      decodedState = JSON.parse(Buffer.from(state, "base64url").toString("utf8"));
     } catch {
-      throw new Error(`Google start fixture issued a malformed signed state for ${platform}`);
+      decodedState = null;
     }
-    if (!signedPayload?.sig || signedPayload.provider !== "youtube" || signedPayload.platform !== platform
-      || JSON.stringify(signedPayload.requestedScopes) !== JSON.stringify(expectedScopes)) {
-      throw new Error(`Google start fixture changed the signed state contract for ${platform}`);
-    }
-    return { location, scopes, state, signedPayload };
+    if (decodedState) throw new Error(`Google start fixture embedded a signed payload in the ${platform} state`);
+    return { location, scopes, state };
   };
 
   try {
@@ -1667,14 +1667,6 @@ async function runGoogleOAuthStartScenario() {
       || revision(foreignAfterDenials) !== revision(foreignAfterStarts)) {
       throw new Error("Google start fixture did not isolate two durable owner revisions from the foreign workspace");
     }
-    for (const entry of [youtube, business]) {
-      if (entry.signedPayload.ownerUserId !== ownerUserId
-        || entry.signedPayload.userId !== ownerUserId
-        || entry.signedPayload.workspaceId !== ownerWorkspaceId) {
-        throw new Error("Google start fixture did not bind signed state to the authenticated owner workspace");
-      }
-    }
-
     const rawModelSource = await readFile(modelPath, "utf8");
     const rawModel = JSON.parse(rawModelSource);
     const googleStates = (rawModel.shared?.oauthStates || []).filter(record => record.provider === "youtube");
@@ -1689,15 +1681,31 @@ async function runGoogleOAuthStartScenario() {
       || !recordMatches(youtubeRecord, "youtube", expectedYouTubeScopes)
       || !recordMatches(businessRecord, "google_business", expectedBusinessScopes)
       || googleStates.some(record => record.ownerUserId === foreignUserId || record.workspaceId === foreignWorkspaceId)
-      || rawModel.shared?.workspaces?.find(workspace => workspace.id === ownerWorkspaceId)?.ownerUserId !== ownerUserId) {
+      || rawModel.shared?.workspaces?.find(workspace => workspace.id === ownerWorkspaceId)?.ownerUserId !== ownerUserId
+      || !youtubeRecord.codeVerifier
+      || !businessRecord.codeVerifier
+      || youtubeRecord.codeVerifier === businessRecord.codeVerifier
+      || youtube.location.searchParams.get("code_challenge") !== createHash("sha256").update(youtubeRecord.codeVerifier).digest("base64url")
+      || business.location.searchParams.get("code_challenge") !== createHash("sha256").update(businessRecord.codeVerifier).digest("base64url")
+      || youtube.location.href.includes(youtubeRecord.codeVerifier)
+      || business.location.href.includes(businessRecord.codeVerifier)
+      || youtube.state.includes(youtubeRecord.codeVerifier)
+      || business.state.includes(businessRecord.codeVerifier)) {
       throw new Error("Google start fixture did not durably isolate both OAuth states to the owner workspace");
     }
+    assertGoogleStartPrivateMarkersAbsent(
+      [anonymous.text, invalidSession.text, youtubeStart.location, businessStart.location,
+        ownerAfterYouTube.body, ownerAfterBusiness.body, foreignAfterStarts.body, stdout, stderr],
+      [youtubeRecord.codeVerifier, businessRecord.codeVerifier],
+      "public responses or logs"
+    );
 
     const oauthDebug = await shopifyScenarioResponse(scenarioBaseUrl, "/api/oauth/debug-log", ownerAuth);
     if (oauthDebug.status !== 200
       || !oauthDebug.body?.rows?.filter(row => row.provider === "youtube" && row.event === "state_issued").length) {
       throw new Error("Google start fixture could not read the sanitized owner OAuth audit");
     }
+    assertGoogleStartPrivateMarkersAbsent(oauthDebug.body, [youtubeRecord.codeVerifier, businessRecord.codeVerifier], "OAuth debug log");
     const publicModels = [ownerBeforeDenials, foreignBeforeDenials, ownerAfterDenials, foreignAfterDenials,
       ownerAfterYouTube, ownerAfterBusiness, foreignAfterStarts];
     if (publicModels.some(response => /"oauthStates"|"oauthConsumedStates"|"oauthEvents"/u.test(JSON.stringify(response.body)))) {
@@ -1738,7 +1746,8 @@ async function runGoogleOAuthStartScenario() {
       businessStatus: businessStart.status,
       youtubeScopes: youtube.scopes,
       businessScopes: business.scopes,
-      signedStates: true,
+      opaqueStates: true,
+      pkce: "S256",
       distinctStates: true,
       revisionsAdvanced: true,
       ownerWorkspaceBound: true,

@@ -2379,7 +2379,12 @@ async function providerLiveProbe(providerId, model = {}, session = null, row = {
       let businessAccount = googleBusinessAccountWithScope(model, session?.user || null);
       if (!businessAccount) return providerProbeSkipped(providerId, "Connect Google Business Profile and approve business.manage before running a live location probe.");
       if (tokenExpiresSoon(businessAccount.tokenExpiresAt) || !tokenForYouTubeAccount(businessAccount)) {
-        businessAccount = await refreshYouTubeAccount(model, businessAccount, session?.user || null);
+        try {
+          businessAccount = await refreshYouTubeAccount(model, businessAccount, session?.user || null);
+        } catch (error) {
+          await noteGoogleRefreshFailure(model, businessAccount, error, session?.user || null);
+          throw error;
+        }
       }
       const accessToken = tokenForYouTubeAccount(businessAccount);
       if (syntheticProbeToken(accessToken)) throw new Error("Synthetic test token; provider network probe intentionally skipped.");
@@ -9694,7 +9699,10 @@ async function processTokenRefreshWorkerJob(job, registry) {
   } catch (error) {
     const retryable = /429|rate limit|timeout|temporar|network|fetch failed|\b5\d\d\b/i.test(String(error.message || error));
     if (!retryable) {
-      if (platform === "patreon" || platform === "instagram" || platform === "tiktok") account.needsReconnect = true;
+      if (platform === "patreon" || platform === "instagram" || platform === "tiktok" || platform === "youtube") {
+        account.needsReconnect = true;
+        if (platform === "youtube") account.refreshError = error.message;
+      }
       await markProviderReconnectNeeded(model, account, platformDisplayName(platform), error.message, user).catch(() => {});
       if (isUuid(job.payload?.connectedAccountId)) {
         await optionalSupabaseRequest(`/connected_accounts?id=eq.${encodeURIComponent(job.payload.connectedAccountId)}&workspace_id=eq.${encodeURIComponent(job.workspace_id)}`, {
@@ -12450,6 +12458,51 @@ async function canvaApi(pathname, params = {}, accessToken = "", options = {}) {
   return body;
 }
 
+function googleJsonObject(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+async function readGoogleJson(response) {
+  let responseText = "";
+  try {
+    responseText = await response.text();
+  } catch {
+    responseText = "";
+  }
+  if (!String(responseText || "").trim()) return null;
+  try {
+    return googleJsonObject(JSON.parse(responseText));
+  } catch {
+    return null;
+  }
+}
+
+function googleProviderMessage(body, status, fallback = "") {
+  const source = googleJsonObject(body) || {};
+  const nested = googleJsonObject(source.error);
+  const description = typeof source.error_description === "string" ? source.error_description : "";
+  const error = typeof source.error === "string" ? source.error : "";
+  const nestedMessage = typeof nested?.message === "string" ? nested.message : "";
+  const message = String(description || nestedMessage || error || fallback || `Google API ${status}`).replace(/\s+/g, " ").trim();
+  return message.slice(0, 300) || `Google API ${status}`;
+}
+
+function googleResponseRejected(body, response) {
+  if (!response?.ok || !googleJsonObject(body)) return true;
+  if (typeof body.error === "string" && body.error) return true;
+  if (body.error && typeof body.error === "object") return true;
+  return false;
+}
+
+function googleAccessTokenExpiresAt(expiresIn, now = Date.now()) {
+  const seconds = Number(expiresIn);
+  // Google documents expires_in in seconds. Access tokens last about one hour.
+  // Reject missing, zero, and millisecond-sized values so a bad field cannot be stored as a decades-long expiry.
+  const maxSeconds = 24 * 60 * 60;
+  if (!Number.isFinite(seconds) || seconds <= 0 || seconds > maxSeconds) return "";
+  return new Date(now + Math.round(seconds) * 1000).toISOString();
+}
+
 async function googleApi(baseUrl, pathname, params = {}, accessToken = "", options = {}) {
   const url = new URL(`${baseUrl}${pathname}`);
   const method = options.method || "GET";
@@ -12465,12 +12518,13 @@ async function googleApi(baseUrl, pathname, params = {}, accessToken = "", optio
     headers,
     body: method !== "GET" && options.body !== undefined ? options.body : (method !== "GET" ? JSON.stringify(params) : undefined)
   });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok || body.error) {
-    const message = body.error_description || body.error?.message || body.error || `Google API ${response.status}`;
+  const body = await readGoogleJson(response);
+  if (googleResponseRejected(body, response)) {
+    const message = googleProviderMessage(body, response.status, response.ok ? "Google returned an unusable response." : `Google API ${response.status}`);
     const error = new Error(message);
     error.status = response.status;
-    error.providerCode = body.error?.status || body.error?.code || "";
+    const nested = googleJsonObject(body?.error);
+    error.providerCode = nested?.status || nested?.code || "";
     throw error;
   }
   return body;
@@ -12950,28 +13004,39 @@ function normalizedGoogleScopes(rawScopes = "", fallbackScopes = []) {
   return [...new Set(values.length ? values : fallbackScopes)];
 }
 
-async function exchangeGoogleOAuthCode(code, redirectUri = youtubeRedirectUri(), fallbackScopes = []) {
+async function exchangeGoogleOAuthCode(code, verifier, redirectUri = youtubeRedirectUri(), fallbackScopes = []) {
   if (!googleClientId || !googleClientSecret) throw new Error("GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are required for token exchange.");
+  if (!verifier) throw new Error("Google PKCE verifier is missing. Start the connection again.");
   const payload = new URLSearchParams({
-    code,
+    code: cleanOAuthCode(code),
     client_id: googleClientId,
     client_secret: googleClientSecret,
     redirect_uri: redirectUri,
-    grant_type: "authorization_code"
+    grant_type: "authorization_code",
+    code_verifier: verifier
   });
   const response = await fetch("https://oauth2.googleapis.com/token", {
     method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
     body: payload.toString()
   });
-  const token = await response.json().catch(() => ({}));
-  if (!response.ok || token.error) throw new Error(token.error_description || token.error || `Google token exchange ${response.status}`);
+  const token = await readGoogleJson(response);
+  if (googleResponseRejected(token, response)) {
+    throw new Error(googleProviderMessage(token, response.status, token ? `Google token exchange ${response.status}` : "Google token exchange returned an unusable response."));
+  }
+  if (typeof token.access_token !== "string" || !token.access_token) {
+    throw new Error("Google token exchange returned no access token.");
+  }
+  const expiresAt = googleAccessTokenExpiresAt(token.expires_in);
+  if (!expiresAt) throw new Error("Google token exchange returned an unusable expiry.");
+  const scopeSource = typeof token.scope === "string" || Array.isArray(token.scope) ? token.scope : "";
   return {
     accessToken: token.access_token,
-    refreshToken: token.refresh_token || "",
-    tokenType: token.token_type || "Bearer",
-    expiresIn: token.expires_in || null,
-    scope: normalizedGoogleScopes(token.scope, fallbackScopes)
+    refreshToken: typeof token.refresh_token === "string" ? token.refresh_token : "",
+    tokenType: typeof token.token_type === "string" && token.token_type ? token.token_type : "Bearer",
+    expiresIn: Math.round(Number(token.expires_in)),
+    expiresAt,
+    scope: normalizedGoogleScopes(scopeSource, fallbackScopes)
   };
 }
 
@@ -13056,8 +13121,8 @@ function googleBusinessDiscoveryState(error = null, accountCount = 0, locationCo
   return "discovery-error";
 }
 
-async function exchangeGoogleBusinessCode(code, redirectUri = youtubeRedirectUri()) {
-  const token = await exchangeGoogleOAuthCode(code, redirectUri, googleBusinessScopes);
+async function exchangeGoogleBusinessCode(code, verifier, redirectUri = youtubeRedirectUri()) {
+  const token = await exchangeGoogleOAuthCode(code, verifier, redirectUri, googleBusinessScopes);
   let accounts = [];
   let locations = [];
   let warnings = [];
@@ -13080,17 +13145,19 @@ async function exchangeGoogleBusinessCode(code, redirectUri = youtubeRedirectUri
   };
 }
 
-async function exchangeGoogleCode(code, redirectUri = youtubeRedirectUri()) {
-  const token = await exchangeGoogleOAuthCode(code, redirectUri, youtubeScopes);
+async function exchangeGoogleCode(code, verifier, redirectUri = youtubeRedirectUri()) {
+  const token = await exchangeGoogleOAuthCode(code, verifier, redirectUri, youtubeScopes);
   const channels = await youtubeData("/channels", {
     part: "id,snippet,statistics,contentDetails,status",
     mine: "true",
     fields: "items(id,snippet(title,customUrl,thumbnails),statistics,contentDetails,status/privacyStatus)"
   }, token.accessToken);
-  const channel = channels.items?.[0] || null;
+  const items = Array.isArray(channels?.items) ? channels.items : [];
+  const channel = items.find(item => googleJsonObject(item)?.id) || null;
+  if (!channel?.id) throw new Error("Google authorized successfully, but YouTube did not return a channel for the selected identity.");
   return {
     ...token,
-    scope: token.scope.join(" "),
+    scope: Array.isArray(token.scope) ? token.scope.join(" ") : String(token.scope || ""),
     channel
   };
 }
@@ -13803,11 +13870,48 @@ async function verifyTwitchAccount(model, account, user = null) {
   return account;
 }
 
+async function noteGoogleRefreshFailure(model, account, error, user = null) {
+  if (!account) return;
+  const label = account.platform === "youtube" ? "YouTube" : "Google";
+  const message = error?.message || "Google token refresh failed.";
+  account.needsReconnect = true;
+  account.refreshError = message;
+  try {
+    await markProviderReconnectNeeded(model, account, label, message, user);
+  } catch {
+    account.status = "not connected";
+    account.connectedAt = null;
+    account.lastTokenError = message;
+    account.connectionEvidence = `${label} token repair failed: ${message}`;
+  }
+}
+
+function restoreGoogleAccountSnapshot(account, previous) {
+  account.credential = previous.credential;
+  account.credentialUpdatedAt = previous.credentialUpdatedAt;
+  account.refreshCredential = previous.refreshCredential;
+  account.tokenType = previous.tokenType;
+  account.tokenExpiresAt = previous.tokenExpiresAt;
+  account.scopes = previous.scopes;
+  account.status = previous.status;
+  account.connectedAt = previous.connectedAt;
+  account.connectionEvidence = previous.connectionEvidence;
+  if (previous.needsReconnect) account.needsReconnect = previous.needsReconnect;
+  else delete account.needsReconnect;
+  if (previous.lastTokenError) account.lastTokenError = previous.lastTokenError;
+  else delete account.lastTokenError;
+  if (previous.refreshError) account.refreshError = previous.refreshError;
+  else delete account.refreshError;
+  if (previous.tokenValid === false) account.tokenValid = false;
+  else delete account.tokenValid;
+}
+
 async function refreshYouTubeAccount(model, account, user = null) {
   const accountLabel = account?.platform === "youtube" ? "YouTube" : "Google";
   if (!account) throw new Error(`No ${accountLabel} account is stored.`);
   const refreshToken = refreshTokenForYouTubeAccount(account);
   if (!refreshToken) throw new Error(`${accountLabel} refresh token is missing. Reconnect Google OAuth with offline access.`);
+  if (!googleClientId || !googleClientSecret) throw new Error("GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are not configured.");
   const payload = new URLSearchParams({
     client_id: googleClientId,
     client_secret: googleClientSecret,
@@ -13816,20 +13920,56 @@ async function refreshYouTubeAccount(model, account, user = null) {
   });
   const response = await fetch("https://oauth2.googleapis.com/token", {
     method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
     body: payload.toString()
   });
-  const token = await response.json().catch(() => ({}));
-  if (!response.ok || token.error) throw new Error(token.error_description || token.error || `${accountLabel} token refresh ${response.status}`);
-  account.credential = encryptedToken(token.access_token);
-  account.credentialUpdatedAt = new Date().toISOString();
-  account.tokenType = token.token_type || account.tokenType || "Bearer";
-  account.tokenExpiresAt = token.expires_in ? new Date(Date.now() + token.expires_in * 1000).toISOString() : null;
-  account.scopes = String(token.scope || account.scopes?.join(" ") || "").split(/\s+/).filter(Boolean);
+  const token = await readGoogleJson(response);
+  if (googleResponseRejected(token, response)) {
+    throw new Error(googleProviderMessage(token, response.status, token ? `${accountLabel} token refresh ${response.status}` : `${accountLabel} token refresh returned an unusable response.`));
+  }
+  if (typeof token.access_token !== "string" || !token.access_token) {
+    throw new Error(`${accountLabel} token refresh returned no access token.`);
+  }
+  const expiresAt = googleAccessTokenExpiresAt(token.expires_in);
+  if (!expiresAt) throw new Error(`${accountLabel} token refresh returned an unusable expiry.`);
+  const storedAccess = encryptedToken(token.access_token);
+  if (!storedAccess) throw new Error(`${accountLabel} token refresh could not be stored.`);
+  const nextRefresh = typeof token.refresh_token === "string" ? token.refresh_token.trim() : "";
+  const storedRefresh = nextRefresh ? encryptedToken(nextRefresh) : null;
+  if (nextRefresh && !storedRefresh) throw new Error(`${accountLabel} token refresh could not store the new refresh token.`);
+  const scopeSource = typeof token.scope === "string" || Array.isArray(token.scope) ? token.scope : "";
+  const previous = {
+    credential: account.credential,
+    credentialUpdatedAt: account.credentialUpdatedAt,
+    refreshCredential: account.refreshCredential,
+    tokenType: account.tokenType,
+    tokenExpiresAt: account.tokenExpiresAt,
+    scopes: account.scopes,
+    status: account.status,
+    connectedAt: account.connectedAt,
+    connectionEvidence: account.connectionEvidence,
+    needsReconnect: account.needsReconnect,
+    lastTokenError: account.lastTokenError,
+    refreshError: account.refreshError,
+    tokenValid: account.tokenValid
+  };
+  const updatedAt = new Date().toISOString();
+  account.credential = storedAccess;
+  account.credentialUpdatedAt = updatedAt;
+  if (storedRefresh) account.refreshCredential = storedRefresh;
+  account.tokenType = typeof token.token_type === "string" && token.token_type ? token.token_type : account.tokenType || "Bearer";
+  account.tokenExpiresAt = expiresAt;
+  account.scopes = normalizedGoogleScopes(scopeSource, account.scopes || []);
   account.status = "connected";
-  account.connectedAt = account.connectedAt || new Date().toISOString();
+  account.connectedAt = account.connectedAt || updatedAt;
   account.connectionEvidence = `${accountLabel} access token refreshed server-side.`;
-  await saveModelForUser(model, user);
+  clearProviderTokenErrors(account);
+  try {
+    await saveModelForUser(model, user);
+  } catch (error) {
+    restoreGoogleAccountSnapshot(account, previous);
+    throw error;
+  }
   return account;
 }
 
@@ -14018,7 +14158,12 @@ async function usableYouTubeAccount(model, options = {}) {
   if (!isRealConnectedAccount(account) || !hasStoredToken(account)) return account;
   if (tokenExpiresSoon(account.tokenExpiresAt) || !tokenForYouTubeAccount(account)) {
     if (!options.refresh) return account;
-    return refreshYouTubeAccount(model, account, options.user || null);
+    try {
+      return await refreshYouTubeAccount(model, account, options.user || null);
+    } catch (error) {
+      await noteGoogleRefreshFailure(model, account, error, options.user || null);
+      throw error;
+    }
   }
   return account;
 }
@@ -14544,7 +14689,7 @@ function googleBusinessCredentialPatch(token = {}, existing = null) {
     credentialUpdatedAt: connectedAt,
     refreshCredential: token.refreshToken ? encryptedToken(token.refreshToken) : existing?.refreshCredential || null,
     tokenType: token.tokenType || existing?.tokenType || "Bearer",
-    tokenExpiresAt: token.expiresIn ? new Date(Date.now() + Number(token.expiresIn) * 1000).toISOString() : existing?.tokenExpiresAt || null
+    tokenExpiresAt: token.expiresAt || googleAccessTokenExpiresAt(token.expiresIn) || existing?.tokenExpiresAt || null
   };
 }
 
@@ -14650,7 +14795,18 @@ async function syncGoogleBusinessAssets(model = {}, user = null, options = {}) {
     return { attempted: false, reason: "recent discovery is still current", authAccount: googleBusinessAuthorizationAccount(model, user), locationAccounts: googleBusinessLocationAccounts(model, user) };
   }
   if (tokenExpiresSoon(tokenAccount.tokenExpiresAt) || !tokenForYouTubeAccount(tokenAccount)) {
-    tokenAccount = await refreshYouTubeAccount(model, tokenAccount, user);
+    try {
+      tokenAccount = await refreshYouTubeAccount(model, tokenAccount, user);
+    } catch (error) {
+      await noteGoogleRefreshFailure(model, tokenAccount, error, user);
+      return {
+        attempted: false,
+        reason: error.message,
+        needsReconnect: true,
+        authAccount: googleBusinessAuthorizationAccount(model, user),
+        locationAccounts: googleBusinessLocationAccounts(model, user)
+      };
+    }
   }
   const accessToken = tokenForYouTubeAccount(tokenAccount);
   if (!accessToken) return { attempted: false, reason: "Google access token is unavailable", authAccount: googleBusinessAuthorizationAccount(model, user), locationAccounts: googleBusinessLocationAccounts(model, user) };
@@ -17926,7 +18082,7 @@ function canvaRedirectUri() {
 }
 
 function youtubeRedirectUri() {
-  return `${googlePublicAppUrl}/api/oauth/youtube/callback`;
+  return `${configuredPublicBaseUrl(googlePublicAppUrl)}/api/oauth/youtube/callback`;
 }
 
 function shopifyRedirectUri() {
@@ -18366,7 +18522,7 @@ function canvaOAuthUrl(state = "", challenge = "") {
   return `https://www.canva.com/api/oauth/authorize?${params.toString()}`;
 }
 
-function googleOAuthUrl(state = "", scopes = youtubeScopes) {
+function googleOAuthUrl(state = "", scopes = youtubeScopes, challenge = "") {
   const params = new URLSearchParams({
     client_id: googleClientId,
     redirect_uri: youtubeRedirectUri(),
@@ -18375,17 +18531,45 @@ function googleOAuthUrl(state = "", scopes = youtubeScopes) {
     state,
     access_type: "offline",
     include_granted_scopes: "true",
-    prompt: "consent select_account"
+    prompt: "consent select_account",
+    code_challenge: challenge,
+    code_challenge_method: "S256"
   });
   return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
 }
 
-function youtubeOAuthUrl(state = "") {
-  return googleOAuthUrl(state, youtubeScopes);
+function youtubeOAuthUrl(state = "", challenge = "") {
+  return googleOAuthUrl(state, youtubeScopes, challenge);
 }
 
-function googleBusinessOAuthUrl(state = "") {
-  return googleOAuthUrl(state, googleBusinessScopes);
+function googleBusinessOAuthUrl(state = "", challenge = "") {
+  return googleOAuthUrl(state, googleBusinessScopes, challenge);
+}
+
+function issueGoogleOAuth(model, session, googleBusinessMode = false) {
+  const verifier = codeVerifier();
+  const requestedScopes = googleBusinessMode ? googleBusinessScopes : youtubeScopes;
+  const platform = googleBusinessMode ? "google_business" : "youtube";
+  const redirectUri = youtubeRedirectUri();
+  const state = createOAuthState(model, "youtube", platform, {
+    ...oauthOwnerFields(session),
+    requestedScopes,
+    codeVerifier: verifier,
+    redirectUri,
+    oauthMode: platform
+  }, { opaque: true });
+  return {
+    state,
+    redirectUri,
+    requestedScopes,
+    location: googleOAuthUrl(state, requestedScopes, codeChallenge(verifier))
+  };
+}
+
+function googleOAuthSetupPage(requestedScopes = youtubeScopes) {
+  const safeRedirect = escapeHtml(youtubeRedirectUri());
+  const safeScopes = escapeHtml(requestedScopes.join(" "));
+  return `<h1>Google OAuth client needed</h1><p>Add <code>GOOGLE_CLIENT_ID</code> and <code>GOOGLE_CLIENT_SECRET</code> to the Vercel project environment, then redeploy. YouTube and Google Business Profile share this one Google OAuth client and the same callback. Social Cues does not call Google while either value is missing.</p><p>Use this redirect URI in the Google Cloud OAuth client:</p><p><code>${safeRedirect}</code></p><p>Requested scopes: <code>${safeScopes}</code></p><p><a href="/app">Back to Social Cues</a></p>`;
 }
 
 function envPresent(name) {
@@ -21430,12 +21614,19 @@ async function route(req, res) {
       state = createOAuthState(model, "canva", "canva", { ...oauthOwnerFields(session), codeVerifier: verifier });
       authUrl = canvaOAuthUrl(state, codeChallenge(verifier));
     } else if (provider === "youtube") {
+      if (!session?.user) return json(res, 401, { ok: false, error: "Sign in before connecting YouTube or Google Business Profile." });
       if (!secureYouTubeOAuthReady()) return json(res, 409, { ok: false, error: youtubeSecurityWarning() });
-      if (!googleClientId) return json(res, 409, { ok: false, error: "GOOGLE_CLIENT_ID is not configured." });
+      if (!googleClientId || !googleClientSecret) {
+        return json(res, 409, {
+          ok: false,
+          error: "GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are required before YouTube or Google Business Profile OAuth can start.",
+          missingEnv: ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"].filter(name => !envPresent(name))
+        });
+      }
       const googleBusinessMode = platform === "google_business" || url.searchParams.get("service") === "business";
-      const requestedScopes = googleBusinessMode ? googleBusinessScopes : youtubeScopes;
-      state = createOAuthState(model, "youtube", googleBusinessMode ? "google_business" : "youtube", { ...oauthOwnerFields(session), requestedScopes });
-      authUrl = googleBusinessMode ? googleBusinessOAuthUrl(state) : youtubeOAuthUrl(state);
+      const issued = issueGoogleOAuth(model, session, googleBusinessMode);
+      state = issued.state;
+      authUrl = issued.location;
     } else if (provider === "meta") {
       const redirectUri = metaRedirectUri(req);
       if (!secureOAuthReady(req)) return json(res, 409, { ok: false, error: oauthSecurityWarning(req) });
@@ -22512,40 +22703,41 @@ async function route(req, res) {
     const googleBusinessMode = url.searchParams.get("service") === "business";
     const requestedScopes = googleBusinessMode ? googleBusinessScopes : youtubeScopes;
     const oauthLabel = googleBusinessMode ? "Google Business Profile" : "YouTube";
-    if (!secureYouTubeOAuthReady()) {
-      return html(res, 200, `<h1>${oauthLabel} callback URL needed</h1><p>${youtubeSecurityWarning()}</p><p>Current Google callback:</p><p><code>${youtubeRedirectUri()}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
-    if (!googleClientId) {
-      return html(res, 200, `<h1>Google OAuth client needed</h1><p>Add <code>GOOGLE_CLIENT_ID</code> and <code>GOOGLE_CLIENT_SECRET</code> to Vercel environment variables.</p><p>Use this redirect URI in Google Cloud OAuth client settings:</p><p><code>${youtubeRedirectUri()}</code></p><p>Requested scopes: <code>${requestedScopes.join(" ")}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
     const model = await getModel();
     const session = await oauthStartSession(model, req);
-    if ((runtimeMode === "vercel" || localWorkspacePersistence) && !session) return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then connect YouTube from inside the app.</p><p><a href="/app">Back to Social Cues</a></p>`);
-    const state = createOAuthState(model, "youtube", googleBusinessMode ? "google_business" : "youtube", { ...oauthOwnerFields(session), requestedScopes });
+    if (!session?.user) return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then connect ${escapeHtml(oauthLabel)} from inside the app.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    if (!secureYouTubeOAuthReady()) {
+      return html(res, 200, `<h1>${escapeHtml(oauthLabel)} callback URL needed</h1><p>${escapeHtml(youtubeSecurityWarning() || "")}</p><p>Current Google callback:</p><p><code>${escapeHtml(youtubeRedirectUri())}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    if (!googleClientId || !googleClientSecret) return html(res, 200, googleOAuthSetupPage(requestedScopes));
+    const issued = issueGoogleOAuth(model, session, googleBusinessMode);
     await saveModel(model);
-    res.writeHead(302, { Location: googleBusinessMode ? googleBusinessOAuthUrl(state) : youtubeOAuthUrl(state) });
+    res.writeHead(302, { Location: issued.location });
     return res.end();
   }
 
   if (url.pathname === "/api/oauth/youtube/callback" && req.method === "GET") {
     const error = url.searchParams.get("error_description") || url.searchParams.get("error");
-    const code = url.searchParams.get("code");
+    const code = cleanOAuthCode(url.searchParams.get("code") || "");
     const state = url.searchParams.get("state") || "";
-    if (error) {
-      return html(res, 200, `<h1>YouTube connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
-    if (!code) {
-      return html(res, 200, `<h1>No YouTube code received</h1><p>Google did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
     const sharedModel = await getModel();
     const session = await sessionFromRequest(sharedModel, req);
     const stateCheck = consumeOAuthState(sharedModel, "youtube", state, {
       session,
-      allowSignedRecovery: !localWorkspacePersistence
+      allowSignedRecovery: false,
+      requireSessionOwner: true
     });
     if (!stateCheck.ok) {
-      await saveModel(sharedModel);
+      if (!localWorkspacePersistence) await saveModel(sharedModel);
       return html(res, 400, `<h1>YouTube OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    // A cancel or a return with no code already used the one-time state. Save that
+    // before leaving so the same link cannot be replayed.
+    if (error || !code || !stateCheck.record?.codeVerifier) {
+      await saveModel(sharedModel);
+      if (error) return html(res, 200, `<h1>YouTube connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (!code) return html(res, 200, `<h1>No YouTube code received</h1><p>Google did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, `<h1>YouTube OAuth state rejected</h1><p>${escapeHtml("Google PKCE verifier is missing. Start the connection again.")}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
@@ -22556,7 +22748,7 @@ async function route(req, res) {
     model.integrations = model.integrations || {};
     try {
       if (googleBusinessMode) {
-        const token = await exchangeGoogleBusinessCode(code);
+        const token = await exchangeGoogleBusinessCode(code, stateCheck.record.codeVerifier);
         const result = upsertGoogleBusinessAssets(model, token, owner);
         account = result.locationAccounts.find(item => String(item.providerAccountId) === String(model.activeProviderAccounts?.google_business || ""))
           || result.locationAccounts[0]
@@ -22570,7 +22762,7 @@ async function route(req, res) {
           model.integrations.google_business = "Google Business Profile consent succeeded, but Google returned no managed locations for this identity.";
         }
       } else {
-        const token = await exchangeGoogleCode(code);
+        const token = await exchangeGoogleCode(code, stateCheck.record.codeVerifier);
         const channel = token.channel || {};
         if (!channel.id) throw new Error("Google authorized successfully, but YouTube did not return a channel for the selected identity.");
         const connectedAt = new Date().toISOString();
@@ -22594,7 +22786,7 @@ async function route(req, res) {
           credentialUpdatedAt: connectedAt,
           refreshCredential: token.refreshToken ? encryptedToken(token.refreshToken) : existing?.refreshCredential || null,
           tokenType: token.tokenType,
-          tokenExpiresAt: token.expiresIn ? new Date(Date.now() + token.expiresIn * 1000).toISOString() : null,
+          tokenExpiresAt: token.expiresAt || null,
           channel,
           ...ownerPatch
         });
@@ -28965,11 +29157,8 @@ async function route(req, res) {
         await refreshYouTubeAccount(model, account, session?.user || null);
         refreshed = true;
       } catch (error) {
-        account.status = "not connected";
-        account.connectedAt = null;
-        account.connectionEvidence = `YouTube token refresh failed: ${error.message}`;
+        await noteGoogleRefreshFailure(model, account, error, session?.user || null);
         refreshError = error.message;
-        await saveModelForUser(model, session?.user || null);
       }
     }
     return json(res, 200, {
