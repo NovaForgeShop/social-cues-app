@@ -261,7 +261,8 @@ const tokenRefreshLeadByPlatformMinutes = Object.freeze({
   tiktok: 360,
   discord: 1440,
   threads: 1440,
-  instagram: 7 * 24 * 60
+  instagram: 7 * 24 * 60,
+  pinterest: 1440
 });
 const automaticPublishingEnabled = /^(1|true|yes|enabled)$/i.test(process.env.AUTOMATIC_PUBLISHING_ENABLED || "");
 const notificationEmailMaxAgeHours = Math.max(1, Math.min(Number(process.env.NOTIFICATION_EMAIL_MAX_AGE_HOURS || 24), 168));
@@ -9381,7 +9382,7 @@ async function discoverWorkerJobs() {
   for (const profile of Array.isArray(scheduledProfiles) ? scheduledProfiles : []) {
     if (!ownerByWorkspace.has(profile.workspace_id)) ownerByWorkspace.set(profile.workspace_id, profile.id);
   }
-  const supportedRefreshPlatforms = new Set(["x", "etsy", "tiktok", "twitch", "discord", "linkedin", "youtube", "threads"]);
+  const supportedRefreshPlatforms = new Set(["x", "etsy", "tiktok", "twitch", "discord", "linkedin", "pinterest", "youtube", "threads"]);
   const jobs = [];
   const hourKey = now.slice(0, 13).replace(/[-T:]/g, "");
   const dayKey = now.slice(0, 10).replace(/-/g, "");
@@ -9686,7 +9687,8 @@ async function processTokenRefreshWorkerJob(job, registry) {
     youtube: refreshYouTubeAccount,
     threads: refreshThreadsAccount,
     instagram: refreshInstagramAccount,
-    linkedin: refreshLinkedInAccount
+    linkedin: refreshLinkedInAccount,
+    pinterest: refreshPinterestAccount
   };
   const refresher = refreshers[platform];
   if (!refresher) throw new WorkerJobError(`Automatic refresh is not implemented for ${platform}.`, { blocked: true });
@@ -9701,9 +9703,9 @@ async function processTokenRefreshWorkerJob(job, registry) {
   } catch (error) {
     const retryable = /429|rate limit|timeout|temporar|network|fetch failed|\b5\d\d\b/i.test(String(error.message || error));
     if (!retryable) {
-      if (platform === "patreon" || platform === "instagram" || platform === "tiktok" || platform === "youtube" || platform === "twitch" || platform === "linkedin") {
+      if (platform === "patreon" || platform === "instagram" || platform === "tiktok" || platform === "youtube" || platform === "twitch" || platform === "linkedin" || platform === "pinterest") {
         account.needsReconnect = true;
-        if (platform === "youtube" || platform === "twitch" || platform === "linkedin") account.refreshError = error.message;
+        if (platform === "youtube" || platform === "twitch" || platform === "linkedin" || platform === "pinterest") account.refreshError = error.message;
       }
       await markProviderReconnectNeeded(model, account, platformDisplayName(platform), error.message, user).catch(() => {});
       if (isUuid(job.payload?.connectedAccountId)) {
@@ -11211,6 +11213,100 @@ function xCapabilityLanes(account = null) {
   });
 }
 
+function pinterestJsonObject(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+async function readPinterestJson(response) {
+  let responseText = "";
+  try {
+    responseText = await response.text();
+  } catch {
+    responseText = "";
+  }
+  if (!String(responseText || "").trim()) return null;
+  try {
+    return pinterestJsonObject(JSON.parse(responseText));
+  } catch {
+    return null;
+  }
+}
+
+function pinterestProviderMessage(body, status, fallback = "") {
+  const source = pinterestJsonObject(body) || {};
+  const nested = pinterestJsonObject(source.error);
+  const message = [
+    typeof source.message === "string" ? source.message : "",
+    typeof source.error_description === "string" ? source.error_description : "",
+    typeof nested?.message === "string" ? nested.message : "",
+    typeof source.error === "string" ? source.error : "",
+    fallback,
+    `Pinterest API ${status}`
+  ].find(item => String(item || "").trim());
+  return String(message || `Pinterest API ${status}`).replace(/\s+/g, " ").trim().slice(0, 300);
+}
+
+function pinterestResponseRejected(body, response) {
+  if (!response?.ok || !pinterestJsonObject(body)) return true;
+  if (typeof body.error === "string" && body.error.trim()) return true;
+  if (body.error && typeof body.error === "object") return true;
+  const code = Number(body.code);
+  return Number.isFinite(code) && code >= 400;
+}
+
+function pinterestAccessTokenExpiresAt(expiresIn, now = Date.now()) {
+  const seconds = Number(expiresIn);
+  // Pinterest documents access-token expires_in in seconds, about 30 days (2592000).
+  // Reject missing, non-positive, and values past 60 days so a millisecond field
+  // cannot be stored as a multi-year session.
+  const maxSeconds = 60 * 24 * 60 * 60;
+  if (!Number.isFinite(seconds) || seconds < 60 || seconds > maxSeconds) return "";
+  return new Date(now + Math.round(seconds) * 1000).toISOString();
+}
+
+function pinterestRefreshTokenExpiresAt(expiresIn, now = Date.now()) {
+  const seconds = Number(expiresIn);
+  // Continuous refresh tokens are about 60 days (5184000). Legacy refresh tokens
+  // were about 365 days (31536000). Accept both, and reject missing, non-positive,
+  // and values past 400 days.
+  const maxSeconds = 400 * 24 * 60 * 60;
+  if (!Number.isFinite(seconds) || seconds < 60 || seconds > maxSeconds) return "";
+  return new Date(now + Math.round(seconds) * 1000).toISOString();
+}
+
+function pinterestRefreshExpiry(token, now = Date.now()) {
+  if (!token || token.refresh_token_expires_in === undefined || token.refresh_token_expires_in === null || token.refresh_token_expires_in === "") {
+    return { present: false, expiresAt: "" };
+  }
+  return { present: true, expiresAt: pinterestRefreshTokenExpiresAt(token.refresh_token_expires_in, now) };
+}
+
+function pinterestGrantedScopes(scope, fallback = []) {
+  const values = Array.isArray(scope) ? scope : String(scope || "").split(/[\s,]+/);
+  const granted = values.map(item => String(item || "").trim()).filter(Boolean);
+  if (granted.length) return granted;
+  return Array.isArray(fallback) ? [...fallback] : String(fallback || "").split(/[\s,]+/).filter(Boolean);
+}
+
+function pinterestBasicAuthorization() {
+  return `Basic ${Buffer.from(`${pinterestAppId}:${pinterestAppSecret}`).toString("base64")}`;
+}
+
+function pinterestTokenRefreshSkewMs() {
+  const leadMinutes = Math.min(tokenRefreshLeadMinutes, tokenRefreshLeadByPlatformMinutes.pinterest || 1440);
+  return leadMinutes * 60 * 1000;
+}
+
+async function pinterestRefreshPersistenceFailed() {
+  const marker = String(process.env.PINTEREST_OAUTH_TEST_SAVE_FAILURE || "").trim();
+  if (!marker) return false;
+  try {
+    return (await readFile(marker, "utf8")).trim() === "1";
+  } catch {
+    return false;
+  }
+}
+
 async function pinterestApi(pathname, params = {}, accessToken = "", options = {}) {
   const url = new URL(`https://api.pinterest.com/v5${pathname}`);
   const method = options.method || "GET";
@@ -11220,15 +11316,15 @@ async function pinterestApi(pathname, params = {}, accessToken = "", options = {
   const response = await fetch(url, {
     method,
     headers: {
+      Accept: "application/json",
       ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
       ...(method !== "GET" ? { "Content-Type": "application/json; charset=UTF-8" } : {})
     },
     body: method !== "GET" ? JSON.stringify(params) : undefined
   });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok || body.error || body.code) {
-    const message = body.message || body.error?.message || body.error || `Pinterest API ${response.status}`;
-    throw new Error(message);
+  const body = await readPinterestJson(response);
+  if (pinterestResponseRejected(body, response)) {
+    throw new Error(pinterestProviderMessage(body, response.status, body ? `Pinterest API ${response.status}` : "Pinterest API returned an unusable response."));
   }
   return body;
 }
@@ -12771,30 +12867,47 @@ async function exchangeTikTokCode(code, redirectUri = tiktokRedirectUri()) {
 
 async function exchangePinterestCode(code, redirectUri = pinterestRedirectUri()) {
   if (!pinterestCredentialsReady()) throw new Error("Pinterest token exchange requires the approved app id and app secret.");
+  // Pinterest API v5 token requests use HTTP Basic (app id : app secret).
+  // continuous_refresh=true asks pre-2025-09-25 apps for a continuous refresh token.
+  // Newer apps ignore the flag and already issue one. The secret stays out of the body and the state.
   const payload = new URLSearchParams({
     grant_type: "authorization_code",
     code,
-    redirect_uri: redirectUri
+    redirect_uri: redirectUri,
+    continuous_refresh: "true"
   });
   const response = await fetch("https://api.pinterest.com/v5/oauth/token", {
     method: "POST",
     headers: {
-      Authorization: `Basic ${Buffer.from(`${pinterestAppId}:${pinterestAppSecret}`).toString("base64")}`,
+      Authorization: pinterestBasicAuthorization(),
+      Accept: "application/json",
       "Content-Type": "application/x-www-form-urlencoded"
     },
     body: payload.toString()
   });
-  const token = await response.json().catch(() => ({}));
-  if (!response.ok || token.error) throw new Error(token.error_description || token.message || token.error || `Pinterest token exchange ${response.status}`);
+  const token = await readPinterestJson(response);
+  if (pinterestResponseRejected(token, response)) {
+    throw new Error(pinterestProviderMessage(token, response.status, token ? `Pinterest token exchange ${response.status}` : "Pinterest token exchange returned an unusable response."));
+  }
+  if (typeof token.access_token !== "string" || !token.access_token.trim()) {
+    throw new Error("Pinterest token exchange returned no access token.");
+  }
+  const expiresAt = pinterestAccessTokenExpiresAt(token.expires_in);
+  if (!expiresAt) throw new Error("Pinterest token exchange returned an unusable expiry.");
+  const refreshExpiry = pinterestRefreshExpiry(token);
+  if (refreshExpiry.present && !refreshExpiry.expiresAt) throw new Error("Pinterest token exchange returned an unusable refresh expiry.");
   const user = await pinterestApi("/user_account", {}, token.access_token);
+  const profile = pinterestJsonObject(user);
+  const providerAccountId = String(profile?.id || profile?.account_id || "").trim();
+  if (!profile || !providerAccountId) throw new Error("Pinterest user account did not return a provider account id.");
   return {
-    accessToken: token.access_token,
-    refreshToken: token.refresh_token || "",
-    tokenType: token.token_type || "bearer",
-    expiresIn: token.expires_in || null,
-    refreshExpiresIn: token.refresh_token_expires_in || null,
-    scope: token.scope || pinterestScopes.join(","),
-    user
+    accessToken: token.access_token.trim(),
+    refreshToken: typeof token.refresh_token === "string" ? token.refresh_token.trim() : "",
+    tokenType: typeof token.token_type === "string" && token.token_type ? token.token_type : "bearer",
+    expiresAt,
+    refreshExpiresAt: refreshExpiry.expiresAt,
+    scope: pinterestGrantedScopes(token.scope, pinterestScopes).join(","),
+    user: profile
   };
 }
 
@@ -13523,6 +13636,14 @@ function refreshTokenForTwitchAccount(account) {
   return decryptedToken(account?.refreshCredential || account?.refreshToken);
 }
 
+function tokenForPinterestAccount(account) {
+  return decryptedToken(account?.credential || account?.token);
+}
+
+function refreshTokenForPinterestAccount(account) {
+  return decryptedToken(account?.refreshCredential || account?.refreshToken);
+}
+
 function tokenForDiscordAccount(account) {
   return decryptedToken(account?.credential || account?.token);
 }
@@ -14220,6 +14341,113 @@ async function verifyTwitchAccount(model, account, user = null) {
   return account;
 }
 
+async function notePinterestRefreshFailure(model, account, error, user = null) {
+  if (!account) return;
+  const message = error?.message || "Pinterest token refresh failed.";
+  account.needsReconnect = true;
+  account.refreshError = message;
+  try {
+    await markProviderReconnectNeeded(model, account, "Pinterest", message, user);
+  } catch {
+    account.status = "not connected";
+    account.connectedAt = null;
+    account.lastTokenError = message;
+    account.connectionEvidence = `Pinterest token repair failed: ${message}`;
+  }
+}
+
+function restorePinterestAccountSnapshot(account, previous) {
+  account.credential = previous.credential;
+  account.credentialUpdatedAt = previous.credentialUpdatedAt;
+  account.refreshCredential = previous.refreshCredential;
+  account.tokenType = previous.tokenType;
+  account.tokenExpiresAt = previous.tokenExpiresAt;
+  account.refreshTokenExpiresAt = previous.refreshTokenExpiresAt;
+  account.scopes = previous.scopes;
+  account.status = previous.status;
+  account.connectedAt = previous.connectedAt;
+  account.connectionEvidence = previous.connectionEvidence;
+  if (previous.needsReconnect) account.needsReconnect = previous.needsReconnect;
+  else delete account.needsReconnect;
+  if (previous.lastTokenError) account.lastTokenError = previous.lastTokenError;
+  else delete account.lastTokenError;
+  if (previous.refreshError) account.refreshError = previous.refreshError;
+  else delete account.refreshError;
+  if (previous.tokenValid === false) account.tokenValid = false;
+  else delete account.tokenValid;
+}
+
+async function refreshPinterestAccount(model, account, user = null) {
+  if (!account) throw new Error("No Pinterest account is stored.");
+  if (!pinterestCredentialsReady()) throw new Error("Pinterest app id and app secret must be configured before Pinterest token refresh.");
+  const refreshToken = refreshTokenForPinterestAccount(account);
+  if (!refreshToken) throw new Error("Pinterest refresh token is missing. Reconnect Pinterest OAuth.");
+  const payload = new URLSearchParams({
+    grant_type: "refresh_token",
+    refresh_token: refreshToken
+  });
+  const response = await fetch("https://api.pinterest.com/v5/oauth/token", {
+    method: "POST",
+    headers: {
+      Authorization: pinterestBasicAuthorization(),
+      Accept: "application/json",
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
+    body: payload.toString()
+  });
+  const token = await readPinterestJson(response);
+  if (pinterestResponseRejected(token, response)) {
+    throw new Error(pinterestProviderMessage(token, response.status, token ? `Pinterest token refresh ${response.status}` : "Pinterest token refresh returned an unusable response."));
+  }
+  if (typeof token.access_token !== "string" || !token.access_token.trim()) {
+    throw new Error("Pinterest token refresh returned no access token.");
+  }
+  const expiresAt = pinterestAccessTokenExpiresAt(token.expires_in);
+  if (!expiresAt) throw new Error("Pinterest token refresh returned an unusable expiry.");
+  const refreshExpiry = pinterestRefreshExpiry(token);
+  if (refreshExpiry.present && !refreshExpiry.expiresAt) throw new Error("Pinterest token refresh returned an unusable refresh expiry.");
+  const storedAccess = encryptedToken(token.access_token.trim());
+  if (!storedAccess) throw new Error("Pinterest token refresh could not be stored.");
+  const nextRefresh = typeof token.refresh_token === "string" ? token.refresh_token.trim() : "";
+  const storedRefresh = nextRefresh ? encryptedToken(nextRefresh) : null;
+  if (nextRefresh && !storedRefresh) throw new Error("Pinterest token refresh could not store the new refresh token.");
+  const previous = {
+    credential: account.credential,
+    credentialUpdatedAt: account.credentialUpdatedAt,
+    refreshCredential: account.refreshCredential,
+    tokenType: account.tokenType,
+    tokenExpiresAt: account.tokenExpiresAt,
+    refreshTokenExpiresAt: account.refreshTokenExpiresAt,
+    scopes: account.scopes,
+    status: account.status,
+    connectedAt: account.connectedAt,
+    connectionEvidence: account.connectionEvidence,
+    needsReconnect: account.needsReconnect,
+    lastTokenError: account.lastTokenError,
+    refreshError: account.refreshError,
+    tokenValid: account.tokenValid
+  };
+  account.credential = storedAccess;
+  account.credentialUpdatedAt = new Date().toISOString();
+  if (storedRefresh) account.refreshCredential = storedRefresh;
+  account.tokenType = typeof token.token_type === "string" && token.token_type ? token.token_type : account.tokenType || "bearer";
+  account.tokenExpiresAt = expiresAt;
+  if (refreshExpiry.present) account.refreshTokenExpiresAt = refreshExpiry.expiresAt;
+  account.scopes = pinterestGrantedScopes(token.scope, account.scopes || pinterestScopes);
+  account.status = "connected";
+  account.connectedAt = account.connectedAt || account.credentialUpdatedAt;
+  account.connectionEvidence = "Pinterest access token refreshed server-side.";
+  clearProviderTokenErrors(account);
+  try {
+    if (await pinterestRefreshPersistenceFailed()) throw new Error("Pinterest token refresh could not be saved.");
+    await saveModelForUser(model, user);
+  } catch (error) {
+    restorePinterestAccountSnapshot(account, previous);
+    throw error;
+  }
+  return account;
+}
+
 async function noteGoogleRefreshFailure(model, account, error, user = null) {
   if (!account) return;
   const label = account.platform === "youtube" ? "YouTube" : "Google";
@@ -14492,6 +14720,22 @@ async function usableTwitchAccount(model, options = {}) {
   return account;
 }
 
+async function usablePinterestAccount(model, options = {}) {
+  const account = usableProviderAccount(model, "pinterest", { user: options.user || null });
+  if (!account) return null;
+  if (repairConnectedOAuthAccount(account, "pinterest") && options.user?.id) await saveModelForUser(model, options.user);
+  if (tokenExpiresSoon(account.tokenExpiresAt, pinterestTokenRefreshSkewMs()) || !tokenForPinterestAccount(account)) {
+    if (!options.refresh) return account;
+    try {
+      return await refreshPinterestAccount(model, account, options.user || null);
+    } catch (error) {
+      await notePinterestRefreshFailure(model, account, error, options.user || null);
+      throw error;
+    }
+  }
+  return account;
+}
+
 function usableProviderAccount(model, platform, options = {}) {
   const candidates = (model.connectedAccounts || []).filter(item =>
     item.platform === platform
@@ -14717,8 +14961,19 @@ async function requirePinterestAccountForRead(req, res, purpose = "read Pinteres
     return null;
   }
   const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
-  const account = await repairedProviderAccount(model, "pinterest", session?.user || null);
-  if (!account || !isRealConnectedAccount(account) || !hasStoredToken(account)) {
+  let account = null;
+  try {
+    account = await usablePinterestAccount(model, { refresh: true, user: session?.user || null });
+  } catch (error) {
+    json(res, 409, {
+      ok: false,
+      error: `Reconnect Pinterest OAuth before Social Cues can ${purpose}. ${error.message}`,
+      connectRoute: "/api/oauth/pinterest/start",
+      requiredScopes
+    });
+    return null;
+  }
+  if (!account || !isRealConnectedAccount(account) || !tokenForPinterestAccount(account)) {
     json(res, 409, {
       ok: false,
       error: `Connect Pinterest OAuth before Social Cues can ${purpose}.`,
@@ -14727,7 +14982,7 @@ async function requirePinterestAccountForRead(req, res, purpose = "read Pinteres
     });
     return null;
   }
-  return { sharedModel, model, session, account, accessToken: decryptedToken(account.credential || account.token) };
+  return { sharedModel, model, session, account, accessToken: tokenForPinterestAccount(account) };
 }
 
 async function requireShopifyAccountForRead(req, res, purpose = "read Shopify data", requiredScopes = ["read_products"]) {
@@ -18445,7 +18700,7 @@ function tiktokRedirectUri() {
 }
 
 function pinterestRedirectUri() {
-  return `${pinterestPublicAppUrl}/api/oauth/pinterest/callback`;
+  return `${configuredPublicBaseUrl(pinterestPublicAppUrl)}/api/oauth/pinterest/callback`;
 }
 
 function canvaRedirectUri() {
@@ -18722,7 +18977,21 @@ function tiktokOAuthUrl(state = "") {
   return `https://www.tiktok.com/v2/auth/authorize/?${params.toString()}`;
 }
 
+function pinterestOAuthSetupPage() {
+  const safeRedirect = escapeHtml(pinterestRedirectUri());
+  const safeScopes = escapeHtml(pinterestScopes.join(","));
+  const missing = missingPinterestCredentialEnv().map(name => `<code>${escapeHtml(name)}</code>`).join(" and ");
+  return `<h1>Pinterest application credentials needed</h1><p>Configure ${missing} before OAuth can start. Social Cues does not call Pinterest while the app id or app secret is missing.</p><p>Use this OAuth redirect URL in Pinterest Developers:</p><p><code>${safeRedirect}</code></p><p>Requested scopes: <code>${safeScopes}</code></p><p><a href="/app">Back to Social Cues</a></p>`;
+}
+
 function pinterestOAuthUrl(state = "") {
+  // Pinterest API v5 is a confidential authorization-code flow.
+  // Authorize parameters are client_id, redirect_uri, response_type, scope, and state.
+  // The app secret is sent only as HTTP Basic auth on POST /v5/oauth/token.
+  // state is an opaque server nonce and never embeds a secret.
+  if (!pinterestCredentialsReady()) {
+    throw new Error("Pinterest app id and app secret must be configured before Pinterest OAuth can start.");
+  }
   const params = new URLSearchParams({
     response_type: "code",
     client_id: pinterestAppId,
@@ -21074,12 +21343,25 @@ async function route(req, res) {
     const sharedModel = await getModel();
     const session = await sessionFromRequest(sharedModel, req);
     const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
-    const account = session?.user ? await repairedProviderAccount(model, "pinterest", session.user) : null;
+    let account = null;
+    let refreshError = null;
+    if (session?.user) {
+      try {
+        account = await usablePinterestAccount(model, { refresh: true, user: session.user });
+      } catch (error) {
+        refreshError = error.message;
+        account = usableProviderAccount(model, "pinterest", { user: session.user });
+      }
+    }
+    const connection = account ? providerAccountConnectionState(account) : null;
+    const connected = Boolean(connection?.connected);
     return json(res, 200, {
       ok: true,
       configured: pinterestCredentialsReady(),
-      connected: Boolean(account),
+      connected,
+      connectionState: connected ? "connected" : refreshError || connection?.needsReconnect ? "needs-reconnect" : account ? "stored-but-incomplete" : "not-connected",
       account: account ? publicAccount(account) : null,
+      refreshError,
       appShellReady: pinterestAppShellReady(),
       appIdPresent: validPinterestAppId(),
       appSecretPresent: validPinterestAppSecret(),
@@ -22000,9 +22282,22 @@ async function route(req, res) {
         disableAutoAuth: process.env.TIKTOK_DISABLE_AUTO_AUTH || "1"
       });
     } else if (provider === "pinterest") {
+      if (!session?.user) return json(res, 401, { ok: false, error: "Sign in before connecting Pinterest." });
       if (!securePinterestOAuthReady()) return json(res, 409, { ok: false, error: pinterestSecurityWarning() });
-      if (!pinterestCredentialsReady()) return json(res, 409, { ok: false, error: "Pinterest OAuth is missing its hosted app secret. Copy PINTEREST_APP_SECRET from Pinterest Developers > Configure > API keys and save the exact redirect URI before starting OAuth.", appIdPresent: validPinterestAppId(), missingEnv: missingPinterestCredentialEnv(), redirectUri: pinterestRedirectUri() });
-      state = createOAuthState(model, "pinterest", "pinterest", oauthOwnerFields(session));
+      if (!pinterestCredentialsReady()) {
+        return json(res, 409, {
+          ok: false,
+          error: `${missingPinterestCredentialEnv().join(" and ")} must be configured before Pinterest OAuth can start.`,
+          missingEnv: missingPinterestCredentialEnv(),
+          acceptedEnv: envAcceptedMap(["PINTEREST_APP_ID", "PINTEREST_APP_SECRET"]),
+          redirectUri: pinterestRedirectUri()
+        });
+      }
+      state = createOAuthState(model, "pinterest", "pinterest", {
+        ...oauthOwnerFields(session),
+        redirectUri: pinterestRedirectUri(),
+        requestedScopes: pinterestScopes
+      }, { opaque: true });
       authUrl = pinterestOAuthUrl(state);
     } else if (provider === "etsy") {
       if (!secureEtsyOAuthReady()) return json(res, 409, { ok: false, error: etsySecurityWarning() });
@@ -22514,16 +22809,19 @@ async function route(req, res) {
   }
 
   if (url.pathname === "/api/oauth/pinterest/start" && req.method === "GET") {
-    if (!securePinterestOAuthReady()) {
-      return html(res, 200, `<h1>Pinterest callback URL needed</h1><p>${pinterestSecurityWarning()}</p><p>Current Pinterest callback:</p><p><code>${pinterestRedirectUri()}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
-    if (!pinterestCredentialsReady()) {
-      return html(res, 200, `<h1>Pinterest credential needed</h1><p>Social Cues App exists in Pinterest Developers${validPinterestAppId() ? ` as app id <code>${pinterestAppId}</code>` : ""}, but this runtime does not have its app secret. Copy <code>PINTEREST_APP_SECRET</code> from <strong>Configure &gt; API keys</strong>, then save this exact redirect URI:</p><p><code>${pinterestRedirectUri()}</code></p><p>Requested scopes: <code>${pinterestScopes.join(",")}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
     const model = await getModel();
     const session = await oauthStartSession(model, req);
-    if (runtimeMode === "vercel" && !session) return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then connect Pinterest from inside the app.</p><p><a href="/app">Back to Social Cues</a></p>`);
-    const state = createOAuthState(model, "pinterest", "pinterest", oauthOwnerFields(session));
+    if (!session?.user) return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then connect Pinterest from inside the app.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    const safeRedirect = escapeHtml(pinterestRedirectUri());
+    if (!securePinterestOAuthReady()) {
+      return html(res, 200, `<h1>Pinterest callback URL needed</h1><p>${escapeHtml(pinterestSecurityWarning() || "")}</p><p>Current Pinterest callback:</p><p><code>${safeRedirect}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    if (!pinterestCredentialsReady()) return html(res, 200, pinterestOAuthSetupPage());
+    const state = createOAuthState(model, "pinterest", "pinterest", {
+      ...oauthOwnerFields(session),
+      redirectUri: pinterestRedirectUri(),
+      requestedScopes: pinterestScopes
+    }, { opaque: true });
     await saveModel(model);
     res.writeHead(302, { Location: pinterestOAuthUrl(state) });
     return res.end();
@@ -22531,20 +22829,25 @@ async function route(req, res) {
 
   if (url.pathname === "/api/oauth/pinterest/callback" && req.method === "GET") {
     const error = url.searchParams.get("error_description") || url.searchParams.get("error");
-    const code = url.searchParams.get("code");
+    const code = cleanOAuthCode(url.searchParams.get("code") || "");
     const state = url.searchParams.get("state") || "";
-    if (error) {
-      return html(res, 200, `<h1>Pinterest connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
-    if (!code) {
-      return html(res, 200, `<h1>No Pinterest code received</h1><p>Pinterest did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
     const sharedModel = await getModel();
     const session = await sessionFromRequest(sharedModel, req);
-    const stateCheck = consumeOAuthState(sharedModel, "pinterest", state, { session });
+    const stateCheck = consumeOAuthState(sharedModel, "pinterest", state, {
+      session,
+      allowSignedRecovery: false,
+      requireSessionOwner: true
+    });
     if (!stateCheck.ok) {
-      await saveModel(sharedModel);
+      if (!localWorkspacePersistence) await saveModel(sharedModel);
       return html(res, 400, `<h1>Pinterest OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    // A cancel or a return with no code already used the one-time state. Save that
+    // before leaving so the same link cannot be replayed.
+    if (error || !code) {
+      await saveModel(sharedModel);
+      if (error) return html(res, 200, `<h1>Pinterest connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>No Pinterest code received</h1><p>Pinterest did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
@@ -22556,23 +22859,34 @@ async function route(req, res) {
       model.connectedAccounts.push(account);
     }
     model.integrations = model.integrations || {};
+    let exchangeSucceeded = false;
     try {
-      const token = await exchangePinterestCode(code);
+      const token = await exchangePinterestCode(code, stateCheck.record.redirectUri || pinterestRedirectUri());
+      if (!token.expiresAt) throw new Error("Pinterest token exchange returned an unusable expiry.");
+      const storedAccess = encryptedToken(token.accessToken);
+      if (!storedAccess) throw new Error("Pinterest access token could not be stored.");
+      const storedRefresh = token.refreshToken ? encryptedToken(token.refreshToken) : null;
+      if (token.refreshToken && !storedRefresh) throw new Error("Pinterest refresh token could not be stored.");
       account.status = "connected";
       account.handle = token.user?.username ? `@${token.user.username}` : token.user?.profile_url || "Pinterest";
       account.name = token.user?.username || account.name || "Pinterest";
       account.connectedAt = new Date().toISOString();
       account.oauthProvider = "pinterest";
       Object.assign(account, ownerPatch);
-      account.providerAccountId = token.user?.account_id || token.user?.id || null;
-      account.scopes = String(token.scope || "").split(/[,\s]+/).filter(Boolean);
-      account.credential = encryptedToken(token.accessToken);
-      account.refreshCredential = token.refreshToken ? encryptedToken(token.refreshToken) : null;
+      account.providerAccountId = String(token.user?.id || token.user?.account_id || "");
+      account.scopes = pinterestGrantedScopes(token.scope, pinterestScopes);
+      account.credential = storedAccess;
+      account.credentialUpdatedAt = account.connectedAt;
+      if (storedRefresh) account.refreshCredential = storedRefresh;
       account.tokenType = token.tokenType;
-      account.tokenExpiresAt = token.expiresIn ? new Date(Date.now() + token.expiresIn * 1000).toISOString() : null;
-      account.refreshTokenExpiresAt = token.refreshExpiresIn ? new Date(Date.now() + token.refreshExpiresIn * 1000).toISOString() : null;
+      account.tokenExpiresAt = token.expiresAt;
+      if (token.refreshExpiresAt) account.refreshTokenExpiresAt = token.refreshExpiresAt;
       account.profile = token.user || {};
+      account.connectionEvidence = `Pinterest OAuth verified ${account.handle || account.name} as provider account ${account.providerAccountId}.`;
+      clearProviderTokenErrors(account);
+      model.activeProviderAccounts = { ...(model.activeProviderAccounts || {}), pinterest: account.providerAccountId };
       model.integrations.pinterest = "Pinterest connected and token stored";
+      exchangeSucceeded = true;
     } catch (exchangeError) {
       account.status = "not connected";
       account.connectedAt = null;
@@ -22582,9 +22896,18 @@ async function route(req, res) {
       model.integrations.pinterest = account.connectionEvidence;
     }
     renewOAuthReturnSession(res, sharedModel, model, owner, stateCheck.record, req, session);
-    if (owner && model !== sharedModel) await saveModel(sharedModel);
+    if (localWorkspacePersistence && owner && model !== sharedModel) {
+      model.oauthEvents = cloneJson(sharedModel.oauthEvents || []);
+      model.oauthConsumedStates = cloneJson(sharedModel.oauthConsumedStates || []);
+      model.oauthStates = cloneJson(sharedModel.oauthStates || []);
+    }
+    if (owner && model !== sharedModel && !localWorkspacePersistence) await saveModel(sharedModel);
     await saveModelForUser(model, owner);
-    return html(res, 200, oauthReturnBody("Pinterest", model.integrations.pinterest, { provider: "pinterest" }), "/app");
+    return html(res, 200, oauthReturnBody("Pinterest", model.integrations.pinterest, {
+      provider: "pinterest",
+      status: exchangeSucceeded ? "connected" : "error",
+      title: exchangeSucceeded ? "Pinterest connected" : "Pinterest connection failed"
+    }), "/app");
   }
 
   if (url.pathname === "/api/oauth/etsy/start" && req.method === "GET") {
