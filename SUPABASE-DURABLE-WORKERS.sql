@@ -71,6 +71,12 @@ create index if not exists worker_jobs_kind_status_idx
   on public.worker_jobs(kind, status, run_at);
 create index if not exists worker_runs_started_idx
   on public.worker_runs(started_at desc);
+-- Partial index for the cron stuck-run predicate
+-- (status = 'running' AND started_at < cutoff ORDER BY started_at ASC LIMIT n).
+-- See SUPABASE-WORKER-RUNS-MAINTENANCE.sql for the live CONCURRENTLY form.
+create index if not exists worker_runs_running_started_idx
+  on public.worker_runs(started_at)
+  where status = 'running';
 
 create or replace function public.social_cues_claim_worker_jobs(
   p_worker_id text,

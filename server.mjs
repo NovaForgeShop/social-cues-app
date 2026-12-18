@@ -75,7 +75,7 @@ import {
   HeyGenDurableRepositoryError,
   sanitizeHeyGenDurableRepositoryError
 } from "./heygen-durable-repository.mjs";
-import { maintainWorkerRuns } from "./worker-run-maintenance.mjs";
+import { maintainWorkerRuns, workerRunMaintenanceTimeoutMs } from "./worker-run-maintenance.mjs";
 import http from "node:http";
 import crypto from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -250,6 +250,7 @@ const workerSecret = process.env.WORKER_SECRET || cronSecret;
 const workerBatchSize = Math.max(1, Math.min(Number(process.env.WORKER_BATCH_SIZE || 8), 25));
 const workerLeaseSeconds = Math.max(60, Math.min(Number(process.env.WORKER_LEASE_SECONDS || 240), 3600));
 const workerTimeBudgetMs = Math.max(5_000, Math.min(Number(process.env.WORKER_TIME_BUDGET_MS || 240_000), 280_000));
+const workerLedgerRequestTimeoutMs = 30_000;
 const workerRunStaleMinutes = Math.max(2, Math.min(Number(process.env.WORKER_RUN_STALE_MINUTES || 5), 60));
 const tokenRefreshLeadMinutes = Math.max(15, Math.min(Number(process.env.TOKEN_REFRESH_LEAD_MINUTES || 1440), 20_160));
 const tokenRefreshLeadByPlatformMinutes = Object.freeze({
@@ -6015,16 +6016,36 @@ function supabaseHeaders(extra = {}) {
   return headers;
 }
 
+function supabaseRequestTimeoutMs(pathname, timeoutMs) {
+  const explicit = Number(timeoutMs);
+  if (Number.isFinite(explicit) && explicit > 0) return Math.max(250, Math.min(Math.trunc(explicit), 30_000));
+  const path = String(pathname || "").split("?")[0];
+  if (
+    path === "/worker_runs"
+    || path === "/worker_jobs"
+    || path === "/rpc/social_cues_claim_worker_jobs"
+    || path === "/rpc/social_cues_heartbeat_worker_job"
+    || path === "/rpc/social_cues_finish_worker_job"
+  ) {
+    return workerLedgerRequestTimeoutMs;
+  }
+  return 0;
+}
+
 async function supabaseRequest(pathname, options = {}) {
   const {
     tracePathname = pathname,
     sanitizeError = null,
+    timeoutMs = 0,
     ...requestOptions
   } = options;
+  const timeout = supabaseRequestTimeoutMs(pathname, timeoutMs);
+  const signal = requestOptions.signal || (timeout > 0 ? AbortSignal.timeout(timeout) : undefined);
   return traceSupabaseOperation({ area: "rest", pathname: tracePathname, method: requestOptions.method || "GET" }, async () => {
     try {
       const response = await fetch(`${supabaseUrl}/rest/v1${pathname}`, {
         ...requestOptions,
+        signal,
         headers: supabaseHeaders(requestOptions.headers || {})
       });
       const textValue = await response.text();
@@ -26017,32 +26038,43 @@ async function route(req, res) {
     }
     const input = req.method === "POST" ? await bodyJson(req) : {};
     // Retention and stale-run repair stay inside this authorized cron. They use
-    // the existing service-role client, keep the latest run, and never block the tick.
+    // the existing service-role client, keep the latest run, and overlap the tick
+    // so a slow ledger read cannot hold job execution. Failures are logged and
+    // never replace the tick result.
     let workerRunMaintenance = { ok: true, skipped: true, reason: "not-run", abandoned: 0, deleted: 0 };
-    try {
-      workerRunMaintenance = await maintainWorkerRuns({
-        request: (pathname, options) => optionalSupabaseRequest(pathname, options),
-        enabled: supabaseEnabled
-      });
-      if (!workerRunMaintenance.ok) {
+    const maintenanceTask = maintainWorkerRuns({
+      request: (pathname, options = {}) => optionalSupabaseRequest(pathname, {
+        ...options,
+        timeoutMs: workerRunMaintenanceTimeoutMs
+      }),
+      enabled: supabaseEnabled
+    }).then(maintenance => {
+      if (!maintenance.ok) {
         console.log(JSON.stringify({
           event: "worker_run_maintenance_incomplete",
-          reason: workerRunMaintenance.reason || "incomplete",
-          abandoned: workerRunMaintenance.abandoned || 0,
-          deleted: workerRunMaintenance.deleted || 0
+          reason: maintenance.reason || "incomplete",
+          detail: String(maintenance.detail || "").slice(0, 300),
+          abandoned: maintenance.abandoned || 0,
+          deleted: maintenance.deleted || 0
         }));
       }
-    } catch (error) {
+      return maintenance;
+    }).catch(error => {
       console.log(JSON.stringify({
         event: "worker_run_maintenance_failed",
         message: String(error?.message || error).slice(0, 300)
       }));
-      workerRunMaintenance = { ok: false, skipped: true, reason: "error", abandoned: 0, deleted: 0 };
-    }
-    const result = await runDurableWorkerTick({
-      trigger: runtimeMode === "vercel" ? "vercel-cron" : "local-manual",
-      limit: Math.max(1, Math.min(Number(input.limit || workerBatchSize), 25))
+      return { ok: false, skipped: true, reason: "error", abandoned: 0, deleted: 0 };
     });
+    let result;
+    try {
+      result = await runDurableWorkerTick({
+        trigger: runtimeMode === "vercel" ? "vercel-cron" : "local-manual",
+        limit: Math.max(1, Math.min(Number(input.limit || workerBatchSize), 25))
+      });
+    } finally {
+      workerRunMaintenance = await maintenanceTask;
+    }
     return json(res, result.ready ? 200 : 503, { ...result, workerRunMaintenance });
   }
 
