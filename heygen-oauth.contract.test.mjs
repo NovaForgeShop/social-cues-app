@@ -122,7 +122,18 @@ test("HeyGen redirect URI is canonical, state is owner-bound, and PKCE stays ser
   assert.ok(start.indexOf("if (!context.ok)") < start.indexOf("heygenPersistenceForContext"));
   assert.match(start, /escapeHtml\(heygenSecurityWarning\(\) \|\| ""\)/);
   assert.match(start, /escapeHtml\(heygenRedirectUri\(\)\)/);
+  assert.match(start, /model: context\.sharedModel/);
+  assert.match(start, /sharedModel: context\.sharedModel/);
+  assert.doesNotMatch(start, /saveModelForUser\(context\.model/);
+  assert.doesNotMatch(start, /saveModel\(context\.model\)/);
   assert.doesNotMatch(start, /headers\.host|x-forwarded-host/);
+  const issuer = block(serverSource, "async function issueHeyGenOAuth(", "function heygenTokenRefreshSkewMs(");
+  assert.match(issuer, /const sharedModel = context\.sharedModel \|\| context\.model/);
+  assert.match(issuer, /createOAuthState\(sharedModel, "heygen"/);
+  assert.match(issuer, /sharedModel\.heygenOAuthStates/);
+  assert.match(issuer, /await saveModel\(sharedModel\)/);
+  assert.doesNotMatch(issuer, /saveModelForUser\(context\.model/);
+  assert.doesNotMatch(issuer, /saveModel\(context\.model\)/);
   const connect = block(serverSource, 'provider === "heygen"', "Unknown OAuth provider.");
   assert.match(connect, /if \(!session\?\.user\) return json\(res, 401/);
   assert.match(connect, /opaque: true/);
@@ -484,8 +495,30 @@ globalThis.fetch = async (input, init = {}) => {
     }
 
     const connectStart = await startHeyGen("/api/oauth/connect-url?provider=heygen");
+    const beforeDirect = await readDocument();
+    beforeDirect.shared.authPromoClaims = [{ id: "promo-start-keep", code: "STARTKEEP", email: "start@example.com" }];
+    beforeDirect.shared.heygenOAuthStates = Array.isArray(beforeDirect.shared.heygenOAuthStates) ? beforeDirect.shared.heygenOAuthStates : [];
+    beforeDirect.shared.heygenOAuthStates.push({
+      provider: "heygen",
+      stateHash: "start-ledger-keep",
+      actorId: "other-user",
+      expiresAt: Date.now() + 10 * 60 * 1000
+    });
+    beforeDirect.shared.billing = beforeDirect.shared.billing || {};
+    beforeDirect.shared.billing.paidEmails = [{ email: "start-paid@example.com", active: true }];
+    beforeDirect.shared.billing.webhookEvents = [{ id: "wh-start-keep" }];
+    beforeDirect.shared.billing.stripeEvents = [{ id: "st-start-keep" }];
+    beforeDirect.shared.billing.lastStripeCheckout = { id: "cs-start-keep" };
+    await writeFile(path.join(dataDir, "model.json"), JSON.stringify(beforeDirect));
     const directStart = await startHeyGen();
     assert.notEqual(connectStart.state, directStart.state);
+    const afterDirect = await readDocument();
+    assert.deepEqual(afterDirect.shared.authPromoClaims, [{ id: "promo-start-keep", code: "STARTKEEP", email: "start@example.com" }]);
+    assert.equal(afterDirect.shared.heygenOAuthStates.some(item => item.stateHash === "start-ledger-keep"), true);
+    assert.deepEqual(afterDirect.shared.billing.paidEmails, [{ email: "start-paid@example.com", active: true }]);
+    assert.deepEqual(afterDirect.shared.billing.webhookEvents, [{ id: "wh-start-keep" }]);
+    assert.deepEqual(afterDirect.shared.billing.stripeEvents, [{ id: "st-start-keep" }]);
+    assert.deepEqual(afterDirect.shared.billing.lastStripeCheckout, { id: "cs-start-keep" });
 
     const callsBeforeOk = (await readCalls()).length;
     const okCallback = await finishHeyGen("heygen-ok", directStart.state);

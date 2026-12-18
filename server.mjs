@@ -10734,29 +10734,32 @@ function copyOAuthRegistry(target, source) {
 }
 
 async function issueHeyGenOAuth(context, persistence) {
+  const sharedModel = context.sharedModel || context.model;
   const verifier = codeVerifier();
   const redirectUri = heygenRedirectUri();
-  const state = createOAuthState(context.model, "heygen", "heygen", {
+  const state = createOAuthState(sharedModel, "heygen", "heygen", {
     ...oauthOwnerFields(context.session),
     codeVerifier: verifier,
     redirectUri
   }, { opaque: true });
   if (!persistence.repository) {
-    context.model.heygenOAuthStates = Array.isArray(context.model.heygenOAuthStates) ? context.model.heygenOAuthStates : [];
+    sharedModel.heygenOAuthStates = Array.isArray(sharedModel.heygenOAuthStates) ? sharedModel.heygenOAuthStates : [];
   }
   const application = heygenApplicationFor({
     repository: persistence.repository,
-    persistStateLedger: async () => saveModelForUser(context.model, context.session.user)
+    persistStateLedger: async () => {
+      await saveModel(sharedModel);
+    }
   });
   const started = await application.beginOAuth({
-    ledger: persistence.repository ? undefined : context.model.heygenOAuthStates,
+    ledger: persistence.repository ? undefined : sharedModel.heygenOAuthStates,
     actorId: context.actorId,
     workspaceId: context.workspaceId,
     state,
     verifier,
     redirectUri
   });
-  await saveModelForUser(context.model, context.session.user);
+  await saveModel(sharedModel);
   return started;
 }
 
@@ -22778,7 +22781,13 @@ async function route(req, res) {
     }
     try {
       const persistence = await heygenPersistenceForContext(context);
-      const started = await issueHeyGenOAuth(context, persistence);
+      const started = await issueHeyGenOAuth({
+        model: context.sharedModel,
+        sharedModel: context.sharedModel,
+        session: context.session,
+        actorId: context.actorId,
+        workspaceId: context.workspaceId
+      }, persistence);
       res.writeHead(302, { Location: started.authorizationUrl });
       return res.end();
     } catch (error) {
