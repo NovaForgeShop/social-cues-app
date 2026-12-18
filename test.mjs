@@ -5027,9 +5027,15 @@ async function runShopifyCredentialScenario(scenario) {
       observation.oauthSecretMatched = true;
     } else {
       assertShopifyCredentialValuesAbsent([connectUrl, directStart], [...idCredentialValues, ...secretCredentialValues, ...privateMarkers], `${scenario.label} rejected OAuth start`);
-      if (connectUrl.status !== 409 || connectUrl.body?.url || connectUrl.location
-        || directStart.status !== 200 || !/Shopify app credentials needed/i.test(directStart.text) || directStart.location) {
-        throw new Error(`shopify OAuth start did not fail closed: ${scenario.label}`);
+      if (scenario.workspaceTokenFixture) {
+        if (connectUrl.status !== 409 || connectUrl.body?.url || connectUrl.location
+          || directStart.status !== 200 || !/Shopify app credentials needed/i.test(directStart.text) || directStart.location) {
+          throw new Error(`shopify OAuth start did not fail closed: ${scenario.label}`);
+        }
+      } else if (connectUrl.status !== 401 || connectUrl.body?.url || connectUrl.location
+        || directStart.status !== 401 || directStart.location
+        || /admin\/oauth\/authorize/i.test(`${directStart.text}\n${connectUrl.text}`)) {
+        throw new Error(`shopify OAuth start did not fail closed for a signed-out caller: ${scenario.label}`);
       }
     }
     assertShopifyCredentialValuesAbsent(capturedResponses, [...privateMarkers, ...nonSelectedIdValues], `${scenario.label} captured HTTP surfaces`);

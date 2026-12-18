@@ -5489,7 +5489,7 @@ function platformDepthCapabilities() {
 }
 
 function discordRedirectUri() {
-  return `${discordPublicAppUrl}/api/oauth/discord/callback`;
+  return `${configuredPublicBaseUrl(discordPublicAppUrl)}/api/oauth/discord/callback`;
 }
 
 function mediaEditorReadiness() {
@@ -9703,9 +9703,10 @@ async function processTokenRefreshWorkerJob(job, registry) {
   } catch (error) {
     const retryable = /429|rate limit|timeout|temporar|network|fetch failed|\b5\d\d\b/i.test(String(error.message || error));
     if (!retryable) {
-      if (platform === "patreon" || platform === "instagram" || platform === "tiktok" || platform === "youtube" || platform === "twitch" || platform === "linkedin" || platform === "pinterest" || platform === "etsy") {
+      if (platform === "patreon" || platform === "instagram" || platform === "tiktok" || platform === "youtube" || platform === "twitch" || platform === "linkedin" || platform === "pinterest" || platform === "discord" || platform === "etsy") {
         account.needsReconnect = true;
         if (platform === "youtube" || platform === "twitch" || platform === "linkedin" || platform === "etsy" || platform === "pinterest") account.refreshError = error.message;
+        if (platform === "discord") account.refreshError = error.message;
       }
       await markProviderReconnectNeeded(model, account, platformDisplayName(platform), error.message, user).catch(() => {});
       if (isUuid(job.payload?.connectedAccountId)) {
@@ -11329,11 +11330,47 @@ async function pinterestApi(pathname, params = {}, accessToken = "", options = {
   return body;
 }
 
+function shopifyJsonObject(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+async function readShopifyJson(response) {
+  let responseText = "";
+  try {
+    responseText = await response.text();
+  } catch {
+    responseText = "";
+  }
+  if (!String(responseText || "").trim()) return null;
+  try {
+    return shopifyJsonObject(JSON.parse(responseText));
+  } catch {
+    return null;
+  }
+}
+
+function shopifyProviderMessage(body, status, fallback = "") {
+  const source = shopifyJsonObject(body) || {};
+  const errors = typeof source.errors === "string" ? source.errors : "";
+  const message = [
+    typeof source.error_description === "string" ? source.error_description : "",
+    typeof source.error === "string" ? source.error : "",
+    errors,
+    fallback,
+    `Shopify API ${status}`
+  ].find(item => String(item || "").trim());
+  return String(message || `Shopify API ${status}`).replace(/\s+/g, " ").trim().slice(0, 300);
+}
+
+function shopifyAdminApiVersion() {
+  return /^\d{4}-\d{2}$/.test(String(shopifyApiVersion || "")) ? shopifyApiVersion : "2026-07";
+}
+
 async function shopifyGraphql(shop = "", query = "", variables = {}, accessToken = "") {
-  const normalizedShop = normalizeShopifyShop(shop);
+  const normalizedShop = strictShopifyShopDomain(normalizeShopifyShop(shop));
   if (!normalizedShop) throw new Error("A valid Shopify shop domain is required.");
   if (!accessToken) throw new Error("A Shopify access token is required.");
-  const response = await fetch(`https://${normalizedShop}/admin/api/${shopifyApiVersion}/graphql.json`, {
+  const response = await fetch(`https://${normalizedShop}/admin/api/${shopifyAdminApiVersion()}/graphql.json`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -11341,9 +11378,14 @@ async function shopifyGraphql(shop = "", query = "", variables = {}, accessToken
     },
     body: JSON.stringify({ query, variables })
   });
-  const body = await response.json().catch(() => ({}));
-  const errors = Array.isArray(body.errors) ? body.errors.map(error => error.message || String(error)).join("; ") : "";
-  if (!response.ok || errors) throw new Error(errors || `Shopify GraphQL ${response.status}`);
+  const body = await readShopifyJson(response);
+  if (!response.ok || !body) {
+    throw new Error(shopifyProviderMessage(body, response.status, "Shopify shop lookup returned an unusable response."));
+  }
+  const errors = Array.isArray(body.errors)
+    ? body.errors.map(error => typeof error?.message === "string" ? error.message : typeof error === "string" ? error : "").filter(Boolean).join("; ")
+    : typeof body.errors === "string" ? body.errors : "";
+  if (errors) throw new Error(shopifyProviderMessage({ error_description: errors }, response.status, "Shopify shop lookup returned an unusable response."));
   return body;
 }
 
@@ -11788,6 +11830,89 @@ async function twitchApi(pathname, params = {}, accessToken = "", options = {}) 
   return body;
 }
 
+function discordJsonValue(value) {
+  if (Array.isArray(value)) return value;
+  return value && typeof value === "object" ? value : null;
+}
+
+async function readDiscordJson(response) {
+  let responseText = "";
+  try {
+    responseText = await response.text();
+  } catch {
+    responseText = "";
+  }
+  if (!String(responseText || "").trim()) return null;
+  try {
+    return discordJsonValue(JSON.parse(responseText));
+  } catch {
+    return null;
+  }
+}
+
+function discordProviderMessage(body, status, fallback = "") {
+  const source = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+  const message = [
+    typeof source.error_description === "string" ? source.error_description : "",
+    typeof source.message === "string" ? source.message : "",
+    typeof source.error === "string" ? source.error : "",
+    fallback,
+    `Discord API ${status}`
+  ].find(item => String(item || "").trim());
+  return String(message || `Discord API ${status}`).replace(/\s+/g, " ").trim().slice(0, 300);
+}
+
+function discordResponseRejected(body, response) {
+  if (!response?.ok || body == null || typeof body !== "object") return true;
+  if (Array.isArray(body)) return false;
+  if (typeof body.error === "string" && body.error.trim()) return true;
+  if (body.error && typeof body.error === "object") return true;
+  return false;
+}
+
+function discordAccessTokenExpiresAt(expiresIn, now = Date.now()) {
+  const seconds = Number(expiresIn);
+  // Discord documents expires_in in seconds. User access tokens are typically
+  // 604800 (7 days). Reject missing, non-positive, and values past 30 days so
+  // a millisecond field cannot be stored as a multi-year session.
+  const maxSeconds = 30 * 24 * 60 * 60;
+  if (!Number.isFinite(seconds) || seconds < 60 || seconds > maxSeconds) return "";
+  return new Date(now + Math.round(seconds) * 1000).toISOString();
+}
+
+function discordTokenRefreshSkewMs() {
+  const leadMinutes = Math.min(tokenRefreshLeadMinutes, tokenRefreshLeadByPlatformMinutes.discord || 1440);
+  return leadMinutes * 60 * 1000;
+}
+
+function discordCredentialsReady() {
+  return Boolean(String(discordClientId || "").trim() && String(discordClientSecret || "").trim());
+}
+
+function discordMissingCredentialEnv() {
+  const missing = [];
+  if (!String(discordClientId || "").trim()) missing.push("DISCORD_CLIENT_ID");
+  if (!String(discordClientSecret || "").trim()) missing.push("DISCORD_CLIENT_SECRET");
+  return missing;
+}
+
+async function discordRefreshPersistenceFailed() {
+  const marker = String(process.env.DISCORD_OAUTH_TEST_SAVE_FAILURE || "").trim();
+  if (!marker) return false;
+  try {
+    return (await readFile(marker, "utf8")).trim() === "1";
+  } catch {
+    return false;
+  }
+}
+
+function discordUserIdentity(user) {
+  if (!user || typeof user !== "object" || Array.isArray(user)) return null;
+  const id = String(user.id || "").trim();
+  if (!/^\d{5,}$/.test(id)) return null;
+  return user;
+}
+
 async function discordApi(pathname, params = {}, accessToken = "", options = {}) {
   const url = new URL(`https://discord.com/api/v10${pathname}`);
   const method = options.method || "GET";
@@ -11799,15 +11924,15 @@ async function discordApi(pathname, params = {}, accessToken = "", options = {})
   const response = await fetch(url, {
     method,
     headers: {
+      Accept: "application/json",
       ...(accessToken ? { Authorization: `${authScheme} ${accessToken}` } : {}),
       ...(hasBody ? { "Content-Type": "application/json; charset=UTF-8" } : {})
     },
     body: hasBody ? JSON.stringify(params) : undefined
   });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok || body.error) {
-    const message = body.message || body.error_description || body.error || `Discord API ${response.status}`;
-    throw new Error(message);
+  const body = await readDiscordJson(response);
+  if (discordResponseRejected(body, response)) {
+    throw new Error(discordProviderMessage(body, response.status, body ? `Discord API ${response.status}` : "Discord API returned an unusable response."));
   }
   return body;
 }
@@ -13219,29 +13344,49 @@ async function exchangeTwitchCode(code, redirectUri = twitchRedirectUri()) {
 }
 
 async function exchangeDiscordCode(code, redirectUri = discordRedirectUri()) {
-  if (!discordClientId || !discordClientSecret) throw new Error("DISCORD_CLIENT_ID and DISCORD_CLIENT_SECRET are required for token exchange.");
+  if (!discordCredentialsReady()) throw new Error("DISCORD_CLIENT_ID and DISCORD_CLIENT_SECRET are required for token exchange.");
+  // Discord's Authorization Code Grant is confidential. POST /api/oauth2/token
+  // accepts client_secret_post: client_id and client_secret in this
+  // application/x-www-form-urlencoded body. client_secret_basic is also
+  // accepted by Discord; this app keeps the existing form-encoded exchange.
+  // state is an opaque server nonce and is not sent to the token endpoint.
   const payload = new URLSearchParams({
     client_id: discordClientId,
     client_secret: discordClientSecret,
-    code,
     grant_type: "authorization_code",
+    code,
     redirect_uri: redirectUri
   });
   const response = await fetch("https://discord.com/api/oauth2/token", {
     method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
     body: payload.toString()
   });
-  const token = await response.json().catch(() => ({}));
-  if (!response.ok || token.error) throw new Error(token.error_description || token.message || token.error || `Discord token exchange ${response.status}`);
-  const user = await discordApi("/users/@me", {}, token.access_token);
-  const guilds = await discordApi("/users/@me/guilds", { limit: "200", with_counts: "true" }, token.access_token).catch(() => []);
+  const token = await readDiscordJson(response);
+  if (discordResponseRejected(token, response) || Array.isArray(token)) {
+    throw new Error(discordProviderMessage(token, response.status, token && !Array.isArray(token) ? `Discord token exchange ${response.status}` : "Discord token exchange returned an unusable response."));
+  }
+  if (typeof token.access_token !== "string" || !token.access_token.trim()) {
+    throw new Error("Discord token exchange returned no access token.");
+  }
+  const expiresAt = discordAccessTokenExpiresAt(token.expires_in);
+  if (!expiresAt) throw new Error("Discord token exchange returned an unusable expiry.");
+  const user = discordUserIdentity(await discordApi("/users/@me", {}, token.access_token.trim()));
+  if (!user) throw new Error("Discord user lookup did not return a provider account id.");
+  let guilds = [];
+  try {
+    const guildBody = await discordApi("/users/@me/guilds", { limit: "200", with_counts: "true" }, token.access_token.trim());
+    guilds = Array.isArray(guildBody) ? guildBody.filter(guild => guild && typeof guild === "object" && !Array.isArray(guild)) : [];
+  } catch {
+    guilds = [];
+  }
   return {
-    accessToken: token.access_token,
-    refreshToken: token.refresh_token || "",
-    tokenType: token.token_type || "bearer",
-    expiresIn: token.expires_in || null,
-    scope: token.scope || discordScopes.join(" "),
+    accessToken: token.access_token.trim(),
+    refreshToken: typeof token.refresh_token === "string" ? token.refresh_token.trim() : "",
+    tokenType: typeof token.token_type === "string" && token.token_type.trim() ? token.token_type.trim() : "Bearer",
+    expiresIn: Math.round(Number(token.expires_in)),
+    expiresAt,
+    scope: typeof token.scope === "string" && token.scope.trim() ? token.scope : discordScopes.join(" "),
     user,
     guilds
   };
@@ -14167,9 +14312,11 @@ async function refreshPatreonAccount(model, account, user = null) {
 
 async function refreshDiscordAccount(model, account, user = null) {
   if (!account) throw new Error("No Discord account is stored.");
+  if (!discordCredentialsReady()) throw new Error("Discord client credentials are not configured.");
   const refreshToken = refreshTokenForDiscordAccount(account);
   if (!refreshToken) throw new Error("Discord refresh token is missing. Reconnect Discord OAuth.");
-  if (!discordClientId || !discordClientSecret) throw new Error("Discord client credentials are not configured.");
+  // Discord rotates refresh tokens. Save the new refresh_token when it is
+  // returned. When the response omits refresh_token, keep the stored one.
   const payload = new URLSearchParams({
     client_id: discordClientId,
     client_secret: discordClientSecret,
@@ -14178,38 +14325,115 @@ async function refreshDiscordAccount(model, account, user = null) {
   });
   const response = await fetch("https://discord.com/api/oauth2/token", {
     method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
     body: payload.toString()
   });
-  const token = await response.json().catch(() => ({}));
-  if (!response.ok || token.error) throw new Error(token.error_description || token.message || token.error || `Discord token refresh ${response.status}`);
-  account.credential = encryptedToken(token.access_token);
+  const token = await readDiscordJson(response);
+  if (discordResponseRejected(token, response) || Array.isArray(token)) {
+    throw new Error(discordProviderMessage(token, response.status, token && !Array.isArray(token) ? `Discord token refresh ${response.status}` : "Discord token refresh returned an unusable response."));
+  }
+  if (typeof token.access_token !== "string" || !token.access_token.trim()) {
+    throw new Error("Discord token refresh returned no access token.");
+  }
+  const expiresAt = discordAccessTokenExpiresAt(token.expires_in);
+  if (!expiresAt) throw new Error("Discord token refresh returned an unusable expiry.");
+  const storedAccess = encryptedToken(token.access_token.trim());
+  if (!storedAccess) throw new Error("Discord token refresh could not be stored.");
+  const nextRefresh = typeof token.refresh_token === "string" ? token.refresh_token.trim() : "";
+  const storedRefresh = nextRefresh ? encryptedToken(nextRefresh) : null;
+  if (nextRefresh && !storedRefresh) throw new Error("Discord token refresh could not store the new refresh token.");
+  const previous = {
+    credential: account.credential,
+    credentialUpdatedAt: account.credentialUpdatedAt,
+    refreshCredential: account.refreshCredential,
+    tokenType: account.tokenType,
+    tokenExpiresAt: account.tokenExpiresAt,
+    scopes: account.scopes,
+    status: account.status,
+    connectedAt: account.connectedAt,
+    connectionEvidence: account.connectionEvidence,
+    profile: account.profile,
+    handle: account.handle,
+    name: account.name,
+    providerAccountId: account.providerAccountId,
+    needsReconnect: account.needsReconnect,
+    lastTokenError: account.lastTokenError,
+    refreshError: account.refreshError,
+    tokenValid: account.tokenValid
+  };
+  account.credential = storedAccess;
   account.credentialUpdatedAt = new Date().toISOString();
-  if (token.refresh_token) account.refreshCredential = encryptedToken(token.refresh_token);
-  account.tokenType = token.token_type || account.tokenType || "Bearer";
-  account.tokenExpiresAt = token.expires_in ? new Date(Date.now() + token.expires_in * 1000).toISOString() : null;
+  if (storedRefresh) account.refreshCredential = storedRefresh;
+  account.tokenType = typeof token.token_type === "string" && token.token_type.trim() ? token.token_type.trim() : account.tokenType || "Bearer";
+  account.tokenExpiresAt = expiresAt;
   account.scopes = String(token.scope || account.scopes?.join(" ") || "").split(/\s+/).filter(Boolean);
   account.status = "connected";
-  account.connectedAt = account.connectedAt || new Date().toISOString();
+  account.connectedAt = account.connectedAt || account.credentialUpdatedAt;
   account.connectionEvidence = "Discord access token refreshed server-side.";
-  delete account.lastTokenError;
-  await saveModelForUser(model, user);
+  clearProviderTokenErrors(account);
+  try {
+    if (await discordRefreshPersistenceFailed()) throw new Error("Discord token refresh could not be saved.");
+    await saveModelForUser(model, user);
+  } catch (error) {
+    restoreDiscordAccountSnapshot(account, previous);
+    throw error;
+  }
   return account;
 }
 
 async function usableDiscordAccount(model, options = {}) {
   const account = usableProviderAccount(model, "discord", { user: options.user || null });
   if (!account) return null;
-  if (tokenExpiresSoon(account.tokenExpiresAt) || !tokenForDiscordAccount(account)) {
+  if (repairConnectedOAuthAccount(account, "discord") && options.user?.id) await saveModelForUser(model, options.user);
+  if (tokenExpiresSoon(account.tokenExpiresAt, discordTokenRefreshSkewMs()) || !tokenForDiscordAccount(account)) {
     if (!options.refresh) return account;
     try {
       return await refreshDiscordAccount(model, account, options.user || null);
     } catch (error) {
-      await markProviderReconnectNeeded(model, account, "Discord", error.message, options.user || null);
+      await noteDiscordRefreshFailure(model, account, error, options.user || null);
       throw error;
     }
   }
   return account;
+}
+
+async function noteDiscordRefreshFailure(model, account, error, user = null) {
+  if (!account) return;
+  const message = error?.message || "Discord token refresh failed.";
+  account.needsReconnect = true;
+  account.refreshError = message;
+  try {
+    await markProviderReconnectNeeded(model, account, "Discord", message, user);
+  } catch {
+    account.status = "not connected";
+    account.connectedAt = null;
+    account.lastTokenError = message;
+    account.connectionEvidence = `Discord token repair failed: ${message}`;
+  }
+}
+
+function restoreDiscordAccountSnapshot(account, previous) {
+  account.credential = previous.credential;
+  account.credentialUpdatedAt = previous.credentialUpdatedAt;
+  account.refreshCredential = previous.refreshCredential;
+  account.tokenType = previous.tokenType;
+  account.tokenExpiresAt = previous.tokenExpiresAt;
+  account.scopes = previous.scopes;
+  account.status = previous.status;
+  account.connectedAt = previous.connectedAt;
+  account.connectionEvidence = previous.connectionEvidence;
+  account.profile = previous.profile;
+  account.handle = previous.handle;
+  account.name = previous.name;
+  account.providerAccountId = previous.providerAccountId;
+  if (previous.needsReconnect) account.needsReconnect = previous.needsReconnect;
+  else delete account.needsReconnect;
+  if (previous.lastTokenError) account.lastTokenError = previous.lastTokenError;
+  else delete account.lastTokenError;
+  if (previous.refreshError) account.refreshError = previous.refreshError;
+  else delete account.refreshError;
+  if (previous.tokenValid === false) account.tokenValid = false;
+  else delete account.tokenValid;
 }
 
 async function verifyXAccount(model, account, user = null) {
@@ -18881,7 +19105,7 @@ function youtubeRedirectUri() {
 }
 
 function shopifyRedirectUri() {
-  return `${shopifyPublicAppUrl}/api/oauth/shopify/callback`;
+  return `${configuredPublicBaseUrl(shopifyPublicAppUrl)}/api/oauth/shopify/callback`;
 }
 
 function etsyRedirectUri() {
@@ -19069,6 +19293,13 @@ function discordSecurityWarning() {
   return "Discord OAuth requires an HTTPS redirect URI for the hosted app. Set DISCORD_PUBLIC_APP_URL or PUBLIC_APP_URL to the hosted Social Cues URL, then add the matching callback in the Discord Developer Portal.";
 }
 
+function discordOAuthSetupPage() {
+  const safeRedirect = escapeHtml(discordRedirectUri());
+  const safeScopes = escapeHtml(discordScopes.join(" "));
+  const missing = discordMissingCredentialEnv().map(name => `<code>${escapeHtml(name)}</code>`).join(" and ");
+  return `<h1>Discord application credentials needed</h1><p>Configure ${missing} before OAuth can start. Social Cues does not call Discord while the client ID or client secret is missing.</p><p>Use this OAuth redirect URL in the Discord Developer Portal:</p><p><code>${safeRedirect}</code></p><p>Requested scopes: <code>${safeScopes}</code></p><p><a href="/app">Back to Social Cues</a></p>`;
+}
+
 function codeVerifier() {
   return crypto.randomBytes(48).toString("base64url");
 }
@@ -19250,16 +19481,42 @@ function etsyApiSecretRequiredResponse(res) {
   });
 }
 
-function normalizeShopifyShop(value = "") {
-  let shop = String(value || "").trim().toLowerCase();
-  shop = shop.replace(/^https?:\/\//, "").replace(/^admin\./, "").replace(/\/.*$/, "");
-  if (!shop) return "";
-  if (!shop.endsWith(".myshopify.com")) shop = `${shop}.myshopify.com`;
+function strictShopifyShopDomain(value = "") {
+  const shop = String(value ?? "").trim().toLowerCase();
   return /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(shop) ? shop : "";
 }
 
+function normalizeShopifyShop(value = "") {
+  const direct = strictShopifyShopDomain(value);
+  if (direct) return direct;
+  // Older stored connections may keep a bare shop handle. Do not rewrite hosts,
+  // URLs, ports, paths, or IP addresses into a fetch target.
+  const bare = String(value ?? "").trim().toLowerCase();
+  if (/^[a-z0-9][a-z0-9-]*$/.test(bare)) return `${bare}.myshopify.com`;
+  return "";
+}
+
+function shopifyShopForOAuthStart(url) {
+  const requested = url.searchParams.get("shop");
+  const candidate = requested == null || String(requested).trim() === "" ? shopifyShopDomain : requested;
+  return strictShopifyShopDomain(candidate);
+}
+
+function shopifyOAuthSetupPage() {
+  const safeRedirect = escapeHtml(shopifyRedirectUri());
+  const safeScopes = escapeHtml(shopifyScopes.join(","));
+  const missing = missingShopifyCredentialEnv().map(name => `<code>${escapeHtml(name)}</code>`).join(" and ");
+  return `<h1>Shopify app credentials needed</h1><p>Configure ${missing} before OAuth can start. Social Cues does not call Shopify while the client ID or client secret is missing.</p><p>Use this allowed redirection URL in the Shopify Dev Dashboard:</p><p><code>${safeRedirect}</code></p><p>Requested scopes: <code>${safeScopes}</code></p><p><a href="/app">Back to Social Cues</a></p>`;
+}
+
 function shopifyOAuthUrl(shop = "", state = "") {
-  const normalizedShop = normalizeShopifyShop(shop);
+  // Shopify's authorization-code grant is confidential. The client secret is
+  // sent only on the token exchange. state is an opaque server nonce bound to
+  // the signed-in owner and the normalized shop domain.
+  if (!shopifyCredentialsReady()) {
+    throw new Error("Valid SHOPIFY_CLIENT_ID and SHOPIFY_CLIENT_SECRET are required before Shopify OAuth can start.");
+  }
+  const normalizedShop = strictShopifyShopDomain(shop);
   if (!normalizedShop) throw new Error("A valid Shopify shop domain is required.");
   const params = new URLSearchParams({
     client_id: shopifyClientId,
@@ -19271,21 +19528,70 @@ function shopifyOAuthUrl(shop = "", state = "") {
 }
 
 function verifyShopifyHmac(searchParams) {
-  const hmac = searchParams.get("hmac") || "";
-  if (!hmac || !shopifyClientSecret) return false;
-  const pairs = [];
+  // Shopify signs the callback by HMAC-SHA256 of the sorted query, excluding
+  // hmac and the legacy signature parameter, using the app client secret.
+  const hmac = String(searchParams.get("hmac") || "").trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(hmac) || !shopifyClientSecret) return false;
+  const grouped = new Map();
   for (const [key, value] of searchParams.entries()) {
     if (key === "hmac" || key === "signature") continue;
-    pairs.push(`${key}=${value}`);
+    const values = grouped.get(key) || [];
+    values.push(value);
+    grouped.set(key, values);
   }
-  const message = pairs.sort().join("&");
+  const message = [...grouped.keys()].sort().map(key => `${key}=${grouped.get(key).join(",")}`).join("&");
   const digest = crypto.createHmac("sha256", shopifyClientSecret).update(message).digest("hex");
-  return timingSafeEqualText(hmac, digest);
+  const left = Buffer.from(hmac);
+  const right = Buffer.from(digest);
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
+}
+
+function shopifyExpiryProvided(payload) {
+  if (!shopifyJsonObject(payload) || !Object.prototype.hasOwnProperty.call(payload, "expires_in")) return false;
+  const value = payload.expires_in;
+  return value !== null && value !== "";
+}
+
+function shopifyAccessTokenExpiresAt(expiresIn, now = Date.now()) {
+  const seconds = Number(expiresIn);
+  // Offline Admin tokens usually omit expires_in. Online tokens last about a
+  // day, and expiring offline tokens send expires_in in seconds. Reject
+  // missing, non-positive, and values past 90 days when the field is present.
+  const maxSeconds = 90 * 24 * 60 * 60;
+  if (!Number.isFinite(seconds) || seconds < 60 || seconds > maxSeconds) return "";
+  return new Date(now + Math.round(seconds) * 1000).toISOString();
+}
+
+function shopifyGrantedScopes(scope) {
+  const values = Array.isArray(scope) ? scope : String(scope || "").split(/[,\s]+/);
+  return values.map(item => String(item || "").trim()).filter(Boolean);
+}
+
+function shopifyTokenRejected(body, response) {
+  if (!response?.ok || !shopifyJsonObject(body)) return true;
+  if (typeof body.error === "string" && body.error.trim()) return true;
+  if (body.error && typeof body.error === "object") return true;
+  if (typeof body.errors === "string" && body.errors.trim()) return true;
+  return false;
+}
+
+async function shopifyShopIdentity(shop, accessToken) {
+  const body = await shopifyGraphql(shop, "query SocialCuesShopIdentity { shop { id name myshopifyDomain } }", {}, accessToken);
+  const data = shopifyJsonObject(body?.data);
+  const shopData = data ? shopifyJsonObject(data.shop) : null;
+  if (!shopData) throw new Error("Shopify shop lookup returned an unusable response.");
+  const domain = strictShopifyShopDomain(shopData.myshopifyDomain || "");
+  if (!domain || domain !== shop) throw new Error("Shopify shop lookup did not match the authorized store.");
+  return {
+    id: typeof shopData.id === "string" ? shopData.id : "",
+    name: typeof shopData.name === "string" ? shopData.name : "",
+    myshopifyDomain: domain
+  };
 }
 
 async function exchangeShopifyCode(shop, code) {
   if (!shopifyCredentialsReady()) throw new Error("Valid SHOPIFY_CLIENT_ID and SHOPIFY_CLIENT_SECRET are required for token exchange.");
-  const normalizedShop = normalizeShopifyShop(shop);
+  const normalizedShop = strictShopifyShopDomain(shop);
   if (!normalizedShop) throw new Error("A valid Shopify shop domain is required.");
   const response = await fetch(`https://${normalizedShop}/admin/oauth/access_token`, {
     method: "POST",
@@ -19296,13 +19602,24 @@ async function exchangeShopifyCode(shop, code) {
       code
     })
   });
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(payload.error_description || payload.error || `Shopify token exchange failed with ${response.status}.`);
+  const payload = await readShopifyJson(response);
+  if (shopifyTokenRejected(payload, response)) {
+    throw new Error(shopifyProviderMessage(payload, response.status, payload ? `Shopify token exchange failed with ${response.status}.` : "Shopify token exchange returned an unusable response."));
+  }
+  if (typeof payload.access_token !== "string" || !payload.access_token.trim()) {
+    throw new Error("Shopify token exchange returned no access token.");
+  }
+  const expiresAt = shopifyExpiryProvided(payload) ? shopifyAccessTokenExpiresAt(payload.expires_in) : null;
+  if (shopifyExpiryProvided(payload) && !expiresAt) throw new Error("Shopify token exchange returned an unusable expiry.");
+  const refreshToken = typeof payload.refresh_token === "string" ? payload.refresh_token.trim() : "";
+  const shopProfile = await shopifyShopIdentity(normalizedShop, payload.access_token.trim());
   return {
-    accessToken: payload.access_token || "",
-    scopes: String(payload.scope || "").split(",").map(item => item.trim()).filter(Boolean),
+    accessToken: payload.access_token.trim(),
+    refreshToken,
+    scopes: shopifyGrantedScopes(payload.scope),
     shop: normalizedShop,
-    raw: payload
+    expiresAt,
+    shopProfile
   };
 }
 
@@ -19333,6 +19650,14 @@ function twitchOAuthUrl(state = "") {
 }
 
 function discordOAuthUrl(state = "") {
+  // Discord's user OAuth2 Authorization Code Grant is the confidential web flow.
+  // Authorize parameters are response_type, client_id, redirect_uri, scope, and
+  // state. The client secret stays on the server for POST /api/oauth2/token
+  // (form-encoded client_id and client_secret). PKCE is not part of this flow.
+  // state is an opaque server nonce and never embeds a secret.
+  if (!discordCredentialsReady()) {
+    throw new Error(`${discordMissingCredentialEnv().join(" and ")} must be configured before Discord OAuth can start.`);
+  }
   const params = new URLSearchParams({
     response_type: "code",
     client_id: discordClientId,
@@ -22511,11 +22836,30 @@ async function route(req, res) {
       }, { opaque: true });
       authUrl = etsyOAuthUrl(state, codeChallenge(verifier));
     } else if (provider === "shopify") {
+      if (!session?.user) return json(res, 401, { ok: false, error: "Sign in before connecting Shopify." });
       if (!secureShopifyOAuthReady()) return json(res, 409, { ok: false, error: shopifySecurityWarning() });
-      if (!shopifyCredentialsReady()) return json(res, 409, { ok: false, error: "Valid SHOPIFY_CLIENT_ID and SHOPIFY_CLIENT_SECRET are required before Shopify OAuth can start." });
-      const shop = normalizeShopifyShop(url.searchParams.get("shop") || shopifyShopDomain);
-      if (!shop) return json(res, 409, { ok: false, error: "SHOPIFY_SHOP_DOMAIN is required before Shopify OAuth can start. Use a myshopify.com test store domain from the Shopify Partners dashboard." });
-      state = createOAuthState(model, "shopify", "shopify", { ...oauthOwnerFields(session), shop });
+      if (!shopifyCredentialsReady()) {
+        return json(res, 409, {
+          ok: false,
+          error: `${missingShopifyCredentialEnv().join(" and ")} must be configured before Shopify OAuth can start.`,
+          missingEnv: missingShopifyCredentialEnv(),
+          acceptedEnv: envAcceptedMap(["SHOPIFY_CLIENT_ID", "SHOPIFY_CLIENT_SECRET", "SHOPIFY_SHOP_DOMAIN"]),
+          redirectUri: shopifyRedirectUri()
+        });
+      }
+      const shop = shopifyShopForOAuthStart(url);
+      if (!shop) {
+        return json(res, 409, {
+          ok: false,
+          error: "A *.myshopify.com store domain is required before Shopify OAuth can start."
+        });
+      }
+      state = createOAuthState(model, "shopify", "shopify", {
+        ...oauthOwnerFields(session),
+        shop,
+        redirectUri: shopifyRedirectUri(),
+        requestedScopes: shopifyScopes
+      }, { opaque: true });
       authUrl = shopifyOAuthUrl(shop, state);
     } else if (provider === "linkedin") {
       if (!session?.user) return json(res, 401, { ok: false, error: "Sign in before connecting LinkedIn." });
@@ -22583,6 +22927,24 @@ async function route(req, res) {
       if (!metaAppId) return json(res, 409, { ok: false, error: "META_APP_ID is not configured." });
       state = createOAuthState(model, "meta", platform || "meta", { ...oauthOwnerFields(session), redirectUri });
       authUrl = metaOAuthUrl(platform || "meta", state, redirectUri);
+    } else if (provider === "discord") {
+      if (!session?.user) return json(res, 401, { ok: false, error: "Sign in before connecting Discord." });
+      if (!secureDiscordOAuthReady()) return json(res, 409, { ok: false, error: discordSecurityWarning() });
+      if (!discordCredentialsReady()) {
+        return json(res, 409, {
+          ok: false,
+          error: `${discordMissingCredentialEnv().join(" and ")} must be configured before Discord OAuth can start.`,
+          missingEnv: discordMissingCredentialEnv(),
+          acceptedEnv: envAcceptedMap(["DISCORD_CLIENT_ID", "DISCORD_CLIENT_SECRET"]),
+          redirectUri: discordRedirectUri()
+        });
+      }
+      state = createOAuthState(model, "discord", "discord", {
+        ...oauthOwnerFields(session),
+        redirectUri: discordRedirectUri(),
+        requestedScopes: discordScopes
+      }, { opaque: true });
+      authUrl = discordOAuthUrl(state);
     } else {
       return json(res, 400, { ok: false, error: "Unknown OAuth provider." });
     }
@@ -23500,20 +23862,24 @@ async function route(req, res) {
   }
 
   if (url.pathname === "/api/oauth/shopify/start" && req.method === "GET") {
-    if (!secureShopifyOAuthReady()) {
-      return html(res, 200, `<h1>Shopify callback URL needed</h1><p>${shopifySecurityWarning()}</p><p>Current Shopify callback:</p><p><code>${shopifyRedirectUri()}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
-    if (!shopifyCredentialsReady()) {
-      return html(res, 200, `<h1>Shopify app credentials needed</h1><p>Add the real Shopify Dev Dashboard <code>Client ID</code> and <code>Secret</code> as <code>SHOPIFY_CLIENT_ID</code> and <code>SHOPIFY_CLIENT_SECRET</code>. The app now rejects copied role-error text and other invalid values.</p><p>Use this callback URL in Shopify Partners:</p><p><code>${shopifyRedirectUri()}</code></p><p>Requested scopes: <code>${shopifyScopes.join(",")}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
-    const shop = normalizeShopifyShop(url.searchParams.get("shop") || shopifyShopDomain);
-    if (!shop) {
-      return html(res, 200, `<h1>Shopify test store needed</h1><p>Add <code>SHOPIFY_SHOP_DOMAIN</code> with a test store domain from Shopify Partners, or open this route with <code>?shop=your-store.myshopify.com</code>.</p><p>Current callback:</p><p><code>${shopifyRedirectUri()}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
     const model = await getModel();
     const session = await oauthStartSession(model, req);
-    if (runtimeMode === "vercel" && !session) return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then connect Shopify from inside the app.</p><p><a href="/app">Back to Social Cues</a></p>`);
-    const state = createOAuthState(model, "shopify", "shopify", { ...oauthOwnerFields(session), shop });
+    if (!session?.user) return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then connect Shopify from inside the app.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    const safeRedirect = escapeHtml(shopifyRedirectUri());
+    if (!secureShopifyOAuthReady()) {
+      return html(res, 200, `<h1>Shopify callback URL needed</h1><p>${escapeHtml(shopifySecurityWarning() || "")}</p><p>Current Shopify callback:</p><p><code>${safeRedirect}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    if (!shopifyCredentialsReady()) return html(res, 200, shopifyOAuthSetupPage());
+    const shop = shopifyShopForOAuthStart(url);
+    if (!shop) {
+      return html(res, 200, `<h1>Shopify store domain needed</h1><p>Use a <code>*.myshopify.com</code> store hostname from Shopify Partners, or set <code>SHOPIFY_SHOP_DOMAIN</code> to that hostname. Social Cues does not call any other host.</p><p>Current callback:</p><p><code>${safeRedirect}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    const state = createOAuthState(model, "shopify", "shopify", {
+      ...oauthOwnerFields(session),
+      shop,
+      redirectUri: shopifyRedirectUri(),
+      requestedScopes: shopifyScopes
+    }, { opaque: true });
     await saveModel(model);
     res.writeHead(302, { Location: shopifyOAuthUrl(shop, state) });
     return res.end();
@@ -23521,24 +23887,39 @@ async function route(req, res) {
 
   if (url.pathname === "/api/oauth/shopify/callback" && req.method === "GET") {
     const error = url.searchParams.get("error_description") || url.searchParams.get("error");
-    const code = url.searchParams.get("code");
+    const code = cleanOAuthCode(url.searchParams.get("code") || "");
     const state = url.searchParams.get("state") || "";
-    const shop = normalizeShopifyShop(url.searchParams.get("shop") || shopifyShopDomain);
-    if (error) {
-      return html(res, 200, `<h1>Shopify connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
-    if (!code || !shop) {
-      return html(res, 200, `<h1>Shopify callback incomplete</h1><p>Shopify did not return both an authorization code and a valid shop domain.</p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
-    if (!verifyShopifyHmac(url.searchParams)) {
-      return html(res, 400, `<h1>Shopify callback rejected</h1><p>The Shopify HMAC did not validate. Restart the Shopify connection from Social Cues.</p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
+    const shop = strictShopifyShopDomain(url.searchParams.get("shop") || "");
+    const hmacOk = verifyShopifyHmac(url.searchParams);
     const sharedModel = await getModel();
     const session = await sessionFromRequest(sharedModel, req);
-    const stateCheck = consumeOAuthState(sharedModel, "shopify", state, { session });
+    const stateCheck = consumeOAuthState(sharedModel, "shopify", state, {
+      session,
+      allowSignedRecovery: false,
+      requireSessionOwner: true
+    });
     if (!stateCheck.ok) {
-      await saveModel(sharedModel);
+      if (!localWorkspacePersistence) await saveModel(sharedModel);
+      // A callback that was never issued still reports an HMAC failure, so a
+      // mismatched app secret stays visible. Issued states are consumed below
+      // before every other return, and a replay reports that reuse.
+      const stateWasNeverIssued = stateCheck.error === "OAuth state was not issued by this backend or was already used.";
+      if (!hmacOk && !error && stateWasNeverIssued) {
+        return html(res, 400, `<h1>Shopify callback rejected</h1><p>The Shopify HMAC did not validate. Restart the Shopify connection from Social Cues.</p><p><a href="/app">Back to Social Cues</a></p>`);
+      }
       return html(res, 400, `<h1>Shopify OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    const pendingShop = strictShopifyShopDomain(stateCheck.record.shop || "");
+    const shopMatches = Boolean(shop && pendingShop && shop === pendingShop);
+    // Cancel, provider error, bad HMAC, shop mismatch, and missing code already
+    // used the one-time state. Save that before leaving so the callback cannot
+    // be replayed.
+    if (error || !hmacOk || !shopMatches || !code) {
+      await saveModel(sharedModel);
+      if (error) return html(res, 200, `<h1>Shopify connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (!hmacOk) return html(res, 400, `<h1>Shopify callback rejected</h1><p>The Shopify HMAC did not validate. Restart the Shopify connection from Social Cues.</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (!shopMatches) return html(res, 400, `<h1>Shopify shop rejected</h1><p>The Shopify shop did not match the store that started this connection.</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>Shopify callback incomplete</h1><p>Shopify did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
@@ -23550,8 +23931,11 @@ async function route(req, res) {
       model.connectedAccounts.push(account);
     }
     model.integrations = model.integrations || {};
+    let exchangeSucceeded = false;
     try {
       const token = await exchangeShopifyCode(shop, code);
+      const storedRefresh = token.refreshToken ? encryptedToken(token.refreshToken) : null;
+      if (token.refreshToken && !storedRefresh) throw new Error("Shopify refresh token could not be stored.");
       account.status = "connected";
       account.handle = token.shop;
       account.name = token.shop;
@@ -23561,10 +23945,24 @@ async function route(req, res) {
       account.providerAccountId = token.shop;
       account.scopes = token.scopes;
       account.credential = encryptedToken(token.accessToken);
-      account.refreshCredential = null;
+      if (!account.credential) throw new Error("Shopify access token could not be stored.");
+      account.credentialUpdatedAt = account.connectedAt;
+      account.refreshCredential = storedRefresh;
       account.tokenType = "Bearer";
-      account.profile = { shop: token.shop, scope: token.scopes };
+      if (token.expiresAt) account.tokenExpiresAt = token.expiresAt;
+      else delete account.tokenExpiresAt;
+      account.profile = {
+        shop: token.shop,
+        scope: token.scopes,
+        shopId: token.shopProfile?.id || "",
+        shopName: token.shopProfile?.name || "",
+        myshopifyDomain: token.shopProfile?.myshopifyDomain || token.shop
+      };
+      account.connectionEvidence = `Shopify OAuth verified ${token.shop}.`;
+      clearProviderTokenErrors(account);
+      model.activeProviderAccounts = { ...(model.activeProviderAccounts || {}), shopify: account.providerAccountId };
       model.integrations.shopify = "Shopify connected and token stored";
+      exchangeSucceeded = true;
     } catch (exchangeError) {
       account.status = "not connected";
       account.connectedAt = null;
@@ -23574,9 +23972,18 @@ async function route(req, res) {
       model.integrations.shopify = account.connectionEvidence;
     }
     renewOAuthReturnSession(res, sharedModel, model, owner, stateCheck.record, req, session);
-    if (owner && model !== sharedModel) await saveModel(sharedModel);
+    if (localWorkspacePersistence && owner && model !== sharedModel) {
+      model.oauthEvents = cloneJson(sharedModel.oauthEvents || []);
+      model.oauthConsumedStates = cloneJson(sharedModel.oauthConsumedStates || []);
+      model.oauthStates = cloneJson(sharedModel.oauthStates || []);
+    }
+    if (owner && model !== sharedModel && !localWorkspacePersistence) await saveModel(sharedModel);
     await saveModelForUser(model, owner);
-    return html(res, 200, oauthReturnBody("Shopify", model.integrations.shopify, { provider: "shopify" }), "/app");
+    return html(res, 200, oauthReturnBody("Shopify", model.integrations.shopify, {
+      provider: "shopify",
+      status: exchangeSucceeded ? "connected" : "error",
+      title: exchangeSucceeded ? "Shopify connected" : "Shopify connection failed"
+    }), "/app");
   }
 
   if (url.pathname === "/api/oauth/twitch/start" && req.method === "GET") {
@@ -27073,16 +27480,19 @@ async function route(req, res) {
   }
 
   if (url.pathname === "/api/oauth/discord/start" && req.method === "GET") {
-    if (!secureDiscordOAuthReady()) {
-      return html(res, 200, `<h1>Discord callback URL needed</h1><p>${discordSecurityWarning()}</p><p>Current Discord callback:</p><p><code>${discordRedirectUri()}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
-    if (!discordClientId) {
-      return html(res, 200, `<h1>Discord client id needed</h1><p>Create a Discord developer app, then add <code>DISCORD_CLIENT_ID</code> and <code>DISCORD_CLIENT_SECRET</code> to Vercel environment variables.</p><p>Use this OAuth redirect URL in Discord Developers:</p><p><code>${discordRedirectUri()}</code></p><p>Requested scopes: <code>${discordScopes.join(" ")}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
     const model = await getModel();
     const session = await oauthStartSession(model, req);
-    if (runtimeMode === "vercel" && !session) return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then connect Discord from inside the app.</p><p><a href="/app">Back to Social Cues</a></p>`);
-    const state = createOAuthState(model, "discord", "discord", oauthOwnerFields(session));
+    if (!session?.user) return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then connect Discord from inside the app.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    const safeRedirect = escapeHtml(discordRedirectUri());
+    if (!secureDiscordOAuthReady()) {
+      return html(res, 200, `<h1>Discord callback URL needed</h1><p>${escapeHtml(discordSecurityWarning() || "")}</p><p>Current Discord callback:</p><p><code>${safeRedirect}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    if (!discordCredentialsReady()) return html(res, 200, discordOAuthSetupPage());
+    const state = createOAuthState(model, "discord", "discord", {
+      ...oauthOwnerFields(session),
+      redirectUri: discordRedirectUri(),
+      requestedScopes: discordScopes
+    }, { opaque: true });
     await saveModel(model);
     res.writeHead(302, { Location: discordOAuthUrl(state) });
     return res.end();
@@ -27090,20 +27500,25 @@ async function route(req, res) {
 
   if (url.pathname === "/api/oauth/discord/callback" && req.method === "GET") {
     const error = url.searchParams.get("error_description") || url.searchParams.get("error");
-    const code = url.searchParams.get("code");
+    const code = cleanOAuthCode(url.searchParams.get("code") || "");
     const state = url.searchParams.get("state") || "";
-    if (error) {
-      return html(res, 200, `<h1>Discord connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
-    if (!code) {
-      return html(res, 200, `<h1>No Discord code received</h1><p>Discord did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
     const sharedModel = await getModel();
     const session = await sessionFromRequest(sharedModel, req);
-    const stateCheck = consumeOAuthState(sharedModel, "discord", state, { session });
+    const stateCheck = consumeOAuthState(sharedModel, "discord", state, {
+      session,
+      allowSignedRecovery: false,
+      requireSessionOwner: true
+    });
     if (!stateCheck.ok) {
-      await saveModel(sharedModel);
+      if (!localWorkspacePersistence) await saveModel(sharedModel);
       return html(res, 400, `<h1>Discord OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    // A cancel or a return with no code already used the one-time state. Save that
+    // before leaving so the same link cannot be replayed.
+    if (error || !code) {
+      await saveModel(sharedModel);
+      if (error) return html(res, 200, `<h1>Discord connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>No Discord code received</h1><p>Discord did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
@@ -27115,35 +27530,46 @@ async function route(req, res) {
       model.connectedAccounts.push(account);
     }
     model.integrations = model.integrations || {};
+    let exchangeSucceeded = false;
     try {
-      const token = await exchangeDiscordCode(code);
+      const token = await exchangeDiscordCode(code, stateCheck.record.redirectUri || discordRedirectUri());
+      if (!token.expiresAt) throw new Error("Discord token exchange returned an unusable expiry.");
+      const storedAccess = encryptedToken(token.accessToken);
+      if (!storedAccess) throw new Error("Discord access token could not be stored.");
+      const storedRefresh = token.refreshToken ? encryptedToken(token.refreshToken) : null;
+      if (token.refreshToken && !storedRefresh) throw new Error("Discord refresh token could not be stored.");
       account.status = "connected";
-      account.handle = token.user?.username ? `@${token.user.username}` : token.user?.global_name || "Discord";
+      account.handle = token.user?.username ? `@${token.user.username}` : token.user?.global_name || account.handle || "Discord";
       account.name = token.user?.global_name || token.user?.username || account.name || "Discord";
       account.connectedAt = new Date().toISOString();
       account.oauthProvider = "discord";
       Object.assign(account, ownerPatch);
-      account.providerAccountId = token.user?.id || null;
+      account.providerAccountId = String(token.user?.id || "");
       account.scopes = String(token.scope || "").split(/\s+/).filter(Boolean);
-      account.credential = encryptedToken(token.accessToken);
-      account.refreshCredential = token.refreshToken ? encryptedToken(token.refreshToken) : null;
+      account.credential = storedAccess;
+      account.credentialUpdatedAt = account.connectedAt;
+      if (storedRefresh) account.refreshCredential = storedRefresh;
       account.tokenType = token.tokenType;
-      account.tokenExpiresAt = token.expiresIn ? new Date(Date.now() + token.expiresIn * 1000).toISOString() : null;
+      account.tokenExpiresAt = token.expiresAt;
       account.profile = {
         ...(account.profile || {}),
         user: token.user || {},
         guildCount: Array.isArray(token.guilds) ? token.guilds.length : 0,
-        guilds: (Array.isArray(token.guilds) ? token.guilds : []).map(guild => ({
+        guilds: (Array.isArray(token.guilds) ? token.guilds : []).filter(guild => guild && typeof guild === "object").map(guild => ({
           id: guild.id || "",
           name: guild.name || "",
           owner: Boolean(guild.owner),
           permissions: guild.permissions || "",
-          features: guild.features || [],
+          features: Array.isArray(guild.features) ? guild.features : [],
           approximateMemberCount: guild.approximate_member_count ?? null,
           approximatePresenceCount: guild.approximate_presence_count ?? null
         }))
       };
+      account.connectionEvidence = `Discord OAuth verified ${account.handle || account.name} as provider account ${account.providerAccountId}.`;
+      clearProviderTokenErrors(account);
+      model.activeProviderAccounts = { ...(model.activeProviderAccounts || {}), discord: account.providerAccountId };
       model.integrations.discord = "Discord connected and token stored";
+      exchangeSucceeded = true;
     } catch (exchangeError) {
       account.status = "not connected";
       account.connectedAt = null;
@@ -27153,23 +27579,44 @@ async function route(req, res) {
       model.integrations.discord = account.connectionEvidence;
     }
     renewOAuthReturnSession(res, sharedModel, model, owner, stateCheck.record, req, session);
-    if (owner && model !== sharedModel) await saveModel(sharedModel);
+    if (localWorkspacePersistence && owner && model !== sharedModel) {
+      model.oauthEvents = cloneJson(sharedModel.oauthEvents || []);
+      model.oauthConsumedStates = cloneJson(sharedModel.oauthConsumedStates || []);
+      model.oauthStates = cloneJson(sharedModel.oauthStates || []);
+    }
+    if (owner && model !== sharedModel && !localWorkspacePersistence) await saveModel(sharedModel);
     await saveModelForUser(model, owner);
-    return html(res, 200, oauthReturnBody("Discord", model.integrations.discord, { provider: "discord" }), "/app");
+    return html(res, 200, oauthReturnBody("Discord", model.integrations.discord, {
+      provider: "discord",
+      status: exchangeSucceeded ? "connected" : "error",
+      title: exchangeSucceeded ? "Discord connected" : "Discord connection failed"
+    }), "/app");
   }
 
   if ((url.pathname === "/api/discord/readiness" || url.pathname === "/api/discord/status" || url.pathname === "/api/oauth/discord/status") && req.method === "GET") {
     const sharedModel = await getModel();
     const session = await sessionFromRequest(sharedModel, req);
     const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
-    const account = session?.user
-      ? (model.connectedAccounts || []).find(item => item.platform === "discord" && isRealConnectedAccount(item) && ownedByUser(item, session.user.id))
-      : null;
+    let account = null;
+    let refreshError = null;
+    if (session?.user) {
+      try {
+        account = await usableDiscordAccount(model, { refresh: true, user: session.user });
+      } catch (error) {
+        refreshError = error.message;
+        account = usableProviderAccount(model, "discord", { user: session.user });
+      }
+    }
+    const connection = account ? providerAccountConnectionState(account) : null;
+    const connected = Boolean(connection?.connected);
     return json(res, 200, {
       ok: true,
-      ready: Boolean(discordClientId && discordClientSecret && account),
+      ready: Boolean(discordClientId && discordClientSecret && account && connected),
       configured: Boolean(discordClientId && discordClientSecret),
+      connected,
+      connectionState: connected ? "connected" : refreshError || connection?.needsReconnect ? "needs-reconnect" : account ? "stored-but-incomplete" : "not-connected",
       account: account ? publicAccount(account) : null,
+      refreshError,
       redirectUri: discordRedirectUri(),
       scopes: discordScopes,
       botReady: Boolean(discordBotToken),
@@ -28354,7 +28801,9 @@ async function route(req, res) {
     const context = await requireShopifyAccountForRead(req, res, "read store context", []);
     if (!context) return;
     const { account, accessToken, shop } = context;
-    const body = await shopifyGraphql(shop, `query SocialCuesShopContext {
+    let body;
+    try {
+      body = await shopifyGraphql(shop, `query SocialCuesShopContext {
       shop {
         id
         name
@@ -28365,6 +28814,9 @@ async function route(req, res) {
         }
       }
     }`, {}, accessToken);
+    } catch {
+      return json(res, 502, { ok: false, error: "Shopify returned an unusable response." });
+    }
     return json(res, 200, {
       ok: true,
       account: publicAccount(account),
@@ -28380,7 +28832,9 @@ async function route(req, res) {
     const { account, accessToken, shop } = context;
     const first = Math.max(1, Math.min(Number(url.searchParams.get("first") || 20), 50));
     const productQuery = String(url.searchParams.get("q") || "").trim();
-    const body = await shopifyGraphql(shop, `query SocialCuesProducts($first: Int!, $query: String) {
+    let body;
+    try {
+      body = await shopifyGraphql(shop, `query SocialCuesProducts($first: Int!, $query: String) {
       products(first: $first, query: $query, sortKey: UPDATED_AT, reverse: true) {
         nodes {
           id
@@ -28400,6 +28854,9 @@ async function route(req, res) {
         }
       }
     }`, { first, query: productQuery || null }, accessToken);
+    } catch {
+      return json(res, 502, { ok: false, error: "Shopify returned an unusable response." });
+    }
     return json(res, 200, {
       ok: true,
       account: publicAccount(account),
@@ -28415,7 +28872,9 @@ async function route(req, res) {
     if (!context) return;
     const { account, accessToken, shop } = context;
     const first = Math.max(1, Math.min(Number(url.searchParams.get("first") || 20), 50));
-    const body = await shopifyGraphql(shop, `query SocialCuesMarketingEvents($first: Int!) {
+    let body;
+    try {
+      body = await shopifyGraphql(shop, `query SocialCuesMarketingEvents($first: Int!) {
       marketingEvents(first: $first, sortKey: STARTED_AT, reverse: true) {
         nodes {
           id
@@ -28439,6 +28898,9 @@ async function route(req, res) {
         }
       }
     }`, { first }, accessToken);
+    } catch {
+      return json(res, 502, { ok: false, error: "Shopify returned an unusable response." });
+    }
     return json(res, 200, {
       ok: true,
       account: publicAccount(account),
@@ -28453,7 +28915,9 @@ async function route(req, res) {
     const context = await requireShopifyAccountForRead(req, res, "build Shopify campaign context", ["read_products", "read_marketing_events"]);
     if (!context) return;
     const { account, accessToken, shop } = context;
-    const body = await shopifyGraphql(shop, `query SocialCuesCampaignContext {
+    let body;
+    try {
+      body = await shopifyGraphql(shop, `query SocialCuesCampaignContext {
       shop {
         id
         name
@@ -28487,6 +28951,9 @@ async function route(req, res) {
         }
       }
     }`, {}, accessToken);
+    } catch {
+      return json(res, 502, { ok: false, error: "Shopify returned an unusable response." });
+    }
     return json(res, 200, {
       ok: true,
       account: publicAccount(account),
