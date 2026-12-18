@@ -9676,6 +9676,7 @@ async function processTokenRefreshWorkerJob(job, registry) {
   } catch (error) {
     const retryable = /429|rate limit|timeout|temporar|network|fetch failed|\b5\d\d\b/i.test(String(error.message || error));
     if (!retryable) {
+      if (platform === "patreon") account.needsReconnect = true;
       await markProviderReconnectNeeded(model, account, platformDisplayName(platform), error.message, user).catch(() => {});
       if (isUuid(job.payload?.connectedAccountId)) {
         await optionalSupabaseRequest(`/connected_accounts?id=eq.${encodeURIComponent(job.payload.connectedAccountId)}&workspace_id=eq.${encodeURIComponent(job.workspace_id)}`, {
@@ -11040,9 +11041,24 @@ async function patreonApi(pathname, params = {}, accessToken = "", options = {})
     },
     body: hasBody ? JSON.stringify(params) : undefined
   });
-  const body = await response.json().catch(() => ({}));
+  const { body } = await readPatreonJson(response);
+  if (!body) {
+    oauthRuntimeLog("patreon", "api_http_error", {
+      pathname,
+      method,
+      httpStatus: response.status,
+      providerDetail: "Patreon API returned an unusable response.",
+      responseContentType: response.headers.get("content-type") || ""
+    });
+    const error = new Error(`Patreon API returned an unusable response (${response.status}).`);
+    error.status = response.status;
+    throw error;
+  }
   const apiErrors = Array.isArray(body.errors)
-    ? body.errors.map(error => error.detail || error.title || error.code || "Patreon API error").join("; ")
+    ? body.errors.map(error => {
+      const item = patreonJsonObject(error);
+      return item ? (item.detail || item.title || item.code || "Patreon API error") : "Patreon API error";
+    }).join("; ")
     : "";
   if (!response.ok || apiErrors || body.error) {
     const message = apiErrors || body.error_description || body.error || `Patreon API ${response.status}`;
@@ -12407,12 +12423,47 @@ async function exchangeEtsyCode(code, verifier, redirectUri = etsyRedirectUri())
   };
 }
 
+function patreonJsonObject(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+async function readPatreonJson(response) {
+  const responseText = await response.text();
+  let parsed = null;
+  try {
+    parsed = responseText ? JSON.parse(responseText) : null;
+  } catch {
+    parsed = null;
+  }
+  const body = patreonJsonObject(parsed);
+  return {
+    body,
+    responseWasJson: Boolean(responseText && body && Object.keys(body).length)
+  };
+}
+
+function patreonAccessTokenExpiresAt(expiresIn, now = Date.now()) {
+  const seconds = Number(expiresIn);
+  // Patreon documents expires_in in seconds. Creator access tokens last about one month.
+  // Reject missing, zero, and values past 60 days so a millisecond field cannot be stored as a decades-long expiry.
+  const maxSeconds = 60 * 24 * 60 * 60;
+  if (!Number.isFinite(seconds) || seconds <= 0 || seconds > maxSeconds) return "";
+  return new Date(now + Math.round(seconds) * 1000).toISOString();
+}
+
+function patreonGrantedScopes(scope, fallback = []) {
+  const granted = [...scopeSet(scope || [])];
+  if (granted.length) return granted;
+  return [...scopeSet(fallback || [])];
+}
+
 function patreonTokenError(body = {}, status = 0) {
-  const firstError = Array.isArray(body.errors) && body.errors.length ? body.errors[0] || {} : {};
-  const code = String(body.error || firstError.code_name || firstError.code || "").trim();
+  const source = patreonJsonObject(body) || {};
+  const firstError = Array.isArray(source.errors) && source.errors.length ? source.errors[0] || {} : {};
+  const code = String(source.error || firstError.code_name || firstError.code || "").trim();
   const detail = String(
-    body.error_description
-      || body.message
+    source.error_description
+      || source.message
       || firstError.detail
       || firstError.title
       || code
@@ -12441,35 +12492,39 @@ async function exchangePatreonCode(code, redirectUri = patreonRedirectUri()) {
     },
     body: payload.toString()
   });
-  const responseText = await response.text();
-  let token = {};
-  try {
-    token = responseText ? JSON.parse(responseText) : {};
-  } catch {
-    token = {};
-  }
-  if (!response.ok || token.error || (Array.isArray(token.errors) && token.errors.length)) {
+  const parsed = await readPatreonJson(response);
+  const token = parsed.body;
+  const providerRejected = !response.ok || !token || token.error || (Array.isArray(token?.errors) && token.errors.length);
+  if (providerRejected) {
     const providerError = patreonTokenError(token, response.status);
+    const unusable = !token;
+    const label = unusable
+      ? "Patreon token exchange returned an unusable response."
+      : providerError.code && providerError.code !== providerError.detail
+        ? `${providerError.code}: ${providerError.detail}`
+        : providerError.detail;
     oauthRuntimeLog("patreon", "token_exchange_http_error", {
       httpStatus: response.status,
       providerError: providerError.code,
-      providerDetail: providerError.detail,
+      providerDetail: unusable ? label : providerError.detail,
       responseContentType: response.headers.get("content-type") || "",
-      responseWasJson: Boolean(responseText && Object.keys(token).length),
+      responseWasJson: parsed.responseWasJson,
       requestFieldCount: [...payload.keys()].length,
       authorizationCodeLength: String(code || "").length,
       clientIdLength: patreonClientId.length,
       redirectUri,
       redirectMatchesConfigured: redirectUri === patreonRedirectUri()
     });
-    const label = providerError.code && providerError.code !== providerError.detail
-      ? `${providerError.code}: ${providerError.detail}`
-      : providerError.detail;
-    const error = new Error(`Patreon token exchange failed (${response.status}): ${label}`);
+    const error = new Error(unusable ? label : `Patreon token exchange failed (${response.status}): ${label}`);
     error.status = response.status;
     error.providerCode = providerError.code;
     throw error;
   }
+  if (typeof token.access_token !== "string" || !token.access_token) {
+    throw new Error("Patreon token exchange returned no access token.");
+  }
+  const expiresAt = patreonAccessTokenExpiresAt(token.expires_in);
+  if (!expiresAt) throw new Error("Patreon token exchange returned an unusable expiry.");
   oauthRuntimeLog("patreon", "token_exchange_http_success", {
     httpStatus: response.status,
     scopesReturned: [...scopeSet(token.scope || [])].length,
@@ -12477,7 +12532,7 @@ async function exchangePatreonCode(code, redirectUri = patreonRedirectUri()) {
     refreshTokenReceived: Boolean(token.refresh_token),
     redirectMatchesConfigured: redirectUri === patreonRedirectUri()
   });
-  const scopes = [...scopeSet(token.scope || patreonScopes)];
+  const scopes = patreonGrantedScopes(token.scope, patreonScopes);
   const identity = await patreonApi("/identity", {
     include: "campaign",
     "fields[user]": "full_name,first_name,last_name,image_url,thumb_url,url,vanity",
@@ -12495,11 +12550,11 @@ async function exchangePatreonCode(code, redirectUri = patreonRedirectUri()) {
   }
   return {
     accessToken: token.access_token,
-    refreshToken: token.refresh_token || "",
-    tokenType: token.token_type || "Bearer",
-    expiresIn: token.expires_in || null,
+    refreshToken: typeof token.refresh_token === "string" ? token.refresh_token : "",
+    tokenType: typeof token.token_type === "string" && token.token_type ? token.token_type : "Bearer",
+    expiresAt,
     scope: scopes,
-    identity,
+    identity: patreonJsonObject(identity) || {},
     campaigns
   };
 }
@@ -13099,23 +13154,81 @@ async function refreshPatreonAccount(model, account, user = null) {
   });
   const response = await fetch("https://www.patreon.com/api/oauth2/token", {
     method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
     body: payload.toString()
   });
-  const token = await response.json().catch(() => ({}));
-  if (!response.ok || token.error) throw new Error(token.error_description || token.error || `Patreon token refresh ${response.status}`);
+  const parsed = await readPatreonJson(response);
+  const token = parsed.body;
+  if (!response.ok || !token || token.error || (Array.isArray(token?.errors) && token.errors.length)) {
+    const providerError = patreonTokenError(token, response.status);
+    const label = !token
+      ? "Patreon token refresh returned an unusable response."
+      : providerError.code && providerError.code !== providerError.detail
+        ? `${providerError.code}: ${providerError.detail}`
+        : providerError.detail;
+    throw new Error(!token ? label : `Patreon token refresh failed (${response.status}): ${label}`);
+  }
+  if (typeof token.access_token !== "string" || !token.access_token) {
+    throw new Error("Patreon token refresh returned no access token.");
+  }
+  const expiresAt = patreonAccessTokenExpiresAt(token.expires_in);
+  if (!expiresAt) throw new Error("Patreon token refresh returned an unusable expiry.");
+  const storedAccess = encryptedToken(token.access_token);
+  if (!storedAccess) throw new Error("Patreon token refresh could not be stored.");
+  const nextRefresh = typeof token.refresh_token === "string" && token.refresh_token ? token.refresh_token : "";
+  const storedRefresh = nextRefresh ? encryptedToken(nextRefresh) : null;
+  if (nextRefresh && !storedRefresh) throw new Error("Patreon token refresh could not store the new refresh token.");
+  const previous = {
+    credential: account.credential,
+    credentialUpdatedAt: account.credentialUpdatedAt,
+    refreshCredential: account.refreshCredential,
+    tokenType: account.tokenType,
+    tokenExpiresAt: account.tokenExpiresAt,
+    scopes: account.scopes,
+    status: account.status,
+    connectedAt: account.connectedAt,
+    connectionEvidence: account.connectionEvidence,
+    needsReconnect: account.needsReconnect,
+    lastTokenError: account.lastTokenError,
+    refreshError: account.refreshError,
+    tokenValid: account.tokenValid
+  };
   const updatedAt = new Date().toISOString();
-  account.credential = encryptedToken(token.access_token);
+  account.credential = storedAccess;
   account.credentialUpdatedAt = updatedAt;
-  if (token.refresh_token) account.refreshCredential = encryptedToken(token.refresh_token);
-  account.tokenType = token.token_type || account.tokenType || "Bearer";
-  account.tokenExpiresAt = token.expires_in ? new Date(Date.now() + Number(token.expires_in) * 1000).toISOString() : null;
-  account.scopes = [...scopeSet(token.scope || account.scopes || [])];
+  if (storedRefresh) account.refreshCredential = storedRefresh;
+  account.tokenType = typeof token.token_type === "string" && token.token_type ? token.token_type : account.tokenType || "Bearer";
+  account.tokenExpiresAt = expiresAt;
+  account.scopes = patreonGrantedScopes(token.scope, account.scopes);
   account.status = "connected";
   account.connectedAt = account.connectedAt || updatedAt;
   account.connectionEvidence = "Patreon access token refreshed server-side.";
   clearProviderTokenErrors(account);
-  await saveModelForUser(model, user);
+  try {
+    await saveModelForUser(model, user);
+  } catch (error) {
+    account.credential = previous.credential;
+    account.credentialUpdatedAt = previous.credentialUpdatedAt;
+    account.refreshCredential = previous.refreshCredential;
+    account.tokenType = previous.tokenType;
+    account.tokenExpiresAt = previous.tokenExpiresAt;
+    account.scopes = previous.scopes;
+    account.status = previous.status;
+    account.connectedAt = previous.connectedAt;
+    account.connectionEvidence = previous.connectionEvidence;
+    if (previous.needsReconnect) account.needsReconnect = previous.needsReconnect;
+    else delete account.needsReconnect;
+    if (previous.lastTokenError) account.lastTokenError = previous.lastTokenError;
+    else delete account.lastTokenError;
+    if (previous.refreshError) account.refreshError = previous.refreshError;
+    else delete account.refreshError;
+    if (previous.tokenValid === false) account.tokenValid = false;
+    else delete account.tokenValid;
+    throw error;
+  }
   return account;
 }
 
@@ -13415,7 +13528,15 @@ async function usablePatreonAccount(model, options = {}) {
     try {
       return await refreshPatreonAccount(model, account, options.user || null);
     } catch (error) {
-      await markProviderReconnectNeeded(model, account, "Patreon", error.message, options.user || null);
+      account.needsReconnect = true;
+      try {
+        await markProviderReconnectNeeded(model, account, "Patreon", error.message, options.user || null);
+      } catch {
+        account.status = "not connected";
+        account.connectedAt = null;
+        account.lastTokenError = error.message;
+        account.connectionEvidence = `Patreon token repair failed: ${error.message}`;
+      }
       return account;
     }
   }
@@ -17359,7 +17480,7 @@ function linkedInRedirectUri() {
 }
 
 function patreonRedirectUri() {
-  return `${patreonPublicAppUrl}/api/oauth/patreon/callback`;
+  return `${configuredPublicBaseUrl(patreonPublicAppUrl)}/api/oauth/patreon/callback`;
 }
 
 function twitchRedirectUri() {
@@ -21570,10 +21691,9 @@ async function route(req, res) {
     const session = await sessionFromRequest(sharedModel, req);
     const stateCheck = consumeOAuthState(sharedModel, "patreon", state, { session, allowSignedRecovery: false, requireSessionOwner: true });
     if (!stateCheck.ok) {
-      await saveModel(sharedModel);
+      if (!localWorkspacePersistence) await saveModel(sharedModel);
       return html(res, 400, `<h1>Patreon OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
-    await saveModel(sharedModel);
     if (error) return html(res, 200, `<h1>Patreon connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     if (!code) return html(res, 200, `<h1>No Patreon code received</h1><p>Patreon did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
@@ -21585,14 +21705,16 @@ async function route(req, res) {
     let exchangeSucceeded = false;
     try {
       const token = await exchangePatreonCode(code, patreonRedirectUri());
-      const identityData = token.identity?.data || {};
-      const identityAttributes = identityData.attributes || {};
-      const includedCampaigns = (token.identity?.included || []).filter(item => item.type === "campaign");
-      const campaigns = token.campaigns.length ? token.campaigns : includedCampaigns;
-      const assets = campaigns.length ? campaigns.map(campaign => ({
+      if (!token.expiresAt) throw new Error("Patreon token exchange returned an unusable expiry.");
+      const identityData = token.identity?.data && typeof token.identity.data === "object" ? token.identity.data : {};
+      const identityAttributes = identityData.attributes && typeof identityData.attributes === "object" ? identityData.attributes : {};
+      const included = Array.isArray(token.identity?.included) ? token.identity.included : [];
+      const includedCampaigns = included.filter(item => item && item.type === "campaign");
+      const campaigns = Array.isArray(token.campaigns) && token.campaigns.length ? token.campaigns : includedCampaigns;
+      const assets = campaigns.length ? campaigns.filter(campaign => campaign && typeof campaign === "object" && campaign.id).map(campaign => ({
         id: String(campaign.id),
         type: "campaign",
-        attributes: campaign.attributes || {}
+        attributes: campaign.attributes && typeof campaign.attributes === "object" ? campaign.attributes : {}
       })) : identityData.id ? [{
         id: String(identityData.id),
         type: "creator",
@@ -21625,9 +21747,9 @@ async function route(req, res) {
           requestedScopes: stateCheck.record.requestedScopes || patreonScopes,
           credential: encryptedToken(token.accessToken),
           credentialUpdatedAt: connectedAt,
-          refreshCredential: token.refreshToken ? encryptedToken(token.refreshToken) : null,
+          refreshCredential: token.refreshToken ? encryptedToken(token.refreshToken) : (account.refreshCredential || null),
           tokenType: token.tokenType,
-          tokenExpiresAt: token.expiresIn ? new Date(Date.now() + Number(token.expiresIn) * 1000).toISOString() : null,
+          tokenExpiresAt: token.expiresAt,
           profile: {
             attributes,
             authorizingUser: {
@@ -21647,7 +21769,7 @@ async function route(req, res) {
       model.integrations.patreon = `Patreon connection failed: ${exchangeError.message}`;
     }
     renewOAuthReturnSession(res, sharedModel, model, owner, stateCheck.record, req, session);
-    if (owner && model !== sharedModel) await saveModel(sharedModel);
+    if (owner && model !== sharedModel && !localWorkspacePersistence) await saveModel(sharedModel);
     await saveModelForUser(model, owner);
     if (exchangeSucceeded && owner && primaryAccount) {
       let persistenceCheck = await confirmPersistedProviderAccount(owner, "patreon", primaryAccount.providerAccountId, sharedModel, primaryAccount);
@@ -21656,6 +21778,12 @@ async function route(req, res) {
         persistenceCheck = await confirmPersistedProviderAccount(owner, "patreon", primaryAccount.providerAccountId, sharedModel, primaryAccount);
       }
       if (!persistenceCheck.ok) model.integrations.patreon = "Patreon authorized; secure token storage still needs attention.";
+    }
+    if (!localWorkspacePersistence) await saveModel(sharedModel);
+    else if (owner && model !== sharedModel) {
+      model.oauthEvents = cloneJson(sharedModel.oauthEvents || []);
+      model.oauthConsumedStates = cloneJson(sharedModel.oauthConsumedStates || []);
+      await saveModelForUser(model, owner);
     }
     return html(res, 200, oauthReturnBody("Patreon", model.integrations.patreon, { provider: "patreon" }), "/app");
   }
