@@ -9703,9 +9703,9 @@ async function processTokenRefreshWorkerJob(job, registry) {
   } catch (error) {
     const retryable = /429|rate limit|timeout|temporar|network|fetch failed|\b5\d\d\b/i.test(String(error.message || error));
     if (!retryable) {
-      if (platform === "patreon" || platform === "instagram" || platform === "tiktok" || platform === "youtube" || platform === "twitch" || platform === "linkedin" || platform === "pinterest" || platform === "discord") {
+      if (platform === "patreon" || platform === "instagram" || platform === "tiktok" || platform === "youtube" || platform === "twitch" || platform === "linkedin" || platform === "pinterest" || platform === "discord" || platform === "etsy") {
         account.needsReconnect = true;
-        if (platform === "youtube" || platform === "twitch" || platform === "linkedin" || platform === "pinterest") account.refreshError = error.message;
+        if (platform === "youtube" || platform === "twitch" || platform === "linkedin" || platform === "etsy" || platform === "pinterest") account.refreshError = error.message;
         if (platform === "discord") account.refreshError = error.message;
       }
       await markProviderReconnectNeeded(model, account, platformDisplayName(platform), error.message, user).catch(() => {});
@@ -11389,6 +11389,50 @@ async function shopifyGraphql(shop = "", query = "", variables = {}, accessToken
   return body;
 }
 
+function etsyJsonObject(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+async function readEtsyJson(response) {
+  let responseText = "";
+  try {
+    responseText = await response.text();
+  } catch {
+    responseText = "";
+  }
+  if (!String(responseText || "").trim()) return null;
+  try {
+    return etsyJsonObject(JSON.parse(responseText));
+  } catch {
+    return null;
+  }
+}
+
+function etsyProviderMessage(body, status, fallback = "") {
+  const source = etsyJsonObject(body) || {};
+  const nested = etsyJsonObject(source.error);
+  const message = [
+    typeof source.error_description === "string" ? source.error_description : "",
+    typeof source.message === "string" ? source.message : "",
+    typeof nested?.message === "string" ? nested.message : "",
+    typeof source.error === "string" ? source.error : "",
+    fallback,
+    `Etsy API ${status}`
+  ].find(item => String(item || "").trim());
+  return String(message || `Etsy API ${status}`).replace(/\s+/g, " ").trim().slice(0, 300);
+}
+
+function etsyResponseRejected(body, response) {
+  if (!response?.ok || !etsyJsonObject(body)) return true;
+  if (typeof body.error === "string" && body.error.trim()) return true;
+  if (body.error && typeof body.error === "object") return true;
+  return false;
+}
+
+function etsyApiKeyHeader() {
+  return [etsyClientId, etsyClientSecret].filter(Boolean).join(":");
+}
+
 async function etsyApi(pathname, params = {}, accessToken = "", options = {}) {
   const url = new URL(`https://api.etsy.com/v3${pathname}`);
   const method = options.method || "GET";
@@ -11398,16 +11442,16 @@ async function etsyApi(pathname, params = {}, accessToken = "", options = {}) {
   const response = await fetch(url, {
     method,
     headers: {
-      "x-api-key": [etsyClientId, etsyClientSecret].filter(Boolean).join(":"),
+      Accept: "application/json",
+      "x-api-key": etsyApiKeyHeader(),
       ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
       ...(method !== "GET" ? { "Content-Type": "application/json; charset=UTF-8" } : {})
     },
     body: method !== "GET" ? JSON.stringify(params) : undefined
   });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok || body.error) {
-    const message = body.error_description || body.error?.message || body.message || body.error || `Etsy API ${response.status}`;
-    throw new Error(message);
+  const body = await readEtsyJson(response);
+  if (etsyResponseRejected(body, response)) {
+    throw new Error(etsyProviderMessage(body, response.status, body ? `Etsy API ${response.status}` : "Etsy API returned an unusable response."));
   }
   return body;
 }
@@ -13041,34 +13085,86 @@ function etsyUserIdFromAccessToken(accessToken = "") {
   return /^\d+$/.test(prefix) ? prefix : "";
 }
 
+function etsyAccessTokenExpiresAt(expiresIn, now = Date.now()) {
+  const seconds = Number(expiresIn);
+  // Etsy documents expires_in in seconds. Access tokens last about one hour (3600).
+  // Reject missing, non-positive, and values past 24 hours so a millisecond field
+  // cannot be stored as a multi-day session.
+  const maxSeconds = 24 * 60 * 60;
+  if (!Number.isFinite(seconds) || seconds <= 0 || seconds > maxSeconds) return "";
+  return new Date(now + Math.round(seconds) * 1000).toISOString();
+}
+
+function etsyGrantedScopes(scope, fallback = []) {
+  const values = Array.isArray(scope) ? scope : String(scope || "").split(/[\s,]+/);
+  const granted = values.map(item => String(item || "").trim()).filter(Boolean);
+  if (granted.length) return granted;
+  return Array.isArray(fallback) ? [...fallback] : String(fallback || "").split(/[\s,]+/).filter(Boolean);
+}
+
+function etsyTokenRefreshSkewMs() {
+  const leadMinutes = Math.min(tokenRefreshLeadMinutes, tokenRefreshLeadByPlatformMinutes.etsy || 15);
+  return leadMinutes * 60 * 1000;
+}
+
+async function etsyRefreshPersistenceFailed() {
+  const marker = String(process.env.ETSY_OAUTH_TEST_SAVE_FAILURE || "").trim();
+  if (!marker) return false;
+  try {
+    return (await readFile(marker, "utf8")).trim() === "1";
+  } catch {
+    return false;
+  }
+}
+
 async function exchangeEtsyCode(code, verifier, redirectUri = etsyRedirectUri()) {
   if (!etsyClientId) throw new Error("ETSY_CLIENT_ID is required for token exchange.");
+  if (!verifier) throw new Error("Etsy PKCE verifier is missing. Start the connection again.");
+  // Etsy Open API v3 token exchange is PKCE. The shared secret is not part of this
+  // request. Shop, listing, and receipt calls send it only in the x-api-key header.
   const payload = new URLSearchParams({
     grant_type: "authorization_code",
     client_id: etsyClientId,
     redirect_uri: redirectUri,
-    code,
+    code: cleanOAuthCode(code),
     code_verifier: verifier
   });
   const response = await fetch("https://api.etsy.com/v3/public/oauth/token", {
     method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
     body: payload.toString()
   });
-  const token = await response.json().catch(() => ({}));
-  if (!response.ok || token.error) throw new Error(token.error_description || token.message || token.error || `Etsy token exchange ${response.status}`);
-  const userId = etsyUserIdFromAccessToken(token.access_token);
-  const user = userId ? await etsyApi(`/application/users/${userId}`, {}, token.access_token).catch(() => ({ user_id: userId })) : null;
-  const shops = userId ? await etsyApi(`/application/users/${userId}/shops`, {}, token.access_token).catch(() => null) : null;
+  const token = await readEtsyJson(response);
+  if (etsyResponseRejected(token, response)) {
+    throw new Error(etsyProviderMessage(token, response.status, token ? `Etsy token exchange ${response.status}` : "Etsy token exchange returned an unusable response."));
+  }
+  if (typeof token.access_token !== "string" || !token.access_token.trim()) {
+    throw new Error("Etsy token exchange returned no access token.");
+  }
+  const expiresAt = etsyAccessTokenExpiresAt(token.expires_in);
+  if (!expiresAt) throw new Error("Etsy token exchange returned an unusable expiry.");
+  const accessToken = token.access_token.trim();
+  const prefixedUserId = etsyUserIdFromAccessToken(accessToken);
+  const user = prefixedUserId
+    ? await etsyApi(`/application/users/${prefixedUserId}`, {}, accessToken).catch(() => ({ user_id: prefixedUserId }))
+    : null;
+  const shops = prefixedUserId
+    ? await etsyApi(`/application/users/${prefixedUserId}/shops`, {}, accessToken).catch(() => null)
+    : null;
+  const userId = prefixedUserId || String(etsyJsonObject(user)?.user_id || "");
+  if (!/^\d{5,}$/.test(userId)) throw new Error("Etsy did not return a provider account id.");
   return {
-    accessToken: token.access_token,
-    refreshToken: token.refresh_token || "",
-    tokenType: token.token_type || "Bearer",
-    expiresIn: token.expires_in || null,
-    scope: token.scope || etsyScopes.join(" "),
+    accessToken,
+    refreshToken: typeof token.refresh_token === "string" ? token.refresh_token.trim() : "",
+    tokenType: typeof token.token_type === "string" && token.token_type ? token.token_type : "Bearer",
+    expiresAt,
+    scope: etsyGrantedScopes(token.scope, etsyScopes).join(" "),
     userId,
-    user,
-    shops
+    user: etsyJsonObject(user) || (userId ? { user_id: userId } : null),
+    shops: etsyJsonObject(shops)
   };
 }
 
@@ -14020,6 +14116,41 @@ async function refreshXAccount(model, account, user = null) {
   return account;
 }
 
+async function noteEtsyRefreshFailure(model, account, error, user = null) {
+  if (!account) return;
+  const message = error?.message || "Etsy token refresh failed.";
+  account.needsReconnect = true;
+  account.refreshError = message;
+  try {
+    await markProviderReconnectNeeded(model, account, "Etsy", message, user);
+  } catch {
+    account.status = "not connected";
+    account.connectedAt = null;
+    account.lastTokenError = message;
+    account.connectionEvidence = `Etsy token repair failed: ${message}`;
+  }
+}
+
+function restoreEtsyAccountSnapshot(account, previous) {
+  account.credential = previous.credential;
+  account.credentialUpdatedAt = previous.credentialUpdatedAt;
+  account.refreshCredential = previous.refreshCredential;
+  account.tokenType = previous.tokenType;
+  account.tokenExpiresAt = previous.tokenExpiresAt;
+  account.scopes = previous.scopes;
+  account.status = previous.status;
+  account.connectedAt = previous.connectedAt;
+  account.connectionEvidence = previous.connectionEvidence;
+  if (previous.needsReconnect) account.needsReconnect = previous.needsReconnect;
+  else delete account.needsReconnect;
+  if (previous.lastTokenError) account.lastTokenError = previous.lastTokenError;
+  else delete account.lastTokenError;
+  if (previous.refreshError) account.refreshError = previous.refreshError;
+  else delete account.refreshError;
+  if (previous.tokenValid === false) account.tokenValid = false;
+  else delete account.tokenValid;
+}
+
 async function refreshEtsyAccount(model, account, user = null) {
   if (!account) throw new Error("No Etsy account is stored.");
   const refreshToken = refreshTokenForEtsyAccount(account);
@@ -14032,21 +14163,59 @@ async function refreshEtsyAccount(model, account, user = null) {
   });
   const response = await fetch("https://api.etsy.com/v3/public/oauth/token", {
     method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
     body: payload.toString()
   });
-  const token = await response.json().catch(() => ({}));
-  if (!response.ok || token.error) throw new Error(token.error_description || token.message || token.error || `Etsy token refresh ${response.status}`);
-  account.credential = encryptedToken(token.access_token);
-  account.credentialUpdatedAt = new Date().toISOString();
-  if (token.refresh_token) account.refreshCredential = encryptedToken(token.refresh_token);
-  account.tokenType = token.token_type || account.tokenType || "Bearer";
-  account.tokenExpiresAt = token.expires_in ? new Date(Date.now() + token.expires_in * 1000).toISOString() : null;
+  const token = await readEtsyJson(response);
+  if (etsyResponseRejected(token, response)) {
+    throw new Error(etsyProviderMessage(token, response.status, token ? `Etsy token refresh ${response.status}` : "Etsy token refresh returned an unusable response."));
+  }
+  if (typeof token.access_token !== "string" || !token.access_token.trim()) {
+    throw new Error("Etsy token refresh returned no access token.");
+  }
+  const expiresAt = etsyAccessTokenExpiresAt(token.expires_in);
+  if (!expiresAt) throw new Error("Etsy token refresh returned an unusable expiry.");
+  const storedAccess = encryptedToken(token.access_token.trim());
+  if (!storedAccess) throw new Error("Etsy token refresh could not be stored.");
+  const nextRefresh = typeof token.refresh_token === "string" ? token.refresh_token.trim() : "";
+  const storedRefresh = nextRefresh ? encryptedToken(nextRefresh) : null;
+  if (nextRefresh && !storedRefresh) throw new Error("Etsy token refresh could not store the new refresh token.");
+  const previous = {
+    credential: account.credential,
+    credentialUpdatedAt: account.credentialUpdatedAt,
+    refreshCredential: account.refreshCredential,
+    tokenType: account.tokenType,
+    tokenExpiresAt: account.tokenExpiresAt,
+    scopes: account.scopes,
+    status: account.status,
+    connectedAt: account.connectedAt,
+    connectionEvidence: account.connectionEvidence,
+    needsReconnect: account.needsReconnect,
+    lastTokenError: account.lastTokenError,
+    refreshError: account.refreshError,
+    tokenValid: account.tokenValid
+  };
+  const updatedAt = new Date().toISOString();
+  account.credential = storedAccess;
+  account.credentialUpdatedAt = updatedAt;
+  if (storedRefresh) account.refreshCredential = storedRefresh;
+  account.tokenType = typeof token.token_type === "string" && token.token_type ? token.token_type : account.tokenType || "Bearer";
+  account.tokenExpiresAt = expiresAt;
+  account.scopes = etsyGrantedScopes(token.scope, account.scopes || etsyScopes);
   account.status = "connected";
-  account.connectedAt = account.connectedAt || new Date().toISOString();
+  account.connectedAt = account.connectedAt || updatedAt;
   account.connectionEvidence = "Etsy access token refreshed server-side.";
-  delete account.lastTokenError;
-  await saveModelForUser(model, user);
+  clearProviderTokenErrors(account);
+  try {
+    if (await etsyRefreshPersistenceFailed()) throw new Error("Etsy token refresh could not be saved.");
+    await saveModelForUser(model, user);
+  } catch (error) {
+    restoreEtsyAccountSnapshot(account, previous);
+    throw error;
+  }
   return account;
 }
 
@@ -14808,12 +14977,12 @@ async function usableXAccount(model, options = {}) {
 async function usableEtsyAccount(model, options = {}) {
   const account = usableProviderAccount(model, "etsy", { user: options.user || null });
   if (!account) return null;
-  if (tokenExpiresSoon(account.tokenExpiresAt) || !tokenForEtsyAccount(account)) {
+  if (tokenExpiresSoon(account.tokenExpiresAt, etsyTokenRefreshSkewMs()) || !tokenForEtsyAccount(account)) {
     if (!options.refresh) return account;
     try {
       return await refreshEtsyAccount(model, account, options.user || null);
     } catch (error) {
-      await markProviderReconnectNeeded(model, account, "Etsy", error.message, options.user || null);
+      await noteEtsyRefreshFailure(model, account, error, options.user || null);
       return account;
     }
   }
@@ -18940,7 +19109,7 @@ function shopifyRedirectUri() {
 }
 
 function etsyRedirectUri() {
-  return `${etsyPublicAppUrl}/api/oauth/etsy/callback`;
+  return `${configuredPublicBaseUrl(etsyPublicAppUrl)}/api/oauth/etsy/callback`;
 }
 
 function linkedInRedirectUri() {
@@ -19233,7 +19402,18 @@ function pinterestOAuthUrl(state = "") {
   return `https://www.pinterest.com/oauth/?${params.toString()}`;
 }
 
+function etsyOAuthSetupPage() {
+  const safeRedirect = escapeHtml(etsyRedirectUri());
+  const safeScopes = escapeHtml(etsyScopes.join(" "));
+  return `<h1>Etsy app setup needed</h1><p>Etsy OAuth needs the Etsy keystring before redirecting. Social Cues does not call Etsy while <code>ETSY_CLIENT_ID</code> is missing.</p><p>Missing runtime value: <code>ETSY_CLIENT_ID</code></p><p>Save this exact callback URL in Etsy Developers:</p><p><code>${safeRedirect}</code></p><p>Requested scopes: <code>${safeScopes}</code></p><p>OAuth can connect with the keystring and PKCE. Shop, listing, and receipt reads also need <code>ETSY_CLIENT_SECRET</code> stored securely.</p><p><a href="/app">Back to Social Cues</a></p>`;
+}
+
 function etsyOAuthUrl(state = "", challenge = "") {
+  // Etsy Open API v3 is an authorization-code flow with PKCE S256.
+  // The code verifier stays on the server-side OAuth state record. state is an
+  // opaque nonce and never embeds the verifier, even encoded.
+  if (!etsyClientId) throw new Error("ETSY_CLIENT_ID must be configured before Etsy OAuth can start.");
+  if (!challenge) throw new Error("Etsy PKCE code challenge is missing.");
   const params = new URLSearchParams({
     response_type: "code",
     client_id: etsyClientId,
@@ -21810,7 +21990,17 @@ async function route(req, res) {
     const sharedModel = await getModel();
     const session = await sessionFromRequest(sharedModel, req);
     const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
-    const account = session?.user ? await usableEtsyAccount(model, { refresh: true, user: session.user }) : null;
+    let account = null;
+    let refreshError = null;
+    if (session?.user) {
+      try {
+        account = await usableEtsyAccount(model, { refresh: true, user: session.user });
+      } catch (error) {
+        refreshError = error.message;
+        account = usableProviderAccount(model, "etsy", { user: session.user });
+      }
+    }
+    refreshError = refreshError || account?.refreshError || null;
     const connectionState = providerAccountConnectionState(account);
     return json(res, 200, {
       ok: true,
@@ -21820,6 +22010,7 @@ async function route(req, res) {
       connected: connectionState.connected,
       account: account ? publicAccount(account) : null,
       connectionState,
+      refreshError,
       clientIdPresent: Boolean(etsyClientId),
       clientSecretPresent: Boolean(etsyClientSecret),
       redirectUri: etsyRedirectUri(),
@@ -21843,7 +22034,7 @@ async function route(req, res) {
       missingEnv: ["ETSY_CLIENT_ID"].filter(name => !envPresent(name)),
       missingApiEnv: ["ETSY_CLIENT_SECRET"].filter(name => !envPresent(name)),
       acceptedEnv: envAcceptedMap(["ETSY_CLIENT_ID", "ETSY_CLIENT_SECRET"]),
-      securityModel: "Etsy Open API uses OAuth 2.0 with PKCE; Social Cues should request shop/listing scopes only after user consent."
+      securityModel: "Etsy Open API uses OAuth 2.0 authorization code with server-side PKCE S256. The code verifier stays on the server and is never placed in the OAuth state."
     });
   }
 
@@ -22625,10 +22816,24 @@ async function route(req, res) {
       }, { opaque: true });
       authUrl = pinterestOAuthUrl(state);
     } else if (provider === "etsy") {
+      if (!session?.user) return json(res, 401, { ok: false, error: "Sign in before connecting Etsy." });
       if (!secureEtsyOAuthReady()) return json(res, 409, { ok: false, error: etsySecurityWarning() });
-      if (!etsyClientId) return json(res, 409, { ok: false, error: "ETSY_CLIENT_ID is not configured." });
+      if (!etsyClientId) {
+        return json(res, 409, {
+          ok: false,
+          error: "ETSY_CLIENT_ID is not configured.",
+          missingEnv: ["ETSY_CLIENT_ID"],
+          acceptedEnv: envAcceptedMap(["ETSY_CLIENT_ID", "ETSY_CLIENT_SECRET"]),
+          redirectUri: etsyRedirectUri()
+        });
+      }
       const verifier = codeVerifier();
-      state = createOAuthState(model, "etsy", "etsy", { ...oauthOwnerFields(session), codeVerifier: verifier });
+      state = createOAuthState(model, "etsy", "etsy", {
+        ...oauthOwnerFields(session),
+        codeVerifier: verifier,
+        redirectUri: etsyRedirectUri(),
+        requestedScopes: etsyScopes
+      }, { opaque: true });
       authUrl = etsyOAuthUrl(state, codeChallenge(verifier));
     } else if (provider === "shopify") {
       if (!session?.user) return json(res, 401, { ok: false, error: "Sign in before connecting Shopify." });
@@ -23273,17 +23478,21 @@ async function route(req, res) {
   }
 
   if (url.pathname === "/api/oauth/etsy/start" && req.method === "GET") {
-    if (!secureEtsyOAuthReady()) {
-      return html(res, 200, `<h1>Etsy callback URL needed</h1><p>${etsySecurityWarning()}</p><p>Current Etsy callback:</p><p><code>${etsyRedirectUri()}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
-    if (!etsyClientId) {
-      return html(res, 200, `<h1>Etsy app setup needed</h1><p>Etsy OAuth needs the Etsy keystring before redirecting.</p><p>Missing runtime value: <code>ETSY_CLIENT_ID</code></p><p>Save this exact callback URL in Etsy Developers:</p><p><code>${etsyRedirectUri()}</code></p><p>Provider symptom when this is missing: <code>The requested redirect URL is not permitted.</code></p><p>Requested scopes: <code>${etsyScopes.join(" ")}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
     const model = await getModel();
     const session = await oauthStartSession(model, req);
-    if (runtimeMode === "vercel" && !session) return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then connect Etsy from inside the app.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    if (!session?.user) return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then connect Etsy from inside the app.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    const safeRedirect = escapeHtml(etsyRedirectUri());
+    if (!secureEtsyOAuthReady()) {
+      return html(res, 200, `<h1>Etsy callback URL needed</h1><p>${escapeHtml(etsySecurityWarning() || "")}</p><p>Current Etsy callback:</p><p><code>${safeRedirect}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    if (!etsyClientId) return html(res, 200, etsyOAuthSetupPage());
     const verifier = codeVerifier();
-    const state = createOAuthState(model, "etsy", "etsy", { ...oauthOwnerFields(session), codeVerifier: verifier });
+    const state = createOAuthState(model, "etsy", "etsy", {
+      ...oauthOwnerFields(session),
+      codeVerifier: verifier,
+      redirectUri: etsyRedirectUri(),
+      requestedScopes: etsyScopes
+    }, { opaque: true });
     await saveModel(model);
     res.writeHead(302, { Location: etsyOAuthUrl(state, codeChallenge(verifier)) });
     return res.end();
@@ -23291,20 +23500,27 @@ async function route(req, res) {
 
   if (url.pathname === "/api/oauth/etsy/callback" && req.method === "GET") {
     const error = url.searchParams.get("error_description") || url.searchParams.get("error");
-    const code = url.searchParams.get("code");
+    const code = cleanOAuthCode(url.searchParams.get("code") || "");
     const state = url.searchParams.get("state") || "";
-    if (error) {
-      return html(res, 200, `<h1>Etsy connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
-    if (!code) {
-      return html(res, 200, `<h1>No Etsy code received</h1><p>Etsy did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
     const sharedModel = await getModel();
     const session = await sessionFromRequest(sharedModel, req);
-    const stateCheck = consumeOAuthState(sharedModel, "etsy", state, { session });
+    const stateCheck = consumeOAuthState(sharedModel, "etsy", state, {
+      session,
+      allowSignedRecovery: false,
+      requireSessionOwner: true
+    });
     if (!stateCheck.ok) {
-      await saveModel(sharedModel);
+      if (!localWorkspacePersistence) await saveModel(sharedModel);
       return html(res, 400, `<h1>Etsy OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    // A cancel, a return with no code, or a state with no server-side PKCE verifier
+    // already used the one-time state. Save that before leaving so the same link
+    // cannot be replayed.
+    if (error || !code || !stateCheck.record?.codeVerifier) {
+      await saveModel(sharedModel);
+      if (error) return html(res, 200, `<h1>Etsy connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (!code) return html(res, 200, `<h1>No Etsy code received</h1><p>Etsy did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, `<h1>Etsy OAuth state rejected</h1><p>${escapeHtml("Etsy PKCE verifier is missing. Start the connection again.")}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
@@ -23318,8 +23534,13 @@ async function route(req, res) {
     model.integrations = model.integrations || {};
     let exchangeSucceeded = false;
     try {
-      const token = await exchangeEtsyCode(code, stateCheck.record.codeVerifier || "");
-      const shop = Array.isArray(token.shops?.results) ? token.shops.results[0] : Array.isArray(token.shops) ? token.shops[0] : null;
+      const token = await exchangeEtsyCode(code, stateCheck.record.codeVerifier, stateCheck.record.redirectUri || etsyRedirectUri());
+      if (!token.expiresAt) throw new Error("Etsy token exchange returned an unusable expiry.");
+      const storedAccess = encryptedToken(token.accessToken);
+      if (!storedAccess) throw new Error("Etsy access token could not be stored.");
+      const storedRefresh = token.refreshToken ? encryptedToken(token.refreshToken) : null;
+      if (token.refreshToken && !storedRefresh) throw new Error("Etsy refresh token could not be stored.");
+      const shop = Array.isArray(token.shops?.results) ? token.shops.results[0] : null;
       const loginName = token.user?.login_name || token.user?.primary_email || token.user?.user_id || token.userId || "Etsy";
       account.status = "connected";
       account.handle = shop?.shop_name || loginName;
@@ -23328,13 +23549,15 @@ async function route(req, res) {
       account.oauthProvider = "etsy";
       Object.assign(account, ownerPatch);
       account.providerAccountId = String(token.user?.user_id || token.userId || shop?.user_id || "");
-      account.scopes = String(token.scope || "").split(/\s+/).filter(Boolean);
-      account.credential = encryptedToken(token.accessToken);
+      account.scopes = etsyGrantedScopes(token.scope, etsyScopes);
+      account.credential = storedAccess;
       account.credentialUpdatedAt = account.connectedAt;
-      account.refreshCredential = token.refreshToken ? encryptedToken(token.refreshToken) : null;
+      if (storedRefresh) account.refreshCredential = storedRefresh;
       account.tokenType = token.tokenType;
-      account.tokenExpiresAt = token.expiresIn ? new Date(Date.now() + token.expiresIn * 1000).toISOString() : null;
+      account.tokenExpiresAt = token.expiresAt;
       account.profile = { user: token.user || null, shops: token.shops || null };
+      account.connectionEvidence = `Etsy OAuth verified ${account.handle || account.name} as provider account ${account.providerAccountId}.`;
+      clearProviderTokenErrors(account);
       model.activeProviderAccounts = { ...(model.activeProviderAccounts || {}), etsy: account.providerAccountId };
       model.integrations.etsy = "Etsy connected and token stored";
       exchangeSucceeded = true;
@@ -23347,7 +23570,12 @@ async function route(req, res) {
       model.integrations.etsy = account.connectionEvidence;
     }
     renewOAuthReturnSession(res, sharedModel, model, owner, stateCheck.record, req, session);
-    if (owner && model !== sharedModel) await saveModel(sharedModel);
+    if (localWorkspacePersistence && owner && model !== sharedModel) {
+      model.oauthEvents = cloneJson(sharedModel.oauthEvents || []);
+      model.oauthConsumedStates = cloneJson(sharedModel.oauthConsumedStates || []);
+      model.oauthStates = cloneJson(sharedModel.oauthStates || []);
+    }
+    if (owner && model !== sharedModel && !localWorkspacePersistence) await saveModel(sharedModel);
     await saveModelForUser(model, owner);
     if (exchangeSucceeded && owner) {
       let persistenceCheck = await confirmPersistedProviderAccount(owner, "etsy", account.providerAccountId, sharedModel, account);
@@ -23357,7 +23585,11 @@ async function route(req, res) {
       }
       if (!persistenceCheck.ok) model.integrations.etsy = "Etsy authorized; secure token storage still needs attention.";
     }
-    return html(res, 200, oauthReturnBody("Etsy", model.integrations.etsy, { provider: "etsy" }), "/app");
+    return html(res, 200, oauthReturnBody("Etsy", model.integrations.etsy, {
+      provider: "etsy",
+      status: exchangeSucceeded ? "connected" : "error",
+      title: exchangeSucceeded ? "Etsy connected" : "Etsy connection failed"
+    }), "/app");
   }
 
   if (url.pathname === "/api/oauth/linkedin/start" && req.method === "GET") {
