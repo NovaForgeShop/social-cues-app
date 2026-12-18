@@ -3555,8 +3555,24 @@ function rememberQueuePublishResult(model = {}, item = {}, result = {}, session 
   };
   record.idempotencyKey = result.idempotencyKey || publishIdempotencyKey(item);
   if (result.ok && result.dryRun === false) {
-    record.providerPostId = result.providerPostId || providerPostIdFromResult(result);
-    record.publishedAt = record.updatedAt;
+    if (result.submissionOnly === true) {
+      const confirmedPostId = String(result.publicPostId || "");
+      const safePostId = confirmedPostId && confirmedPostId !== String(result.publishId || "") ? confirmedPostId : "";
+      if (!safePostId) {
+        record.status = "submitted";
+        record.providerSubmissionId = result.publishId || "";
+        if (String(record.providerPostId || "") === String(result.publishId || "")) delete record.providerPostId;
+        if (String(record.publicPostId || "") === String(result.publishId || "")) delete record.publicPostId;
+        record.publishedAt = null;
+      } else {
+        record.providerPostId = safePostId;
+        record.publicPostId = safePostId;
+        record.publishedAt = record.updatedAt;
+      }
+    } else {
+      record.providerPostId = result.providerPostId || providerPostIdFromResult(result);
+      record.publishedAt = record.updatedAt;
+    }
   }
   model.publishQueue = model.publishQueue.slice(0, 250);
   return record;
@@ -9678,7 +9694,7 @@ async function processTokenRefreshWorkerJob(job, registry) {
   } catch (error) {
     const retryable = /429|rate limit|timeout|temporar|network|fetch failed|\b5\d\d\b/i.test(String(error.message || error));
     if (!retryable) {
-      if (platform === "patreon" || platform === "instagram") account.needsReconnect = true;
+      if (platform === "patreon" || platform === "instagram" || platform === "tiktok") account.needsReconnect = true;
       await markProviderReconnectNeeded(model, account, platformDisplayName(platform), error.message, user).catch(() => {});
       if (isUuid(job.payload?.connectedAccountId)) {
         await optionalSupabaseRequest(`/connected_accounts?id=eq.${encodeURIComponent(job.payload.connectedAccountId)}&workspace_id=eq.${encodeURIComponent(job.workspace_id)}`, {
@@ -9797,7 +9813,8 @@ async function processProviderPublishStatusWorkerJob(job, registry) {
   if (!account || !tokenForTikTokAccount(account)) throw new WorkerJobError("Reconnect TikTok before checking the submitted post.", { blocked: true });
   const response = await tiktokApi("/v2/post/publish/status/fetch/", { publish_id: job.payload.publishId }, tokenForTikTokAccount(account), { method: "POST" });
   const data = response?.data || response || {};
-  const status = String(data.status || "");
+  const receipt = tiktokPublishReceipt(response, job.payload.publishId);
+  const status = receipt.providerStatus || String(data.status || "");
   let target = null;
   for (const campaign of contentVariantBatches(model)) {
     if (job.payload.campaignId && String(campaign.id) !== String(job.payload.campaignId)) continue;
@@ -9808,16 +9825,17 @@ async function processProviderPublishStatusWorkerJob(job, registry) {
     throw new WorkerJobError(`TikTok submission is ${status.toLowerCase().replaceAll("_", " ")}.`, {
       retryable: true,
       retryAt: new Date(Date.now() + 60_000).toISOString(),
-      result: { publishId: job.payload.publishId, providerStatus: status, downloadedBytes: data.downloaded_bytes || null, uploadedBytes: data.uploaded_bytes || null }
+      result: { publishId: job.payload.publishId, providerStatus: status, publicPostId: "", downloadedBytes: data.downloaded_bytes || null, uploadedBytes: data.uploaded_bytes || null }
     });
   }
   if (status === "SEND_TO_USER_INBOX") {
+    const inboxReceipt = { ...receipt, publicPostId: "", postId: "", providerPostId: "", publishedUrl: "" };
     if (target) {
-      target.variant.status = "submitted";
+      applyTikTokPublishReceipt(target.variant, inboxReceipt);
       target.variant.connectionEvidence = "TikTok delivered the draft to the creator inbox; the creator must finish posting in TikTok.";
-      target.variant.updatedAt = new Date().toISOString();
-      await saveModelForUser(model, user);
     }
+    rememberTikTokPublishReceipt(account, inboxReceipt);
+    await saveModelForUser(model, user);
     await enqueueNotificationOutbox(user, {
       type: "tiktok-inbox-action",
       channel: "in-app",
@@ -9827,19 +9845,26 @@ async function processProviderPublishStatusWorkerJob(job, registry) {
       route: "/app",
       idempotencyKey: `tiktok-inbox:${job.payload.publishId}`
     }).catch(() => {});
-    return { publishId: job.payload.publishId, providerStatus: status, requiresUserAction: true };
+    return { publishId: job.payload.publishId, providerStatus: status, publicPostId: "", requiresUserAction: true };
   }
   if (status === "PUBLISH_COMPLETE") {
-    const publicIds = data.publicaly_available_post_id || data.publicly_available_post_id || [];
-    const providerPostId = String(publicIds[0] || job.payload.publishId);
-    if (target) {
-      target.variant.status = "published";
-      target.variant.providerPostId = providerPostId;
-      target.variant.publishedAt = new Date().toISOString();
-      target.variant.updatedAt = target.variant.publishedAt;
+    if (!receipt.publicPostId) {
+      if (target) {
+        applyTikTokPublishReceipt(target.variant, receipt);
+        target.variant.connectionEvidence = "TikTok finished processing but has not returned a public post id yet.";
+      }
+      rememberTikTokPublishReceipt(account, receipt);
       await saveModelForUser(model, user);
+      throw new WorkerJobError("TikTok publish completed without a public post id.", {
+        retryable: true,
+        retryAt: new Date(Date.now() + 60_000).toISOString(),
+        result: { publishId: receipt.publishId, providerStatus: status, publicPostId: "" }
+      });
     }
-    return { publishId: job.payload.publishId, providerStatus: status, providerPostId, publishedAt: target?.variant?.publishedAt || new Date().toISOString() };
+    if (target) applyTikTokPublishReceipt(target.variant, receipt);
+    rememberTikTokPublishReceipt(account, receipt);
+    await saveModelForUser(model, user);
+    return { publishId: receipt.publishId, providerStatus: status, providerPostId: receipt.publicPostId, publicPostId: receipt.publicPostId, publishedUrl: receipt.publishedUrl || "", publishedAt: target?.variant?.publishedAt || new Date().toISOString() };
   }
   if (status === "FAILED") {
     const reason = String(data.fail_reason || "TikTok processing failed.");
@@ -10906,6 +10931,179 @@ async function xApi(pathname, params = {}, accessToken = "", options = {}) {
   return body;
 }
 
+function tiktokJsonObject(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+async function readTikTokJson(response) {
+  let responseText = "";
+  try {
+    responseText = await response.text();
+  } catch {
+    responseText = "";
+  }
+  if (!String(responseText || "").trim()) return null;
+  try {
+    return tiktokJsonObject(JSON.parse(responseText));
+  } catch {
+    return null;
+  }
+}
+
+function tiktokErrorCode(body) {
+  const source = tiktokJsonObject(body);
+  if (!source) return "";
+  if (typeof source.error === "string") return source.error;
+  const nested = tiktokJsonObject(source.error);
+  return typeof nested?.code === "string" ? nested.code : "";
+}
+
+function tiktokProviderMessage(body, status, fallback = "") {
+  const source = tiktokJsonObject(body) || {};
+  const nested = tiktokJsonObject(source.error);
+  const message = [
+    typeof source.error_description === "string" ? source.error_description : "",
+    typeof nested?.message === "string" ? nested.message : "",
+    typeof source.message === "string" ? source.message : "",
+    typeof source.error === "string" ? source.error : "",
+    typeof nested?.code === "string" && nested.code && nested.code !== "ok" ? nested.code : "",
+    fallback,
+    `TikTok API ${status}`
+  ].find(item => String(item || "").trim());
+  return String(message || `TikTok API ${status}`).replace(/\s+/g, " ").trim().slice(0, 300);
+}
+
+function tiktokResponseRejected(body, response) {
+  if (!response?.ok || !body) return true;
+  const code = tiktokErrorCode(body);
+  if (code && code !== "ok") return true;
+  const nested = tiktokJsonObject(tiktokJsonObject(body)?.error);
+  if (nested && typeof nested.message === "string" && nested.message.trim() && code !== "ok") return true;
+  return false;
+}
+
+function tiktokTokenPayload(body) {
+  const source = tiktokJsonObject(body);
+  if (!source) return null;
+  const wrapped = tiktokJsonObject(source.data);
+  if (wrapped && (typeof wrapped.access_token === "string" || typeof wrapped.refresh_token === "string" || typeof wrapped.open_id === "string")) {
+    return { ...source, ...wrapped };
+  }
+  return source;
+}
+
+function tiktokBoundedSeconds(value, minSeconds, maxSeconds) {
+  const seconds = Number(value);
+  if (!Number.isFinite(seconds) || seconds < minSeconds || seconds > maxSeconds) return 0;
+  return Math.round(seconds);
+}
+
+function tiktokAccessTokenExpiresAt(expiresIn, now = Date.now()) {
+  // TikTok documents access expires_in in seconds, normally 86400 (24 hours).
+  // Reject missing, zero, and millisecond-sized values so a bad field cannot be stored as a years-long session.
+  const seconds = tiktokBoundedSeconds(expiresIn, 60, 48 * 60 * 60);
+  if (!seconds) return "";
+  return new Date(now + seconds * 1000).toISOString();
+}
+
+function tiktokRefreshTokenExpiresAt(expiresIn, now = Date.now()) {
+  if (expiresIn === undefined || expiresIn === null || expiresIn === "") return "";
+  // Refresh tokens are documented around 365 days. Reject missing units and millisecond-sized values.
+  const seconds = tiktokBoundedSeconds(expiresIn, 60 * 60, 400 * 24 * 60 * 60);
+  if (!seconds) return "";
+  return new Date(now + seconds * 1000).toISOString();
+}
+
+function tiktokTokenRefreshSkewMs() {
+  const leadMinutes = Math.min(tokenRefreshLeadMinutes, tokenRefreshLeadByPlatformMinutes.tiktok || 360);
+  return leadMinutes * 60 * 1000;
+}
+
+function tiktokSubmissionId(value = "") {
+  return String(value || "").trim();
+}
+
+function tiktokConfirmedPublicPostId(data = {}, submissionId = "") {
+  const source = tiktokJsonObject(data) || {};
+  const nested = tiktokJsonObject(source.data) || {};
+  const raw = nested.publicaly_available_post_id
+    ?? nested.publicly_available_post_id
+    ?? source.publicaly_available_post_id
+    ?? source.publicly_available_post_id
+    ?? null;
+  const values = Array.isArray(raw) ? raw : (raw === null || raw === undefined || raw === "" ? [] : [raw]);
+  const submission = tiktokSubmissionId(submissionId || nested.publish_id || source.publish_id);
+  for (const value of values) {
+    const id = String(value ?? "").trim();
+    if (!id || (submission && id === submission)) continue;
+    return id;
+  }
+  return "";
+}
+
+function tiktokPublishReceipt(data = {}, submissionId = "") {
+  const source = tiktokJsonObject(data) || {};
+  const nested = tiktokJsonObject(source.data) || {};
+  const publishId = tiktokSubmissionId(submissionId || nested.publish_id || source.publish_id);
+  const publicPostId = tiktokConfirmedPublicPostId(source, publishId);
+  const share = String(nested.share_url || source.share_url || "").trim();
+  const publishedUrl = publicPostId && share && !share.includes(publishId) ? share : "";
+  return {
+    publishId,
+    providerSubmissionId: publishId,
+    publicPostId,
+    postId: publicPostId,
+    providerPostId: publicPostId,
+    publishedUrl,
+    providerStatus: String(nested.status || source.status || "")
+  };
+}
+
+function rememberTikTokPublishReceipt(account, receipt) {
+  if (!account || !receipt) return null;
+  const row = {
+    at: new Date().toISOString(),
+    publishId: receipt.publishId || "",
+    providerSubmissionId: receipt.publishId || "",
+    publicPostId: receipt.publicPostId || "",
+    postId: receipt.publicPostId || "",
+    providerPostId: receipt.publicPostId || "",
+    publishedUrl: receipt.publishedUrl || "",
+    providerStatus: receipt.providerStatus || ""
+  };
+  account.tiktokPublishReceipts = Array.isArray(account.tiktokPublishReceipts) ? account.tiktokPublishReceipts : [];
+  account.tiktokPublishReceipts.unshift(row);
+  account.tiktokPublishReceipts = account.tiktokPublishReceipts.slice(0, 20);
+  return row;
+}
+
+function applyTikTokPublishReceipt(variant, receipt) {
+  if (!variant || !receipt?.publishId) return variant;
+  variant.providerSubmissionId = receipt.publishId;
+  if (receipt.publicPostId) {
+    variant.status = "published";
+    variant.providerPostId = receipt.publicPostId;
+    variant.publicPostId = receipt.publicPostId;
+    variant.postId = receipt.publicPostId;
+    if (receipt.publishedUrl) variant.publishedUrl = receipt.publishedUrl;
+    else delete variant.publishedUrl;
+    variant.publishedAt = variant.publishedAt || new Date().toISOString();
+    variant.connectionEvidence = "TikTok confirmed a public post id.";
+  } else {
+    if ([variant.providerPostId, variant.publicPostId, variant.postId].some(value => String(value || "") === receipt.publishId)) {
+      variant.providerPostId = "";
+      variant.publicPostId = "";
+      variant.postId = "";
+    }
+    delete variant.publishedUrl;
+    variant.publishedAt = null;
+    if (variant.status !== "failed") variant.status = "submitted";
+    variant.connectionEvidence = "TikTok accepted the submission. A public post id is not confirmed yet.";
+  }
+  variant.updatedAt = new Date().toISOString();
+  return variant;
+}
+
 async function tiktokApi(pathname, params = {}, accessToken = "", options = {}) {
   const url = new URL(`https://open.tiktokapis.com${pathname}`);
   const method = options.method || "GET";
@@ -10920,10 +11118,9 @@ async function tiktokApi(pathname, params = {}, accessToken = "", options = {}) 
     },
     body: method === "POST" ? JSON.stringify(params) : undefined
   });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok || (body.error && body.error.code && body.error.code !== "ok")) {
-    const message = body.error?.message || body.error_description || body.error || `TikTok API ${response.status}`;
-    throw new Error(message);
+  const body = await readTikTokJson(response);
+  if (tiktokResponseRejected(body, response)) {
+    throw new Error(tiktokProviderMessage(body, response.status, body ? `TikTok API ${response.status}` : "TikTok returned an unusable response."));
   }
   return body;
 }
@@ -12415,7 +12612,7 @@ async function exchangeXCode(code, verifier, requestedScopes = xScopes) {
   };
 }
 
-async function exchangeTikTokCode(code, verifier, redirectUri = tiktokRedirectUri()) {
+async function exchangeTikTokCode(code, redirectUri = tiktokRedirectUri()) {
   if (!tiktokClientKey || !tiktokClientSecret) throw new Error("TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET are required for token exchange.");
   const payload = new URLSearchParams({
     client_key: tiktokClientKey,
@@ -12424,24 +12621,36 @@ async function exchangeTikTokCode(code, verifier, redirectUri = tiktokRedirectUr
     grant_type: "authorization_code",
     redirect_uri: redirectUri
   });
-  if (verifier) payload.set("code_verifier", verifier);
   const response = await fetch("https://open.tiktokapis.com/v2/oauth/token/", {
     method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
     body: payload.toString()
   });
-  const token = await response.json().catch(() => ({}));
-  if (!response.ok || token.error) throw new Error(token.error_description || token.message || token.error || `TikTok token exchange ${response.status}`);
-  const grantedScope = token.scope || tiktokScopes.join(",");
+  const parsed = await readTikTokJson(response);
+  const token = tiktokTokenPayload(parsed);
+  if (tiktokResponseRejected(parsed, response) || !token) {
+    throw new Error(tiktokProviderMessage(parsed, response.status, parsed ? `TikTok token exchange ${response.status}` : "TikTok token exchange returned an unusable response."));
+  }
+  if (typeof token.access_token !== "string" || !token.access_token) {
+    throw new Error("TikTok token exchange returned no access token.");
+  }
+  const expiresAt = tiktokAccessTokenExpiresAt(token.expires_in);
+  if (!expiresAt) throw new Error("TikTok token exchange returned an unusable expiry.");
+  const refreshPresent = token.refresh_expires_in !== undefined && token.refresh_expires_in !== null && token.refresh_expires_in !== "";
+  const refreshExpiresAt = refreshPresent ? tiktokRefreshTokenExpiresAt(token.refresh_expires_in) : "";
+  if (refreshPresent && !refreshExpiresAt) throw new Error("TikTok token exchange returned an unusable refresh expiry.");
+  const grantedScope = typeof token.scope === "string" && token.scope ? token.scope : tiktokScopes.join(",");
   const user = await tiktokApi("/v2/user/info/", { fields: tiktokUserInfoFields(grantedScope).join(",") }, token.access_token);
+  const profile = tiktokJsonObject(user?.data?.user) || tiktokJsonObject(user?.data) || null;
+  if (!profile?.open_id) throw new Error("TikTok user info did not return a provider account id.");
   return {
     accessToken: token.access_token,
-    refreshToken: token.refresh_token || "",
-    tokenType: token.token_type || "bearer",
-    expiresIn: token.expires_in || null,
-    refreshExpiresIn: token.refresh_expires_in || null,
+    refreshToken: typeof token.refresh_token === "string" ? token.refresh_token : "",
+    tokenType: typeof token.token_type === "string" && token.token_type ? token.token_type : "bearer",
+    expiresAt,
+    refreshExpiresAt,
     scope: grantedScope,
-    user: user.data?.user || null
+    user: profile
   };
 }
 
@@ -13405,10 +13614,33 @@ async function markProviderReconnectNeeded(model, account, provider, message, us
   return account;
 }
 
+function restoreTikTokAccountSnapshot(account, previous) {
+  account.credential = previous.credential;
+  account.credentialUpdatedAt = previous.credentialUpdatedAt;
+  account.refreshCredential = previous.refreshCredential;
+  account.tokenType = previous.tokenType;
+  account.tokenExpiresAt = previous.tokenExpiresAt;
+  account.refreshTokenExpiresAt = previous.refreshTokenExpiresAt;
+  account.scopes = previous.scopes;
+  account.providerAccountId = previous.providerAccountId;
+  account.status = previous.status;
+  account.connectedAt = previous.connectedAt;
+  account.connectionEvidence = previous.connectionEvidence;
+  if (previous.needsReconnect) account.needsReconnect = previous.needsReconnect;
+  else delete account.needsReconnect;
+  if (previous.lastTokenError) account.lastTokenError = previous.lastTokenError;
+  else delete account.lastTokenError;
+  if (previous.refreshError) account.refreshError = previous.refreshError;
+  else delete account.refreshError;
+  if (previous.tokenValid === false) account.tokenValid = false;
+  else delete account.tokenValid;
+}
+
 async function refreshTikTokAccount(model, account, user = null) {
   if (!account) throw new Error("No TikTok account is stored.");
   const refreshToken = refreshTokenForTikTokAccount(account);
   if (!refreshToken) throw new Error("TikTok refresh token is missing. Reconnect TikTok OAuth.");
+  if (!tiktokClientKey || !tiktokClientSecret) throw new Error("TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET are not configured.");
   const payload = new URLSearchParams({
     client_key: tiktokClientKey,
     client_secret: tiktokClientSecret,
@@ -13417,23 +13649,63 @@ async function refreshTikTokAccount(model, account, user = null) {
   });
   const response = await fetch("https://open.tiktokapis.com/v2/oauth/token/", {
     method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
     body: payload.toString()
   });
-  const token = await response.json().catch(() => ({}));
-  if (!response.ok || token.error) throw new Error(token.error_description || token.message || token.error || `TikTok token refresh ${response.status}`);
-  account.credential = encryptedToken(token.access_token);
-  account.credentialUpdatedAt = new Date().toISOString();
-  if (token.refresh_token) account.refreshCredential = encryptedToken(token.refresh_token);
-  account.tokenType = token.token_type || account.tokenType || "Bearer";
-  account.tokenExpiresAt = token.expires_in ? new Date(Date.now() + token.expires_in * 1000).toISOString() : null;
-  account.refreshTokenExpiresAt = token.refresh_expires_in ? new Date(Date.now() + token.refresh_expires_in * 1000).toISOString() : account.refreshTokenExpiresAt || null;
+  const parsed = await readTikTokJson(response);
+  const token = tiktokTokenPayload(parsed);
+  if (tiktokResponseRejected(parsed, response) || !token) {
+    throw new Error(tiktokProviderMessage(parsed, response.status, parsed ? `TikTok token refresh ${response.status}` : "TikTok token refresh returned an unusable response."));
+  }
+  if (typeof token.access_token !== "string" || !token.access_token) {
+    throw new Error("TikTok token refresh returned no access token.");
+  }
+  const expiresAt = tiktokAccessTokenExpiresAt(token.expires_in);
+  if (!expiresAt) throw new Error("TikTok token refresh returned an unusable expiry.");
+  const refreshPresent = token.refresh_expires_in !== undefined && token.refresh_expires_in !== null && token.refresh_expires_in !== "";
+  const refreshExpiresAt = refreshPresent ? tiktokRefreshTokenExpiresAt(token.refresh_expires_in) : "";
+  if (refreshPresent && !refreshExpiresAt) throw new Error("TikTok token refresh returned an unusable refresh expiry.");
+  const storedAccess = encryptedToken(token.access_token);
+  if (!storedAccess) throw new Error("TikTok token refresh could not be stored.");
+  const nextRefresh = typeof token.refresh_token === "string" && token.refresh_token ? token.refresh_token : "";
+  const storedRefresh = nextRefresh ? encryptedToken(nextRefresh) : null;
+  if (nextRefresh && !storedRefresh) throw new Error("TikTok token refresh could not store the new refresh token.");
+  const previous = {
+    credential: account.credential,
+    credentialUpdatedAt: account.credentialUpdatedAt,
+    refreshCredential: account.refreshCredential,
+    tokenType: account.tokenType,
+    tokenExpiresAt: account.tokenExpiresAt,
+    refreshTokenExpiresAt: account.refreshTokenExpiresAt,
+    scopes: account.scopes,
+    providerAccountId: account.providerAccountId,
+    status: account.status,
+    connectedAt: account.connectedAt,
+    connectionEvidence: account.connectionEvidence,
+    needsReconnect: account.needsReconnect,
+    lastTokenError: account.lastTokenError,
+    refreshError: account.refreshError,
+    tokenValid: account.tokenValid
+  };
+  const updatedAt = new Date().toISOString();
+  account.credential = storedAccess;
+  account.credentialUpdatedAt = updatedAt;
+  if (storedRefresh) account.refreshCredential = storedRefresh;
+  account.tokenType = typeof token.token_type === "string" && token.token_type ? token.token_type : account.tokenType || "Bearer";
+  account.tokenExpiresAt = expiresAt;
+  if (refreshExpiresAt) account.refreshTokenExpiresAt = refreshExpiresAt;
   account.scopes = String(token.scope || account.scopes?.join(",") || "").split(/[,\s]+/).filter(Boolean);
-  if (token.open_id) account.providerAccountId = token.open_id;
+  if (typeof token.open_id === "string" && token.open_id) account.providerAccountId = token.open_id;
   account.status = "connected";
-  account.connectedAt = account.connectedAt || new Date().toISOString();
+  account.connectedAt = account.connectedAt || updatedAt;
   account.connectionEvidence = "TikTok access token refreshed server-side.";
-  await saveModelForUser(model, user);
+  clearProviderTokenErrors(account);
+  try {
+    await saveModelForUser(model, user);
+  } catch (error) {
+    restoreTikTokAccountSnapshot(account, previous);
+    throw error;
+  }
   return account;
 }
 
@@ -13650,9 +13922,22 @@ async function usableTikTokAccount(model, options = {}) {
   const account = usableProviderAccount(model, "tiktok", { user: options.user || null });
   if (!account) return null;
   if (repairConnectedOAuthAccount(account, "tiktok") && options.user?.id) await saveModelForUser(model, options.user);
-  if (tokenExpiresSoon(account.tokenExpiresAt) || !tokenForTikTokAccount(account)) {
+  if (tokenExpiresSoon(account.tokenExpiresAt, tiktokTokenRefreshSkewMs()) || !tokenForTikTokAccount(account)) {
     if (!options.refresh) return account;
-    return refreshTikTokAccount(model, account, options.user || null);
+    try {
+      return await refreshTikTokAccount(model, account, options.user || null);
+    } catch (error) {
+      account.needsReconnect = true;
+      try {
+        await markProviderReconnectNeeded(model, account, "TikTok", error.message, options.user || null);
+      } catch {
+        account.status = "not connected";
+        account.connectedAt = null;
+        account.lastTokenError = error.message;
+        account.connectionEvidence = `TikTok token repair failed: ${error.message}`;
+      }
+      return account;
+    }
   }
   if (options.validate && tokenForTikTokAccount(account)) {
     try {
@@ -17629,7 +17914,7 @@ function xRedirectUri() {
 }
 
 function tiktokRedirectUri() {
-  return `${tiktokPublicAppUrl}/api/oauth/tiktok/callback`;
+  return `${configuredPublicBaseUrl(tiktokPublicAppUrl)}/api/oauth/tiktok/callback`;
 }
 
 function pinterestRedirectUri() {
@@ -17893,6 +18178,12 @@ function xOAuthUrl(state = "", challenge = "", options = {}) {
 }
 
 function tiktokOAuthUrl(state = "") {
+  // TikTok Web Login Kit v2 is a confidential authorization-code flow.
+  // Documented web authorize parameters are client_key, scope, response_type,
+  // redirect_uri, state, and disable_auto_auth. PKCE (code_challenge / code_verifier)
+  // belongs to TikTok's mobile and desktop Login Kit, not this web flow. Sending
+  // code_challenge is not part of the web contract and can make TikTok reject the
+  // request. The client secret stays on the server for the token exchange.
   const params = new URLSearchParams({
     client_key: tiktokClientKey,
     redirect_uri: tiktokRedirectUri(),
@@ -19081,9 +19372,12 @@ async function durableCompletedPublishReceipt(item = {}, user = null, idempotenc
 }
 
 function providerPostIdFromResult(result = {}) {
+  // TikTok publish_id is a submission handle, not a public post id. Only a confirmed
+  // publicPostId / providerPostId, or another provider's post id, counts as published.
+  if (result.submissionOnly === true) return String(result.publicPostId || "");
   return String(
-    result.response?.data?.id
-    || result.response?.data?.publish_id
+    result.publicPostId
+    || result.response?.data?.id
     || result.response?.id
     || result.publish?.id
     || result.publish?.media_id
@@ -20115,45 +20409,40 @@ async function route(req, res) {
   }
 
   if (url.pathname === "/api/oauth/tiktok/diagnostic" && req.method === "GET") {
-    const diagnosticState = "diagnostic";
-    const diagnosticAuthorizeUrl = tiktokOAuthUrl(diagnosticState);
-    let authorizeProbe = null;
-    if (url.searchParams.get("probe") === "1") {
-      try {
-        const response = await fetch(diagnosticAuthorizeUrl, {
-          redirect: "manual",
-          headers: { "user-agent": "Mozilla/5.0 SocialCuesDiagnostic/1.0" }
-        });
-        authorizeProbe = {
-          http: response.status,
-          location: response.headers.get("location") || "",
-          acceptedClientKey: response.status >= 300 && response.status < 400 && String(response.headers.get("location") || "").includes(`dev_${tiktokClientKey}`)
-        };
-      } catch (error) {
-        authorizeProbe = { error: error.message };
-      }
+    const model = await getModel();
+    const session = await sessionFromRequest(model, req);
+    if (!session?.user) return json(res, 401, { ok: false, error: "Sign in before opening the TikTok diagnostic." });
+    if (runtimeMode === "vercel" && !socialCuesProviderOperator(session.user)) {
+      return json(res, 403, { ok: false, error: "This diagnostic is limited to the Social Cues owner." });
     }
+    const safeRedirect = escapeHtml(tiktokRedirectUri());
+    const safeMode = escapeHtml(tiktokOAuthMode);
+    const safeScopes = escapeHtml(tiktokScopes.join(","));
+    const safeFutureScopes = escapeHtml(tiktokFutureScopes.join(","));
+    const safeFingerprint = escapeHtml(JSON.stringify(publicKeyFingerprint(tiktokClientKey)));
     return html(res, 200, `
       <h1>TikTok Login Diagnostic</h1>
-      <p>Use this page to compare Social Cues settings with TikTok for Developers. Do not paste secrets into chat.</p>
+      <p>Use this page to compare Social Cues settings with TikTok for Developers. Do not paste secrets into chat. This page does not call TikTok and does not start an authorization.</p>
       <ul>
-        <li><strong>Selected mode:</strong> <code>${tiktokOAuthMode}</code></li>
-        <li><strong>Client key fingerprint:</strong> ${escapeHtml(JSON.stringify(publicKeyFingerprint(tiktokClientKey)))}</li>
+        <li><strong>Selected mode:</strong> <code>${safeMode}</code></li>
+        <li><strong>Client key fingerprint:</strong> ${safeFingerprint}</li>
         <li><strong>Client key present:</strong> ${tiktokClientKey ? "yes" : "no"}</li>
         <li><strong>Client secret present:</strong> ${tiktokClientSecret ? "yes" : "no"}</li>
         <li><strong>Production key present:</strong> ${tiktokProductionClientKey ? "yes" : "no"}</li>
         <li><strong>Sandbox key present:</strong> ${tiktokSandboxClientKey ? "yes" : "no"}</li>
-        <li><strong>Redirect URI:</strong> <code>${tiktokRedirectUri()}</code></li>
-        <li><strong>Active first-login scopes:</strong> <code>${tiktokScopes.join(",")}</code></li>
-        <li><strong>Future review-gated scopes:</strong> <code>${tiktokFutureScopes.join(",")}</code></li>
+        <li><strong>Redirect URI:</strong> <code>${safeRedirect}</code></li>
+        <li><strong>Active first-login scopes:</strong> <code>${safeScopes}</code></li>
+        <li><strong>Future review-gated scopes:</strong> <code>${safeFutureScopes}</code></li>
+        <li><strong>PKCE:</strong> not used. TikTok Web Login Kit v2 expects a server-side client secret, not a browser code challenge.</li>
       </ul>
       <h2>What the TikTok portal must show</h2>
       <ul>
-        <li>The portal mode must match Social Cues mode: <code>${tiktokOAuthMode}</code>.</li>
-        <li>The selected mode's <strong>Client key</strong> must have prefix <code>${tiktokClientKey.slice(0, 4)}</code> and suffix <code>${tiktokClientKey.slice(-4)}</code>.</li>
+        <li>The portal mode must match Social Cues mode: <code>${safeMode}</code>.</li>
+        <li>Compare the client key fingerprint above with the key in the selected TikTok mode. Do not paste the client secret here.</li>
         <li><strong>Login Kit</strong> must be added in Products for the selected mode.</li>
-        <li>The Login Kit redirect URI must exactly be <code>${tiktokRedirectUri()}</code>. No query string, no trailing slash unless the app also sends it.</li>
+        <li>The Login Kit redirect URI must exactly be <code>${safeRedirect}</code>. No query string, no trailing slash unless the app also sends it.</li>
         <li>The assigned scope must include <code>user.info.basic</code>. Do not add Display or Content Posting scopes to first login until TikTok grants them.</li>
+        <li>Web Login Kit does not use PKCE. Leave the connection as a confidential web client with the client secret stored only in Vercel.</li>
         <li>In production mode, the app configuration must be submitted and Live before general TikTok accounts can authorize.</li>
         <li>In sandbox mode, the TikTok account must be added under Sandbox settings as a target user before Login Kit authorization can complete.</li>
       </ul>
@@ -20162,36 +20451,32 @@ async function route(req, res) {
         ? "Social Cues is using production credentials. If TikTok shows client_key after login while the key fingerprint matches, the likely portal gap is that the Production app is still Draft, Login Kit is not active in Production, user.info.basic is not assigned, or the redirect URI is missing in Login Kit."
         : "Social Cues is using sandbox credentials. If TikTok shows client_key after login while the key fingerprint matches, the likely portal gap is that the TikTok account is not a sandbox target user, Login Kit is not active in Sandbox, user.info.basic is not assigned, or the redirect URI is missing in Login Kit."
       }</p>
-      ${authorizeProbe ? `<h2>Server-side authorize probe</h2><pre>${escapeHtml(JSON.stringify(authorizeProbe, null, 2))}</pre>` : `<p><a href="/api/oauth/tiktok/diagnostic?probe=1">Run server-side authorize probe</a></p>`}
       <p><a href="/api/oauth/tiktok/start">Start TikTok connect</a> | <a href="/app">Back to Social Cues</a></p>
     `);
   }
 
   if (url.pathname === "/api/oauth/tiktok/debug-start" && req.method === "GET") {
     const model = await getModel();
-    const rawSession = await sessionFromRequest(model, req);
-    const session = await oauthStartSession(model, req);
-    if (runtimeMode === "vercel" && !session) {
-      if (rawSession?.user && !hasActiveAppAccess(rawSession.user)) return appAccessRequiredResponse(res);
-      return json(res, 401, { ok: false, error: "Sign in before debugging TikTok OAuth start." });
+    const session = await sessionFromRequest(model, req);
+    if (!session?.user) return json(res, 401, { ok: false, error: "Sign in before debugging TikTok OAuth start." });
+    if (runtimeMode === "vercel" && !hasActiveAppAccess(session.user)) return appAccessRequiredResponse(res);
+    if (runtimeMode === "vercel" && !socialCuesProviderOperator(session.user)) {
+      return json(res, 403, { ok: false, error: "This diagnostic is limited to the Social Cues owner." });
     }
-    const state = createOAuthState(model, "tiktok", "tiktok", oauthOwnerFields(session));
-    await saveModel(model);
-    const authUrl = tiktokOAuthUrl(state);
-    const parsed = new URL(authUrl);
     return json(res, 200, {
       ok: true,
       provider: "tiktok",
       mode: tiktokOAuthMode,
+      clientKeyPresent: Boolean(tiktokClientKey),
+      clientSecretPresent: Boolean(tiktokClientSecret),
       clientKeyFingerprint: publicKeyFingerprint(tiktokClientKey),
       redirectUri: tiktokRedirectUri(),
       secureOAuthReady: secureTikTokOAuthReady(),
       scopes: tiktokScopes,
       disableAutoAuth: process.env.TIKTOK_DISABLE_AUTO_AUTH || "1",
-      authUrl,
-      params: Object.fromEntries(parsed.searchParams.entries()),
-      stateLength: state.length,
-      statePreview: `${state.slice(0, 8)}...${state.slice(-8)}`
+      pkce: "not-used",
+      pkceReason: "TikTok Web Login Kit v2 uses a confidential client secret. PKCE is not sent on the web authorize URL or token request.",
+      stateIssued: false
     });
   }
 
@@ -21447,16 +21732,19 @@ async function route(req, res) {
   }
 
   if ((url.pathname === "/api/oauth/tiktok/start" || url.pathname === "/api/oauth/short-video/start") && req.method === "GET") {
+    const redirectUri = tiktokRedirectUri();
+    const safeRedirect = escapeHtml(redirectUri);
+    const safeScopes = escapeHtml(tiktokScopes.join(","));
     if (!secureTikTokOAuthReady()) {
-      return html(res, 200, `<h1>TikTok callback URL needed</h1><p>${tiktokSecurityWarning()}</p><p>Current TikTok callback:</p><p><code>${tiktokRedirectUri()}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>TikTok callback URL needed</h1><p>${escapeHtml(tiktokSecurityWarning() || "")}</p><p>Current TikTok callback:</p><p><code>${safeRedirect}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
     }
-    if (!tiktokClientKey) {
-      return html(res, 200, `<h1>TikTok client key needed</h1><p>Add <code>TIKTOK_CLIENT_KEY</code> and <code>TIKTOK_CLIENT_SECRET</code> to <code>.env</code> or Vercel environment variables.</p><p>Use this redirect URI in TikTok Login Kit:</p><p><code>${tiktokRedirectUri()}</code></p><p>Requested scopes: <code>${tiktokScopes.join(",")}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
+    if (!tiktokClientKey || !tiktokClientSecret) {
+      return html(res, 200, `<h1>TikTok client key needed</h1><p>Add <code>TIKTOK_CLIENT_KEY</code> and <code>TIKTOK_CLIENT_SECRET</code> from the TikTok Developer Portal to the Vercel project environment, then redeploy. Social Cues cannot start TikTok Login until both values are set. Nothing is sent to TikTok while they are missing.</p><p>Use this redirect URI in TikTok Login Kit:</p><p><code>${safeRedirect}</code></p><p>Requested scopes: <code>${safeScopes}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const model = await getModel();
     const session = await oauthStartSession(model, req);
-    if (runtimeMode === "vercel" && !session) return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then connect TikTok from inside the app.</p><p><a href="/app">Back to Social Cues</a></p>`);
-    const state = createOAuthState(model, "tiktok", "tiktok", oauthOwnerFields(session));
+    if ((runtimeMode === "vercel" || localWorkspacePersistence) && !session) return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then connect TikTok from inside the app.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    const state = createOAuthState(model, "tiktok", "tiktok", { ...oauthOwnerFields(session), redirectUri, requestedScopes: tiktokScopes, oauthMode: tiktokOAuthMode }, { opaque: true });
     await saveModel(model);
     oauthRuntimeLog("tiktok", "start_redirect", {
       ownerUserId: session?.user?.id || null,
@@ -21473,28 +21761,35 @@ async function route(req, res) {
 
   if (url.pathname === "/api/oauth/tiktok/callback" && req.method === "GET") {
     const error = url.searchParams.get("error_description") || url.searchParams.get("error");
-    const code = url.searchParams.get("code");
+    const code = cleanOAuthCode(url.searchParams.get("code") || "");
     const state = url.searchParams.get("state") || "";
     oauthRuntimeLog("tiktok", "callback_received", {
       hasCode: Boolean(code),
       hasState: Boolean(state),
-      returnedError: error || null
+      returnedError: error ? "provider-error" : null
     });
-    if (error) {
-      oauthRuntimeLog("tiktok", "callback_provider_error", { returnedError: error });
-      return html(res, 200, `<h1>TikTok connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
-    if (!code) {
-      oauthRuntimeLog("tiktok", "callback_missing_code", { hasState: Boolean(state) });
-      return html(res, 200, `<h1>No TikTok code received</h1><p>TikTok did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
     const sharedModel = await getModel();
     const session = await sessionFromRequest(sharedModel, req);
-    const stateCheck = consumeOAuthState(sharedModel, "tiktok", state, { session });
+    const stateCheck = consumeOAuthState(sharedModel, "tiktok", state, {
+      session,
+      allowSignedRecovery: false,
+      requireSessionOwner: true
+    });
     if (!stateCheck.ok) {
-      await saveModel(sharedModel);
+      if (!localWorkspacePersistence) await saveModel(sharedModel);
       oauthRuntimeLog("tiktok", "state_rejected", { reason: stateCheck.error });
       return html(res, 400, `<h1>TikTok OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    // A cancel or a return with no code already used the one-time state. Save that
+    // before leaving so the same link cannot be replayed.
+    if (error || !code) {
+      await saveModel(sharedModel);
+      if (error) {
+        oauthRuntimeLog("tiktok", "callback_provider_error", { returnedError: "provider-error" });
+        return html(res, 200, `<h1>TikTok connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      }
+      oauthRuntimeLog("tiktok", "callback_missing_code", { hasState: Boolean(state) });
+      return html(res, 200, `<h1>No TikTok code received</h1><p>TikTok did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
@@ -21510,8 +21805,13 @@ async function route(req, res) {
       model.connectedAccounts.push(account);
     }
     model.integrations = model.integrations || {};
+    let exchangeSucceeded = false;
     try {
-      const token = await exchangeTikTokCode(code, stateCheck.record.codeVerifier || "");
+      const token = await exchangeTikTokCode(code, stateCheck.record.redirectUri || tiktokRedirectUri());
+      const storedAccess = encryptedToken(token.accessToken);
+      if (!storedAccess) throw new Error("TikTok access token could not be stored.");
+      const storedRefresh = token.refreshToken ? encryptedToken(token.refreshToken) : null;
+      if (token.refreshToken && !storedRefresh) throw new Error("TikTok refresh token could not be stored.");
       oauthRuntimeLog("tiktok", "token_exchange_success", {
         ownerUserId: owner?.id || null,
         providerAccountId: token.user?.open_id || null,
@@ -21527,13 +21827,18 @@ async function route(req, res) {
       Object.assign(account, ownerPatch);
       account.providerAccountId = token.user?.open_id || null;
       account.scopes = String(token.scope || "").split(/[,\s]+/).filter(Boolean);
-      account.credential = encryptedToken(token.accessToken);
-      account.refreshCredential = token.refreshToken ? encryptedToken(token.refreshToken) : null;
+      account.credential = storedAccess;
+      account.credentialUpdatedAt = account.connectedAt;
+      if (storedRefresh) account.refreshCredential = storedRefresh;
       account.tokenType = token.tokenType;
-      account.tokenExpiresAt = token.expiresIn ? new Date(Date.now() + token.expiresIn * 1000).toISOString() : null;
-      account.refreshTokenExpiresAt = token.refreshExpiresIn ? new Date(Date.now() + token.refreshExpiresIn * 1000).toISOString() : null;
+      account.tokenExpiresAt = token.expiresAt;
+      account.refreshTokenExpiresAt = token.refreshExpiresAt || account.refreshTokenExpiresAt || null;
       account.profile = token.user || {};
+      account.connectionEvidence = `TikTok OAuth verified ${account.displayName || account.handle || "the TikTok account"}.`;
+      clearProviderTokenErrors(account);
+      model.activeProviderAccounts = { ...(model.activeProviderAccounts || {}), tiktok: account.providerAccountId };
       model.integrations.tiktok = "TikTok connected and token stored";
+      exchangeSucceeded = true;
     } catch (exchangeError) {
       account.status = "not connected";
       account.connectedAt = null;
@@ -21547,7 +21852,12 @@ async function route(req, res) {
       });
     }
     renewOAuthReturnSession(res, sharedModel, model, owner, stateCheck.record, req, session);
-    if (owner && model !== sharedModel) await saveModel(sharedModel);
+    if (localWorkspacePersistence && owner && model !== sharedModel) {
+      model.oauthEvents = cloneJson(sharedModel.oauthEvents || []);
+      model.oauthConsumedStates = cloneJson(sharedModel.oauthConsumedStates || []);
+      model.oauthStates = cloneJson(sharedModel.oauthStates || []);
+    }
+    if (owner && model !== sharedModel && !localWorkspacePersistence) await saveModel(sharedModel);
     await saveModelForUser(model, owner);
     oauthRuntimeLog("tiktok", "callback_saved", {
       ownerUserId: owner?.id || null,
@@ -21555,7 +21865,11 @@ async function route(req, res) {
       tokenStored: hasStoredToken(account),
       providerAccountId: account.providerAccountId || null
     });
-    return html(res, 200, oauthReturnBody("TikTok", model.integrations.tiktok, { provider: "tiktok" }), "/app");
+    return html(res, 200, oauthReturnBody("TikTok", model.integrations.tiktok, {
+      provider: "tiktok",
+      status: exchangeSucceeded ? "connected" : "error",
+      title: exchangeSucceeded ? "TikTok connected" : "TikTok connection failed"
+    }), "/app");
   }
 
   if (url.pathname === "/api/oauth/pinterest/start" && req.method === "GET") {
@@ -28562,7 +28876,29 @@ async function route(req, res) {
       });
     }
     const submission = await submitTikTokHostedMedia(account, { ...input, caption, videoUrl, photoUrls, mode });
-    return json(res, 200, { ok: true, dryRun: false, provider: "tiktok", mode, endpoint: submission.endpoint, publishId: submission.publishId, response: submission.response });
+    const receipt = tiktokPublishReceipt(submission.response, submission.publishId);
+    const liveAccount = (model.connectedAccounts || []).find(item =>
+      item.platform === "tiktok"
+      && (!session?.user || ownedByUser(item, session.user.id))
+      && String(item.providerAccountId || "") === String(account.providerAccountId || "")
+    ) || account;
+    rememberTikTokPublishReceipt(liveAccount, receipt);
+    await saveModelForUser(model, session?.user || null);
+    return json(res, 200, {
+      ok: true,
+      dryRun: false,
+      provider: "tiktok",
+      mode,
+      endpoint: submission.endpoint,
+      publishId: receipt.publishId,
+      providerSubmissionId: receipt.publishId,
+      publicPostId: receipt.publicPostId || null,
+      postId: receipt.publicPostId || null,
+      providerPostId: receipt.publicPostId || null,
+      publishedUrl: receipt.publishedUrl || null,
+      submissionOnly: !receipt.publicPostId,
+      response: submission.response
+    });
   }
 
   if (url.pathname === "/api/tiktok/publish/status" && req.method === "POST") {
@@ -28581,8 +28917,38 @@ async function route(req, res) {
     }
     if (!account || !isRealConnectedAccount(account) || !tokenForTikTokAccount(account)) return json(res, 409, { ok: false, error: "Connect TikTok OAuth before checking publish status." });
     if (!input.publishId && !input.publish_id) return json(res, 400, { ok: false, error: "publishId is required." });
-    const response = await tiktokApi("/v2/post/publish/status/fetch/", { publish_id: input.publishId || input.publish_id }, tokenForTikTokAccount(account), { method: "POST" });
-    return json(res, 200, { ok: true, provider: "tiktok", response });
+    const submissionId = String(input.publishId || input.publish_id || "");
+    const response = await tiktokApi("/v2/post/publish/status/fetch/", { publish_id: submissionId }, tokenForTikTokAccount(account), { method: "POST" });
+    const receipt = tiktokPublishReceipt(response, submissionId);
+    const liveAccount = (model.connectedAccounts || []).find(item =>
+      item.platform === "tiktok"
+      && (!session?.user || ownedByUser(item, session.user.id))
+      && String(item.providerAccountId || "") === String(account.providerAccountId || "")
+    ) || account;
+    rememberTikTokPublishReceipt(liveAccount, receipt);
+    for (const campaign of contentVariantBatches(model)) {
+      for (const variant of campaign.variants || []) {
+        if (variant.platform !== "tiktok") continue;
+        const matchesSubmission = receipt.publishId && String(variant.providerSubmissionId || "") === receipt.publishId;
+        const matchesVariant = input.variantId && String(variant.id || "") === String(input.variantId);
+        if (!matchesSubmission && !matchesVariant) continue;
+        applyTikTokPublishReceipt(variant, receipt);
+      }
+    }
+    await saveModelForUser(model, session?.user || null);
+    return json(res, 200, {
+      ok: true,
+      provider: "tiktok",
+      publishId: receipt.publishId,
+      providerSubmissionId: receipt.publishId,
+      publicPostId: receipt.publicPostId || null,
+      postId: receipt.publicPostId || null,
+      providerPostId: receipt.publicPostId || null,
+      publishedUrl: receipt.publishedUrl || null,
+      providerStatus: receipt.providerStatus,
+      submissionOnly: !receipt.publicPostId,
+      response
+    });
   }
 
   if (url.pathname === "/api/youtube/account" && req.method === "GET") {
@@ -29726,7 +30092,7 @@ async function route(req, res) {
     }
     if (input.status === "not connected" || input.disconnect === true) {
       const matches = model.connectedAccounts.filter(item => item.platform === platform && (!session?.user || ownedByUser(item, session.user.id) || !hasOwnerMarker(item)));
-      const clearKeys = ["credential", "refreshCredential", "token", "accessToken", "refreshToken", "oauthCode", "providerAccountId", "tokenType", "tokenExpiresAt", "refreshTokenExpiresAt", "profile", "scopes", "tokenStored", "connected"];
+      const clearKeys = ["credential", "refreshCredential", "token", "accessToken", "refreshToken", "oauthCode", "providerAccountId", "tokenType", "tokenExpiresAt", "refreshTokenExpiresAt", "profile", "scopes", "tokenStored", "connected", "needsReconnect", "lastTokenError", "refreshError", "tiktokPublishReceipts", "publicPostId", "postId", "providerPostId", "publishedUrl"];
       for (const item of matches.length ? matches : [account]) {
         item.status = "not connected";
         item.connectedAt = null;
