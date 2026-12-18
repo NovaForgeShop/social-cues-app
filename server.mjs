@@ -9699,9 +9699,9 @@ async function processTokenRefreshWorkerJob(job, registry) {
   } catch (error) {
     const retryable = /429|rate limit|timeout|temporar|network|fetch failed|\b5\d\d\b/i.test(String(error.message || error));
     if (!retryable) {
-      if (platform === "patreon" || platform === "instagram" || platform === "tiktok" || platform === "youtube") {
+      if (platform === "patreon" || platform === "instagram" || platform === "tiktok" || platform === "youtube" || platform === "twitch") {
         account.needsReconnect = true;
-        if (platform === "youtube") account.refreshError = error.message;
+        if (platform === "youtube" || platform === "twitch") account.refreshError = error.message;
       }
       await markProviderReconnectNeeded(model, account, platformDisplayName(platform), error.message, user).catch(() => {});
       if (isUuid(job.payload?.connectedAccountId)) {
@@ -11564,6 +11564,67 @@ async function linkedInOrganizationsForToken(accessToken = "", scopes = []) {
   return organizations;
 }
 
+function twitchJsonObject(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+async function readTwitchJson(response) {
+  let responseText = "";
+  try {
+    responseText = await response.text();
+  } catch {
+    responseText = "";
+  }
+  if (!String(responseText || "").trim()) return null;
+  try {
+    return twitchJsonObject(JSON.parse(responseText));
+  } catch {
+    return null;
+  }
+}
+
+function twitchProviderMessage(body, status, fallback = "") {
+  const source = twitchJsonObject(body) || {};
+  const message = [
+    typeof source.message === "string" ? source.message : "",
+    typeof source.error_description === "string" ? source.error_description : "",
+    typeof source.error === "string" ? source.error : "",
+    fallback,
+    `Twitch API ${status}`
+  ].find(item => String(item || "").trim());
+  return String(message || `Twitch API ${status}`).replace(/\s+/g, " ").trim().slice(0, 300);
+}
+
+function twitchResponseRejected(body, response) {
+  if (!response?.ok || !twitchJsonObject(body)) return true;
+  if (typeof body.error === "string" && body.error.trim()) return true;
+  if (body.error && typeof body.error === "object") return true;
+  const status = Number(body.status);
+  return Number.isFinite(status) && status >= 400;
+}
+
+function twitchAccessTokenExpiresAt(expiresIn, now = Date.now()) {
+  const seconds = Number(expiresIn);
+  // Twitch documents expires_in in seconds. Authorization-code user tokens are
+  // often about four hours (14124, 15583). A refresh example also shows about
+  // 60 days (5215742). Reject missing, non-positive, and values past 90 days
+  // so a millisecond field cannot be stored as a multi-year session.
+  const maxSeconds = 90 * 24 * 60 * 60;
+  if (!Number.isFinite(seconds) || seconds < 60 || seconds > maxSeconds) return "";
+  return new Date(now + Math.round(seconds) * 1000).toISOString();
+}
+
+function twitchTokenRefreshSkewMs() {
+  const leadMinutes = Math.min(tokenRefreshLeadMinutes, tokenRefreshLeadByPlatformMinutes.twitch || 15);
+  return leadMinutes * 60 * 1000;
+}
+
+function twitchGrantedScopes(scope, fallback = []) {
+  const values = Array.isArray(scope) ? scope : String(scope || "").split(/[\s,]+/);
+  const granted = values.map(item => String(item || "").trim()).filter(Boolean);
+  return granted.length ? granted : [...fallback];
+}
+
 async function twitchApi(pathname, params = {}, accessToken = "", options = {}) {
   const url = new URL(`https://api.twitch.tv/helix${pathname}`);
   const method = options.method || "GET";
@@ -11579,10 +11640,9 @@ async function twitchApi(pathname, params = {}, accessToken = "", options = {}) 
     },
     body: method !== "GET" ? JSON.stringify(params) : undefined
   });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok || body.error) {
-    const message = body.message || body.error_description || body.error || `Twitch API ${response.status}`;
-    throw new Error(message);
+  const body = await readTwitchJson(response);
+  if (twitchResponseRejected(body, response)) {
+    throw new Error(twitchProviderMessage(body, response.status, body ? `Twitch API ${response.status}` : "Twitch API returned an unusable response."));
   }
   return body;
 }
@@ -12922,19 +12982,28 @@ async function exchangeTwitchCode(code, redirectUri = twitchRedirectUri()) {
   });
   const response = await fetch("https://id.twitch.tv/oauth2/token", {
     method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
     body: payload.toString()
   });
-  const token = await response.json().catch(() => ({}));
-  if (!response.ok || token.error) throw new Error(token.message || token.error_description || token.error || `Twitch token exchange ${response.status}`);
+  const token = await readTwitchJson(response);
+  if (twitchResponseRejected(token, response)) {
+    throw new Error(twitchProviderMessage(token, response.status, token ? `Twitch token exchange ${response.status}` : "Twitch token exchange returned an unusable response."));
+  }
+  if (typeof token.access_token !== "string" || !token.access_token.trim()) {
+    throw new Error("Twitch token exchange returned no access token.");
+  }
+  const expiresAt = twitchAccessTokenExpiresAt(token.expires_in);
+  if (!expiresAt) throw new Error("Twitch token exchange returned an unusable expiry.");
   const users = await twitchApi("/users", {}, token.access_token);
-  const user = users.data?.[0] || null;
+  if (!Array.isArray(users?.data)) throw new Error("Twitch user lookup returned an unusable response.");
+  const user = users.data.find(row => row && typeof row === "object" && row.id) || null;
+  if (!user) throw new Error("Twitch user lookup did not return a provider account id.");
   return {
     accessToken: token.access_token,
-    refreshToken: token.refresh_token || "",
-    tokenType: token.token_type || "bearer",
-    expiresIn: token.expires_in || null,
-    scope: Array.isArray(token.scope) ? token.scope.join(" ") : token.scope || twitchScopes.join(" "),
+    refreshToken: typeof token.refresh_token === "string" ? token.refresh_token : "",
+    tokenType: typeof token.token_type === "string" && token.token_type ? token.token_type : "bearer",
+    expiresAt,
+    scope: twitchGrantedScopes(token.scope, twitchScopes).join(" "),
     user
   };
 }
@@ -13804,6 +13873,41 @@ async function verifyTikTokAccount(model, account, user = null) {
   return account;
 }
 
+async function noteTwitchRefreshFailure(model, account, error, user = null) {
+  if (!account) return;
+  const message = error?.message || "Twitch token refresh failed.";
+  account.needsReconnect = true;
+  account.refreshError = message;
+  try {
+    await markProviderReconnectNeeded(model, account, "Twitch", message, user);
+  } catch {
+    account.status = "not connected";
+    account.connectedAt = null;
+    account.lastTokenError = message;
+    account.connectionEvidence = `Twitch token repair failed: ${message}`;
+  }
+}
+
+function restoreTwitchAccountSnapshot(account, previous) {
+  account.credential = previous.credential;
+  account.credentialUpdatedAt = previous.credentialUpdatedAt;
+  account.refreshCredential = previous.refreshCredential;
+  account.tokenType = previous.tokenType;
+  account.tokenExpiresAt = previous.tokenExpiresAt;
+  account.scopes = previous.scopes;
+  account.status = previous.status;
+  account.connectedAt = previous.connectedAt;
+  account.connectionEvidence = previous.connectionEvidence;
+  if (previous.needsReconnect) account.needsReconnect = previous.needsReconnect;
+  else delete account.needsReconnect;
+  if (previous.lastTokenError) account.lastTokenError = previous.lastTokenError;
+  else delete account.lastTokenError;
+  if (previous.refreshError) account.refreshError = previous.refreshError;
+  else delete account.refreshError;
+  if (previous.tokenValid === false) account.tokenValid = false;
+  else delete account.tokenValid;
+}
+
 async function refreshTwitchAccount(model, account, user = null) {
   if (!account) throw new Error("No Twitch account is stored.");
   if (!twitchApplicationCredentials.configured) {
@@ -13819,30 +13923,65 @@ async function refreshTwitchAccount(model, account, user = null) {
   });
   const response = await fetch("https://id.twitch.tv/oauth2/token", {
     method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
     body: payload.toString()
   });
-  const token = await response.json().catch(() => ({}));
-  if (!response.ok || token.error) throw new Error(token.message || token.error_description || token.error || `Twitch token refresh ${response.status}`);
-  account.credential = encryptedToken(token.access_token);
+  const token = await readTwitchJson(response);
+  if (twitchResponseRejected(token, response)) {
+    throw new Error(twitchProviderMessage(token, response.status, token ? `Twitch token refresh ${response.status}` : "Twitch token refresh returned an unusable response."));
+  }
+  if (typeof token.access_token !== "string" || !token.access_token.trim()) {
+    throw new Error("Twitch token refresh returned no access token.");
+  }
+  const expiresAt = twitchAccessTokenExpiresAt(token.expires_in);
+  if (!expiresAt) throw new Error("Twitch token refresh returned an unusable expiry.");
+  const storedAccess = encryptedToken(token.access_token);
+  if (!storedAccess) throw new Error("Twitch token refresh could not be stored.");
+  const nextRefresh = typeof token.refresh_token === "string" ? token.refresh_token.trim() : "";
+  const storedRefresh = nextRefresh ? encryptedToken(nextRefresh) : null;
+  if (nextRefresh && !storedRefresh) throw new Error("Twitch token refresh could not store the new refresh token.");
+  const previous = {
+    credential: account.credential,
+    credentialUpdatedAt: account.credentialUpdatedAt,
+    refreshCredential: account.refreshCredential,
+    tokenType: account.tokenType,
+    tokenExpiresAt: account.tokenExpiresAt,
+    scopes: account.scopes,
+    status: account.status,
+    connectedAt: account.connectedAt,
+    connectionEvidence: account.connectionEvidence,
+    needsReconnect: account.needsReconnect,
+    lastTokenError: account.lastTokenError,
+    refreshError: account.refreshError,
+    tokenValid: account.tokenValid
+  };
+  account.credential = storedAccess;
   account.credentialUpdatedAt = new Date().toISOString();
-  if (token.refresh_token) account.refreshCredential = encryptedToken(token.refresh_token);
-  account.tokenType = token.token_type || account.tokenType || "bearer";
-  account.tokenExpiresAt = token.expires_in ? new Date(Date.now() + token.expires_in * 1000).toISOString() : null;
-  account.scopes = Array.isArray(token.scope) ? token.scope : String(token.scope || account.scopes?.join(" ") || "").split(/\s+/).filter(Boolean);
+  if (storedRefresh) account.refreshCredential = storedRefresh;
+  account.tokenType = typeof token.token_type === "string" && token.token_type ? token.token_type : account.tokenType || "bearer";
+  account.tokenExpiresAt = expiresAt;
+  account.scopes = twitchGrantedScopes(token.scope, account.scopes || twitchScopes);
   account.status = "connected";
-  account.connectedAt = account.connectedAt || new Date().toISOString();
+  account.connectedAt = account.connectedAt || account.credentialUpdatedAt;
   account.connectionEvidence = "Twitch access token refreshed server-side.";
-  await saveModelForUser(model, user);
+  clearProviderTokenErrors(account);
+  try {
+    await saveModelForUser(model, user);
+  } catch (error) {
+    restoreTwitchAccountSnapshot(account, previous);
+    throw error;
+  }
   return account;
 }
 
 async function validateTwitchAccessToken(accessToken = "") {
   const response = await fetch("https://id.twitch.tv/oauth2/validate", {
-    headers: { Authorization: `OAuth ${accessToken}` }
+    headers: { Authorization: `OAuth ${accessToken}`, Accept: "application/json" }
   });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok || body.status === 401) throw new Error(body.message || body.error || `Twitch token validate ${response.status}`);
+  const body = await readTwitchJson(response);
+  if (twitchResponseRejected(body, response) || body?.status === 401) {
+    throw new Error(twitchProviderMessage(body, response.status, body ? `Twitch token validate ${response.status}` : "Twitch token validate returned an unusable response."));
+  }
   return body;
 }
 
@@ -13861,8 +14000,8 @@ async function verifyTwitchAccount(model, account, user = null) {
   if (validation.user_id) account.providerAccountId = validation.user_id;
   if (validation.login) account.handle = `@${validation.login}`;
   if (Array.isArray(validation.scopes)) account.scopes = validation.scopes;
-  const expiresIn = Number(validation.expires_in);
-  account.tokenExpiresAt = Number.isFinite(expiresIn) ? new Date(Date.now() + expiresIn * 1000).toISOString() : account.tokenExpiresAt || null;
+  const expiresAt = twitchAccessTokenExpiresAt(validation.expires_in);
+  if (expiresAt) account.tokenExpiresAt = expiresAt;
   account.status = "connected";
   account.connectedAt = account.connectedAt || new Date().toISOString();
   account.connectionEvidence = "Twitch access token validated server-side.";
@@ -14100,9 +14239,14 @@ async function usableTwitchAccount(model, options = {}) {
   const account = usableProviderAccount(model, "twitch", { user: options.user || null });
   if (!account) return null;
   if (repairConnectedOAuthAccount(account, "twitch") && options.user?.id) await saveModelForUser(model, options.user);
-  if (tokenExpiresSoon(account.tokenExpiresAt) || !tokenForTwitchAccount(account)) {
+  if (tokenExpiresSoon(account.tokenExpiresAt, twitchTokenRefreshSkewMs()) || !tokenForTwitchAccount(account)) {
     if (!options.refresh) return account;
-    return refreshTwitchAccount(model, account, options.user || null);
+    try {
+      return await refreshTwitchAccount(model, account, options.user || null);
+    } catch (error) {
+      await noteTwitchRefreshFailure(model, account, error, options.user || null);
+      throw error;
+    }
   }
   if (options.validate && tokenForTwitchAccount(account)) {
     try {
@@ -14113,7 +14257,7 @@ async function usableTwitchAccount(model, options = {}) {
         await refreshTwitchAccount(model, account, options.user || null);
         await verifyTwitchAccount(model, account, options.user || null);
       } catch (refreshError) {
-        await markProviderReconnectNeeded(model, account, "Twitch", `${verifyError.message}; ${refreshError.message}`, options.user || null);
+        await noteTwitchRefreshFailure(model, account, refreshError, options.user || null);
         throw refreshError;
       }
     }
@@ -18102,7 +18246,7 @@ function patreonRedirectUri() {
 }
 
 function twitchRedirectUri() {
-  return `${twitchPublicAppUrl}/api/oauth/twitch/callback`;
+  return `${configuredPublicBaseUrl(twitchPublicAppUrl)}/api/oauth/twitch/callback`;
 }
 
 function secureDiscordOAuthReady() {
@@ -18463,7 +18607,19 @@ async function exchangeShopifyCode(shop, code) {
   };
 }
 
+function twitchOAuthSetupPage() {
+  const safeRedirect = escapeHtml(twitchRedirectUri());
+  const safeScopes = escapeHtml(twitchScopes.join(" "));
+  const missing = twitchApplicationCredentials.missingEnv.map(name => `<code>${escapeHtml(name)}</code>`).join(" and ");
+  return `<h1>Twitch application credentials needed</h1><p>Configure ${missing} for the Twitch developer application before OAuth can start. Social Cues does not call Twitch while a client ID or client secret is missing.</p><p>Use this OAuth redirect URL in the Twitch Developer Console:</p><p><code>${safeRedirect}</code></p><p>Requested scopes: <code>${safeScopes}</code></p><p><a href="/app">Back to Social Cues</a></p>`;
+}
+
 function twitchOAuthUrl(state = "") {
+  // Twitch's Authorization Code Grant is the confidential web-app flow.
+  // Authorize parameters are client_id, redirect_uri, response_type, scope,
+  // and state. PKCE is a separate flow for public clients that cannot store a
+  // client secret, and this token exchange does not send a code verifier.
+  // The client secret stays on the server. state is an opaque server nonce.
   if (!twitchApplicationCredentials.configured) {
     throw new Error(`${twitchApplicationCredentials.missingEnv.join(" and ")} must be configured before Twitch OAuth can start.`);
   }
@@ -21596,6 +21752,7 @@ async function route(req, res) {
       state = createOAuthState(model, "shopify", "shopify", { ...oauthOwnerFields(session), shop });
       authUrl = shopifyOAuthUrl(shop, state);
     } else if (provider === "twitch") {
+      if (!session?.user) return json(res, 401, { ok: false, error: "Sign in before connecting Twitch." });
       if (!secureTwitchOAuthReady()) return json(res, 409, { ok: false, error: twitchSecurityWarning() });
       if (!twitchApplicationCredentials.configured) {
         return json(res, 409, {
@@ -21605,7 +21762,11 @@ async function route(req, res) {
           acceptedEnv: envAcceptedMap(["TWITCH_CLIENT_ID", "TWITCH_CLIENT_SECRET"])
         });
       }
-      state = createOAuthState(model, "twitch", "twitch", oauthOwnerFields(session));
+      state = createOAuthState(model, "twitch", "twitch", {
+        ...oauthOwnerFields(session),
+        redirectUri: twitchRedirectUri(),
+        requestedScopes: twitchScopes
+      }, { opaque: true });
       authUrl = twitchOAuthUrl(state);
     } else if (provider === "canva") {
       if (!secureCanvaOAuthReady()) return json(res, 409, { ok: false, error: canvaSecurityWarning() });
@@ -22551,16 +22712,19 @@ async function route(req, res) {
   }
 
   if (url.pathname === "/api/oauth/twitch/start" && req.method === "GET") {
-    if (!secureTwitchOAuthReady()) {
-      return html(res, 200, `<h1>Twitch callback URL needed</h1><p>${twitchSecurityWarning()}</p><p>Current Twitch callback:</p><p><code>${twitchRedirectUri()}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
-    if (!twitchApplicationCredentials.configured) {
-      return html(res, 200, `<h1>Twitch application credentials needed</h1><p>Configure <code>${twitchApplicationCredentials.missingEnv.join("</code> and <code>")}</code> for the Twitch developer application before OAuth can start.</p><p>Use this OAuth redirect URL in Twitch Developers:</p><p><code>${twitchRedirectUri()}</code></p><p>Requested scopes: <code>${twitchScopes.join(" ")}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
     const model = await getModel();
     const session = await oauthStartSession(model, req);
-    if (runtimeMode === "vercel" && !session) return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then connect Twitch from inside the app.</p><p><a href="/app">Back to Social Cues</a></p>`);
-    const state = createOAuthState(model, "twitch", "twitch", oauthOwnerFields(session));
+    if (!session?.user) return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then connect Twitch from inside the app.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    const safeRedirect = escapeHtml(twitchRedirectUri());
+    if (!secureTwitchOAuthReady()) {
+      return html(res, 200, `<h1>Twitch callback URL needed</h1><p>${escapeHtml(twitchSecurityWarning() || "")}</p><p>Current Twitch callback:</p><p><code>${safeRedirect}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    if (!twitchApplicationCredentials.configured) return html(res, 200, twitchOAuthSetupPage());
+    const state = createOAuthState(model, "twitch", "twitch", {
+      ...oauthOwnerFields(session),
+      redirectUri: twitchRedirectUri(),
+      requestedScopes: twitchScopes
+    }, { opaque: true });
     await saveModel(model);
     res.writeHead(302, { Location: twitchOAuthUrl(state) });
     return res.end();
@@ -22568,20 +22732,25 @@ async function route(req, res) {
 
   if (url.pathname === "/api/oauth/twitch/callback" && req.method === "GET") {
     const error = url.searchParams.get("error_description") || url.searchParams.get("error");
-    const code = url.searchParams.get("code");
+    const code = cleanOAuthCode(url.searchParams.get("code") || "");
     const state = url.searchParams.get("state") || "";
-    if (error) {
-      return html(res, 200, `<h1>Twitch connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
-    if (!code) {
-      return html(res, 200, `<h1>No Twitch code received</h1><p>Twitch did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
     const sharedModel = await getModel();
     const session = await sessionFromRequest(sharedModel, req);
-    const stateCheck = consumeOAuthState(sharedModel, "twitch", state, { session });
+    const stateCheck = consumeOAuthState(sharedModel, "twitch", state, {
+      session,
+      allowSignedRecovery: false,
+      requireSessionOwner: true
+    });
     if (!stateCheck.ok) {
-      await saveModel(sharedModel);
+      if (!localWorkspacePersistence) await saveModel(sharedModel);
       return html(res, 400, `<h1>Twitch OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    // A cancel or a return with no code already used the one-time state. Save that
+    // before leaving so the same link cannot be replayed.
+    if (error || !code) {
+      await saveModel(sharedModel);
+      if (error) return html(res, 200, `<h1>Twitch connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>No Twitch code received</h1><p>Twitch did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
@@ -22593,22 +22762,33 @@ async function route(req, res) {
       model.connectedAccounts.push(account);
     }
     model.integrations = model.integrations || {};
+    let exchangeSucceeded = false;
     try {
-      const token = await exchangeTwitchCode(code);
+      const token = await exchangeTwitchCode(code, stateCheck.record.redirectUri || twitchRedirectUri());
+      if (!token.expiresAt) throw new Error("Twitch token exchange returned an unusable expiry.");
+      const storedAccess = encryptedToken(token.accessToken);
+      if (!storedAccess) throw new Error("Twitch access token could not be stored.");
+      const storedRefresh = token.refreshToken ? encryptedToken(token.refreshToken) : null;
+      if (token.refreshToken && !storedRefresh) throw new Error("Twitch refresh token could not be stored.");
       account.status = "connected";
       account.handle = token.user?.login ? `@${token.user.login}` : token.user?.display_name || "Twitch";
       account.name = token.user?.display_name || account.name || "Twitch";
       account.connectedAt = new Date().toISOString();
       account.oauthProvider = "twitch";
       Object.assign(account, ownerPatch);
-      account.providerAccountId = token.user?.id || null;
+      account.providerAccountId = String(token.user?.id || "");
       account.scopes = String(token.scope || "").split(/\s+/).filter(Boolean);
-      account.credential = encryptedToken(token.accessToken);
-      account.refreshCredential = token.refreshToken ? encryptedToken(token.refreshToken) : null;
+      account.credential = storedAccess;
+      account.credentialUpdatedAt = account.connectedAt;
+      if (storedRefresh) account.refreshCredential = storedRefresh;
       account.tokenType = token.tokenType;
-      account.tokenExpiresAt = token.expiresIn ? new Date(Date.now() + token.expiresIn * 1000).toISOString() : null;
+      account.tokenExpiresAt = token.expiresAt;
       account.profile = token.user || {};
+      account.connectionEvidence = `Twitch OAuth verified ${account.handle || account.name} as provider account ${account.providerAccountId}.`;
+      clearProviderTokenErrors(account);
+      model.activeProviderAccounts = { ...(model.activeProviderAccounts || {}), twitch: account.providerAccountId };
       model.integrations.twitch = "Twitch connected and token stored";
+      exchangeSucceeded = true;
     } catch (exchangeError) {
       account.status = "not connected";
       account.connectedAt = null;
@@ -22620,9 +22800,18 @@ async function route(req, res) {
     renewOAuthReturnSession(res, sharedModel, model, owner, stateCheck.record, req, session);
     // Local workspace persistence commits shared OAuth/session state and the
     // owner-scoped account together from the workspace view's single baseline.
+    if (localWorkspacePersistence && owner && model !== sharedModel) {
+      model.oauthEvents = cloneJson(sharedModel.oauthEvents || []);
+      model.oauthConsumedStates = cloneJson(sharedModel.oauthConsumedStates || []);
+      model.oauthStates = cloneJson(sharedModel.oauthStates || []);
+    }
     if (owner && model !== sharedModel && !localWorkspacePersistence) await saveModel(sharedModel);
     await saveModelForUser(model, owner);
-    return html(res, 200, oauthReturnBody("Twitch", model.integrations.twitch, { provider: "twitch" }), "/app");
+    return html(res, 200, oauthReturnBody("Twitch", model.integrations.twitch, {
+      provider: "twitch",
+      status: exchangeSucceeded ? "connected" : "error",
+      title: exchangeSucceeded ? "Twitch connected" : "Twitch connection failed"
+    }), "/app");
   }
 
   if (url.pathname === "/api/oauth/canva/start" && req.method === "GET") {
