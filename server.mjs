@@ -259,7 +259,8 @@ const tokenRefreshLeadByPlatformMinutes = Object.freeze({
   etsy: 15,
   tiktok: 360,
   discord: 1440,
-  threads: 1440
+  threads: 1440,
+  instagram: 7 * 24 * 60
 });
 const automaticPublishingEnabled = /^(1|true|yes|enabled)$/i.test(process.env.AUTOMATIC_PUBLISHING_ENABLED || "");
 const notificationEmailMaxAgeHours = Math.max(1, Math.min(Number(process.env.NOTIFICATION_EMAIL_MAX_AGE_HOURS || 24), 168));
@@ -283,7 +284,7 @@ const corsOrigin = new URL(publicAppUrl).origin;
 const metaAppId = envValue("META_APP_ID");
 const metaAppSecret = envValue("META_APP_SECRET");
 const metaApiVersion = process.env.META_API_VERSION || "v23.0";
-const instagramPublicAppUrl = (process.env.INSTAGRAM_PUBLIC_APP_URL || metaPublicAppUrl || publicAppUrl).replace(/\/$/, "");
+const instagramPublicAppUrl = (process.env.INSTAGRAM_PUBLIC_APP_URL || publicAppUrl).replace(/\/$/, "");
 const instagramAppId = envValue("INSTAGRAM_APP_ID");
 const instagramAppSecret = envValue("INSTAGRAM_APP_SECRET");
 const instagramApiVersion = process.env.INSTAGRAM_API_VERSION || metaApiVersion;
@@ -8052,8 +8053,8 @@ function hydrateMetaLoginStatus(model) {
   }
   for (const platform of ["facebook", "instagram"]) {
     const account = accounts.find(item => item.platform === platform);
-    const isDirectInstagramAccount = platform === "instagram" && account?.oauthProvider === "instagram" && isRealConnectedAccount(account);
-    if (isDirectInstagramAccount) continue;
+    // Instagram Login is a separate token from Meta Page login. Leave it alone even when it needs a reconnect.
+    if (platform === "instagram" && account?.oauthProvider === "instagram") continue;
     if (account && account.oauthProvider !== "meta") {
       account.oauthProvider = "meta";
       account.scopes = metaUser.scopes || metaScopes;
@@ -9661,7 +9662,8 @@ async function processTokenRefreshWorkerJob(job, registry) {
     twitch: refreshTwitchAccount,
     discord: refreshDiscordAccount,
     youtube: refreshYouTubeAccount,
-    threads: refreshThreadsAccount
+    threads: refreshThreadsAccount,
+    instagram: refreshInstagramAccount
   };
   const refresher = refreshers[platform];
   if (!refresher) throw new WorkerJobError(`Automatic refresh is not implemented for ${platform}.`, { blocked: true });
@@ -9676,7 +9678,7 @@ async function processTokenRefreshWorkerJob(job, registry) {
   } catch (error) {
     const retryable = /429|rate limit|timeout|temporar|network|fetch failed|\b5\d\d\b/i.test(String(error.message || error));
     if (!retryable) {
-      if (platform === "patreon") account.needsReconnect = true;
+      if (platform === "patreon" || platform === "instagram") account.needsReconnect = true;
       await markProviderReconnectNeeded(model, account, platformDisplayName(platform), error.message, user).catch(() => {});
       if (isUuid(job.payload?.connectedAccountId)) {
         await optionalSupabaseRequest(`/connected_accounts?id=eq.${encodeURIComponent(job.payload.connectedAccountId)}&workspace_id=eq.${encodeURIComponent(job.workspace_id)}`, {
@@ -10677,6 +10679,78 @@ async function metaGraph(pathname, params = {}, accessToken = "", options = {}) 
   return body;
 }
 
+function instagramJsonObject(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+async function readInstagramJson(response) {
+  let responseText = "";
+  try {
+    responseText = await response.text();
+  } catch {
+    responseText = "";
+  }
+  if (!responseText) return null;
+  try {
+    return instagramJsonObject(JSON.parse(responseText));
+  } catch {
+    return null;
+  }
+}
+
+function instagramProviderMessage(body, status, fallback = "") {
+  const source = instagramJsonObject(body) || {};
+  const nested = instagramJsonObject(source.error);
+  const message = [
+    typeof source.error_message === "string" ? source.error_message : "",
+    typeof nested?.message === "string" ? nested.message : "",
+    typeof nested?.error_user_msg === "string" ? nested.error_user_msg : "",
+    typeof source.error_description === "string" ? source.error_description : "",
+    typeof source.error === "string" ? source.error : "",
+    fallback,
+    `Instagram API ${status}`
+  ].find(item => String(item || "").trim());
+  return String(message || `Instagram API ${status}`).replace(/\s+/g, " ").trim().slice(0, 300);
+}
+
+function instagramTokenRejected(body, response) {
+  if (!response?.ok || !body) return true;
+  if (typeof body.error === "string" && body.error) return true;
+  if (body.error && typeof body.error === "object") return true;
+  if (typeof body.error_message === "string" && body.error_message) return true;
+  return false;
+}
+
+function instagramTokenPayload(body) {
+  const source = instagramJsonObject(body);
+  if (!source) return null;
+  if (typeof source.access_token === "string" && source.access_token) return source;
+  const wrapped = Array.isArray(source.data) ? instagramJsonObject(source.data[0]) : null;
+  if (wrapped && typeof wrapped.access_token === "string" && wrapped.access_token) return { ...source, ...wrapped };
+  return source;
+}
+
+function instagramLongLivedExpiresAt(expiresIn, now = Date.now()) {
+  const seconds = Number(expiresIn);
+  // Instagram documents long-lived expires_in in seconds, about 60 days.
+  // A short-lived token lasts about one hour. Reject missing, zero, short-lived,
+  // and millisecond-sized values so one of those is never stored as a long-lived login.
+  const minSeconds = 24 * 60 * 60;
+  const maxSeconds = 90 * 24 * 60 * 60;
+  if (!Number.isFinite(seconds) || seconds <= minSeconds || seconds > maxSeconds) return "";
+  return new Date(now + Math.round(seconds) * 1000).toISOString();
+}
+
+function instagramGrantedScopes(permissions, fallback = metaInstagramScopes) {
+  const raw = Array.isArray(permissions) ? permissions.join(",") : String(permissions || "");
+  const granted = raw.split(/[\s,]+/).map(item => item.trim()).filter(Boolean);
+  return granted.length ? granted : [...fallback];
+}
+
+function instagramRefreshLeadMs() {
+  return 7 * 24 * 60 * 60 * 1000;
+}
+
 async function instagramGraph(pathname, params = {}, accessToken = "", options = {}) {
   const base = pathname === "/access_token" || pathname === "/refresh_access_token"
     ? "https://graph.instagram.com"
@@ -10701,10 +10775,9 @@ async function instagramGraph(pathname, params = {}, accessToken = "", options =
     headers: method === "POST" ? { "Content-Type": "application/x-www-form-urlencoded" } : undefined,
     body: method === "POST" ? payload.toString() : undefined
   });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok || body.error) {
-    const message = body.error?.message || body.error_message || `Instagram API ${response.status}`;
-    throw new Error(message);
+  const body = await readInstagramJson(response);
+  if (instagramTokenRejected(body, response)) {
+    throw new Error(instagramProviderMessage(body, response.status, body ? `Instagram API ${response.status}` : "Instagram returned an unusable response."));
   }
   return body;
 }
@@ -12237,11 +12310,12 @@ async function exchangeMetaCode(code, redirectUri = metaRedirectUri()) {
 
 async function exchangeInstagramCode(code, redirectUri = instagramRedirectUri()) {
   if (!instagramAppId || !instagramAppSecret) throw new Error("INSTAGRAM_APP_ID and INSTAGRAM_APP_SECRET are required for Instagram Login token exchange.");
+  const callbackUri = redirectUri || instagramRedirectUri();
   const payload = new URLSearchParams({
     client_id: instagramAppId,
     client_secret: instagramAppSecret,
     grant_type: "authorization_code",
-    redirect_uri: redirectUri,
+    redirect_uri: callbackUri,
     code: cleanOAuthCode(code)
   });
   const response = await fetch("https://api.instagram.com/oauth/access_token", {
@@ -12249,33 +12323,46 @@ async function exchangeInstagramCode(code, redirectUri = instagramRedirectUri())
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: payload.toString()
   });
-  const shortLived = await response.json().catch(() => ({}));
-  if (!response.ok || shortLived.error) {
-    const message = shortLived.error_message || shortLived.error?.message || shortLived.error || `Instagram OAuth ${response.status}`;
-    throw new Error(`Instagram OAuth token exchange failed for redirect_uri ${redirectUri}: ${message}`);
+  const shortLived = instagramTokenPayload(await readInstagramJson(response));
+  if (instagramTokenRejected(shortLived, response)) {
+    const message = instagramProviderMessage(
+      shortLived,
+      response.status,
+      shortLived ? `Instagram OAuth ${response.status}` : "Instagram token exchange returned an unusable response."
+    );
+    throw new Error(`Instagram OAuth token exchange failed for redirect_uri ${callbackUri}: ${message}`);
   }
-  let longLived = {};
+  const shortToken = typeof shortLived.access_token === "string" ? shortLived.access_token : "";
+  if (!shortToken) throw new Error("Instagram authorization-code exchange returned no access token.");
+  let longLived;
   try {
     longLived = await instagramGraph("/access_token", {
       grant_type: "ig_exchange_token",
       client_secret: instagramAppSecret,
-      access_token: shortLived.access_token
+      access_token: shortToken
     });
   } catch (error) {
-    longLived = { exchangeWarning: error.message };
+    throw new Error(`Instagram long-lived token exchange failed: ${error.message}`);
   }
-  const accessToken = longLived.access_token || shortLived.access_token;
+  const longToken = instagramTokenPayload(longLived);
+  if (typeof longToken?.access_token !== "string" || !longToken.access_token) {
+    throw new Error("Instagram long-lived token exchange returned no access token.");
+  }
+  const expiresAt = instagramLongLivedExpiresAt(longToken.expires_in);
+  if (!expiresAt) throw new Error("Instagram long-lived token exchange returned an unusable expiry.");
   const profile = await instagramGraph("/me", {
     fields: "id,user_id,username,account_type,media_count"
-  }, accessToken);
+  }, longToken.access_token);
+  const profileId = String(profile?.id || profile?.user_id || "").trim();
+  if (!/^\d{5,}$/.test(profileId)) throw new Error("Instagram /me returned no provider account id; the connection cannot be stored safely.");
   return {
-    accessToken,
-    shortLivedAccessToken: shortLived.access_token,
-    tokenType: longLived.token_type || shortLived.token_type || "bearer",
-    expiresIn: longLived.expires_in || null,
-    exchangeWarning: longLived.exchangeWarning || null,
+    accessToken: longToken.access_token,
+    tokenType: typeof longToken.token_type === "string" && longToken.token_type ? longToken.token_type : "bearer",
+    expiresIn: Number(longToken.expires_in),
+    expiresAt,
+    scopes: instagramGrantedScopes(shortLived.permissions || longToken.permissions),
     user: profile,
-    rawUserId: shortLived.user_id || profile.user_id || profile.id || null
+    rawUserId: profileId
   };
 }
 
@@ -15474,23 +15561,105 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-async function maybeRefreshInstagramAccountToken(account) {
-  if (!account || account.oauthProvider !== "instagram" || !account.tokenExpiresAt) return tokenForMetaAccount(account);
-  const token = tokenForMetaAccount(account);
-  if (!token) return "";
-  const refreshWindowMs = 7 * 24 * 60 * 60 * 1000;
-  if (Date.parse(account.tokenExpiresAt) - Date.now() > refreshWindowMs) return token;
-  const refreshed = await instagramGraph("/refresh_access_token", {
+async function exchangeInstagramRefresh(accessToken) {
+  const refreshed = instagramTokenPayload(await instagramGraph("/refresh_access_token", {
     grant_type: "ig_refresh_token"
-  }, token);
-  if (refreshed.access_token) {
-    account.credential = encryptedToken(refreshed.access_token);
-    account.tokenType = refreshed.token_type || account.tokenType || "bearer";
-    account.tokenExpiresAt = refreshed.expires_in ? new Date(Date.now() + refreshed.expires_in * 1000).toISOString() : account.tokenExpiresAt;
-    account.connectionEvidence = "Instagram long-lived token refreshed before expiry.";
-    return refreshed.access_token;
+  }, accessToken));
+  if (typeof refreshed?.access_token !== "string" || !refreshed.access_token) {
+    throw new Error("Instagram token renewal returned no access token.");
   }
-  return token;
+  const expiresAt = instagramLongLivedExpiresAt(refreshed.expires_in);
+  if (!expiresAt) throw new Error("Instagram token renewal returned an unusable expiry.");
+  return {
+    accessToken: refreshed.access_token,
+    tokenType: typeof refreshed.token_type === "string" && refreshed.token_type ? refreshed.token_type : "bearer",
+    expiresAt
+  };
+}
+
+function instagramLoginRefreshDue(account, now = Date.now()) {
+  if (!account || account.oauthProvider !== "instagram" || !hasStoredToken(account)) return false;
+  const expiresAt = Date.parse(account.tokenExpiresAt || "");
+  if (!Number.isFinite(expiresAt) || expiresAt <= now) return false;
+  return expiresAt - now <= instagramRefreshLeadMs();
+}
+
+async function refreshInstagramAccount(model, account, user = null) {
+  if (!account) throw new Error("No Instagram account is stored.");
+  if (account.oauthProvider !== "instagram") throw new Error("Instagram Login token refresh only applies to an Instagram Login connection.");
+  const accessToken = tokenForMetaAccount(account);
+  if (!accessToken) throw new Error("Instagram access token is missing. Reconnect Instagram Login.");
+  if (account.tokenExpiresAt && Date.parse(account.tokenExpiresAt) <= Date.now()) {
+    throw new Error("Instagram access token expired before it could be renewed. Reconnect Instagram Login.");
+  }
+  const refreshed = await exchangeInstagramRefresh(accessToken);
+  const stored = encryptedToken(refreshed.accessToken);
+  if (!stored) throw new Error("Instagram token renewal could not be stored.");
+  const previous = {
+    credential: account.credential,
+    credentialUpdatedAt: account.credentialUpdatedAt,
+    tokenType: account.tokenType,
+    tokenExpiresAt: account.tokenExpiresAt,
+    status: account.status,
+    connectedAt: account.connectedAt,
+    connectionEvidence: account.connectionEvidence,
+    needsReconnect: account.needsReconnect,
+    lastTokenError: account.lastTokenError,
+    refreshError: account.refreshError,
+    tokenValid: account.tokenValid
+  };
+  const updatedAt = new Date().toISOString();
+  account.credential = stored;
+  account.credentialUpdatedAt = updatedAt;
+  account.tokenType = refreshed.tokenType || account.tokenType || "bearer";
+  account.tokenExpiresAt = refreshed.expiresAt;
+  account.status = "connected";
+  account.connectedAt = account.connectedAt || updatedAt;
+  account.connectionEvidence = "Instagram long-lived token refreshed before expiry.";
+  clearProviderTokenErrors(account);
+  try {
+    await saveModelForUser(model, user);
+  } catch (error) {
+    account.credential = previous.credential;
+    account.credentialUpdatedAt = previous.credentialUpdatedAt;
+    account.tokenType = previous.tokenType;
+    account.tokenExpiresAt = previous.tokenExpiresAt;
+    account.status = previous.status;
+    account.connectedAt = previous.connectedAt;
+    account.connectionEvidence = previous.connectionEvidence;
+    if (previous.needsReconnect) account.needsReconnect = previous.needsReconnect;
+    else delete account.needsReconnect;
+    if (previous.lastTokenError) account.lastTokenError = previous.lastTokenError;
+    else delete account.lastTokenError;
+    if (previous.refreshError) account.refreshError = previous.refreshError;
+    else delete account.refreshError;
+    if (previous.tokenValid === false) account.tokenValid = false;
+    else delete account.tokenValid;
+    throw error;
+  }
+  return account;
+}
+
+async function maybeRefreshInstagramAccountToken(account) {
+  if (!account || account.oauthProvider !== "instagram") return tokenForMetaAccount(account);
+  const token = tokenForMetaAccount(account);
+  if (!token || !instagramLoginRefreshDue(account)) return token;
+  try {
+    const refreshed = await exchangeInstagramRefresh(token);
+    const stored = encryptedToken(refreshed.accessToken);
+    if (!stored) throw new Error("Instagram token renewal could not be stored.");
+    account.credential = stored;
+    account.credentialUpdatedAt = new Date().toISOString();
+    account.tokenType = refreshed.tokenType || account.tokenType || "bearer";
+    account.tokenExpiresAt = refreshed.expiresAt;
+    account.connectionEvidence = "Instagram long-lived token refreshed before expiry.";
+    clearProviderTokenErrors(account);
+    return refreshed.accessToken;
+  } catch (error) {
+    account.needsReconnect = true;
+    account.lastTokenError = error.message;
+    throw error;
+  }
 }
 
 async function instagramAccountGraph(account, edge = "", params = {}, options = {}) {
@@ -16424,13 +16593,18 @@ async function connectMetaAssets(model, code, redirectUri = metaRedirectUri(), o
 }
 
 async function connectInstagramLogin(model, code, redirectUri = instagramRedirectUri(), owner = null) {
-  const token = await exchangeInstagramCode(code, redirectUri);
-  const user = token.user || {};
+  const token = await exchangeInstagramCode(code, redirectUri || instagramRedirectUri());
+  if (!token?.expiresAt) throw new Error("Instagram long-lived token exchange returned an unusable expiry.");
+  const stored = encryptedToken(token.accessToken);
+  if (!stored) throw new Error("Instagram access token could not be stored.");
+  const user = token.user && typeof token.user === "object" ? token.user : {};
+  const providerAccountId = String(token.rawUserId || user.id || user.user_id || "").trim();
+  if (!/^\d{5,}$/.test(providerAccountId)) throw new Error("Instagram /me returned no provider account id; the connection cannot be stored safely.");
   const now = new Date().toISOString();
   const ownerPatch = accountOwnerPatch(owner);
   const username = user.username || "Instagram";
   const account = upsertConnectedAccount(model, {
-    id: `acct-instagram-${user.id || token.rawUserId || username}`,
+    id: `acct-instagram-${providerAccountId}`,
     platform: "instagram",
     ...ownerPatch,
     name: username,
@@ -16438,16 +16612,18 @@ async function connectInstagramLogin(model, code, redirectUri = instagramRedirec
     status: "connected",
     connectedAt: now,
     oauthProvider: "instagram",
-    providerAccountId: user.id || token.rawUserId || null,
-    instagramUserId: user.id || token.rawUserId || null,
+    providerAccountId,
+    instagramUserId: providerAccountId,
     accountType: user.account_type || "",
     mediaCount: user.media_count ?? null,
-    scopes: metaInstagramScopes,
-    credential: encryptedToken(token.accessToken),
+    scopes: token.scopes || [...metaInstagramScopes],
+    credential: stored,
+    credentialUpdatedAt: now,
     tokenType: token.tokenType,
-    tokenExpiresAt: token.expiresIn ? new Date(Date.now() + token.expiresIn * 1000).toISOString() : null,
-    connectionEvidence: token.exchangeWarning ? `Instagram connected; long-lived token exchange warning: ${token.exchangeWarning}` : "Instagram Login returned a token-backed professional account."
+    tokenExpiresAt: token.expiresAt,
+    connectionEvidence: "Instagram Login returned a long-lived token-backed professional account."
   });
+  clearProviderTokenErrors(account);
   model.integrations = model.integrations || {};
   model.integrations.instagram = "Connected via Instagram Login";
   model.metaConnection = {
@@ -16470,6 +16646,7 @@ async function connectInstagramLogin(model, code, redirectUri = instagramRedirec
       tokenStored: hasStoredToken(account)
     }
   };
+  model.activeProviderAccounts = { ...(model.activeProviderAccounts || {}), instagram: account.providerAccountId };
   hydrateMetaLoginStatus(model);
   return account;
 }
@@ -17087,8 +17264,8 @@ function metaRedirectUri() {
   return `${configuredPublicBaseUrl(metaPublicAppUrl)}/api/oauth/meta/callback`;
 }
 
-function instagramRedirectUri(req) {
-  return `${requestPublicBaseUrl(req, instagramPublicAppUrl)}/api/oauth/instagram/callback`;
+function instagramRedirectUri() {
+  return `${configuredPublicBaseUrl(instagramPublicAppUrl)}/api/oauth/instagram/callback`;
 }
 
 function metaDataDeletionUri(req) {
@@ -17495,8 +17672,8 @@ function secureOAuthReady(req) {
   return metaRedirectUri(req).startsWith("https://");
 }
 
-function secureInstagramOAuthReady(req) {
-  return instagramRedirectUri(req).startsWith("https://");
+function secureInstagramOAuthReady() {
+  return instagramRedirectUri().startsWith("https://");
 }
 
 function secureThreadsOAuthReady() {
@@ -17548,9 +17725,9 @@ function oauthSecurityWarning(req) {
   return "Meta OAuth requires an HTTPS callback for this flow. Set META_PUBLIC_APP_URL or PUBLIC_APP_URL to an HTTPS tunnel, hosted URL, or Supabase Edge Function URL, then add the matching callback URL in the Meta dashboard.";
 }
 
-function instagramSecurityWarning(req) {
-  if (secureInstagramOAuthReady(req)) return null;
-  return "Instagram Login requires an HTTPS callback. Set INSTAGRAM_PUBLIC_APP_URL, META_PUBLIC_APP_URL, or PUBLIC_APP_URL to the hosted Social Cues URL, then add the matching callback URL in Instagram API setup.";
+function instagramSecurityWarning() {
+  if (secureInstagramOAuthReady()) return null;
+  return "Instagram Login requires an HTTPS callback. Set INSTAGRAM_PUBLIC_APP_URL or PUBLIC_APP_URL to the hosted Social Cues URL, then add the matching callback URL in Instagram API setup.";
 }
 
 function threadsSecurityWarning() {
@@ -22178,17 +22355,18 @@ async function route(req, res) {
   }
 
   if (url.pathname === "/api/oauth/instagram/start" && req.method === "GET") {
-    const redirectUri = instagramRedirectUri(req);
-    if (!secureInstagramOAuthReady(req)) {
-      return html(res, 200, `<h1>HTTPS callback needed</h1><p>${instagramSecurityWarning(req)}</p><p>Current Instagram callback:</p><p><code>${redirectUri}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
+    const redirectUri = instagramRedirectUri();
+    const safeRedirect = escapeHtml(redirectUri);
+    if (!secureInstagramOAuthReady()) {
+      return html(res, 200, `<h1>HTTPS callback needed</h1><p>${escapeHtml(instagramSecurityWarning() || "")}</p><p>Current Instagram callback:</p><p><code>${safeRedirect}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     if (!instagramAppId || !instagramAppSecret) {
-      return html(res, 200, `<h1>Instagram Platform app credentials needed</h1><p>Add the Instagram App ID and App Secret from <strong>Instagram &gt; API setup with Instagram Login</strong> as <code>INSTAGRAM_APP_ID</code> and <code>INSTAGRAM_APP_SECRET</code>, then redeploy Social Cues. Do not rely on <code>META_APP_ID</code>; Instagram can reject that with <strong>Invalid platform app</strong> unless the Instagram Platform setup is complete.</p><p>Use this redirect URI in Instagram API setup:</p><p><code>${redirectUri}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>Instagram Platform app credentials needed</h1><p>Add the Instagram App ID and App Secret from <strong>Instagram &gt; API setup with Instagram Login</strong> as <code>INSTAGRAM_APP_ID</code> and <code>INSTAGRAM_APP_SECRET</code>, then redeploy Social Cues. Do not rely on <code>META_APP_ID</code>; Instagram can reject that with <strong>Invalid platform app</strong> unless the Instagram Platform setup is complete.</p><p>Use this redirect URI in Instagram API setup:</p><p><code>${safeRedirect}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const model = await getModel();
     const session = await oauthStartSession(model, req);
     if (runtimeMode === "vercel" && !session) return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then connect Instagram from inside the app.</p><p><a href="/app">Back to Social Cues</a></p>`);
-    const state = createOAuthState(model, "instagram", "instagram", { ...oauthOwnerFields(session), redirectUri, requestedScopes: metaInstagramScopes });
+    const state = createOAuthState(model, "instagram", "instagram", { ...oauthOwnerFields(session), redirectUri, requestedScopes: metaInstagramScopes }, { opaque: true });
     await saveModel(model);
     res.writeHead(302, { Location: instagramOAuthUrl(state, redirectUri) });
     return res.end();
@@ -22196,27 +22374,32 @@ async function route(req, res) {
 
   if (url.pathname === "/api/oauth/instagram/callback" && req.method === "GET") {
     const error = url.searchParams.get("error_description") || url.searchParams.get("error_message") || url.searchParams.get("error");
-    const code = url.searchParams.get("code");
+    const code = cleanOAuthCode(url.searchParams.get("code") || "");
     const state = url.searchParams.get("state") || "";
-    if (error) {
-      return html(res, 200, `<h1>Instagram connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
-    if (!code) {
-      return html(res, 200, `<h1>No Instagram code received</h1><p>Instagram did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
     const sharedModel = await getModel();
     const session = await sessionFromRequest(sharedModel, req);
-    const stateCheck = consumeOAuthState(sharedModel, "instagram", state, { session });
+    const stateCheck = consumeOAuthState(sharedModel, "instagram", state, {
+      session,
+      allowSignedRecovery: false,
+      requireSessionOwner: true
+    });
     if (!stateCheck.ok) {
-      await saveModel(sharedModel);
+      if (!localWorkspacePersistence) await saveModel(sharedModel);
       return html(res, 400, `<h1>Instagram OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    // A cancel or a return with no code already used the one-time state. Save that
+    // before leaving so the same link cannot be replayed.
+    if (error || !code) {
+      await saveModel(sharedModel);
+      if (error) return html(res, 200, `<h1>Instagram connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>No Instagram code received</h1><p>Instagram did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
     let account = null;
     let exchangeError = null;
     try {
-      account = await connectInstagramLogin(model, code, stateCheck.record.redirectUri || instagramRedirectUri(req), owner);
+      account = await connectInstagramLogin(model, code, instagramRedirectUri(), owner);
     } catch (error) {
       exchangeError = error;
       model.integrations = model.integrations || {};
@@ -22230,7 +22413,12 @@ async function route(req, res) {
       };
     }
     renewOAuthReturnSession(res, sharedModel, model, owner, stateCheck.record, req, session);
-    if (owner && model !== sharedModel) await saveModel(sharedModel);
+    if (localWorkspacePersistence && owner && model !== sharedModel) {
+      model.oauthEvents = cloneJson(sharedModel.oauthEvents || []);
+      model.oauthConsumedStates = cloneJson(sharedModel.oauthConsumedStates || []);
+      model.oauthStates = cloneJson(sharedModel.oauthStates || []);
+    }
+    if (owner && model !== sharedModel && !localWorkspacePersistence) await saveModel(sharedModel);
     await saveModelForUser(model, owner);
     if (account) {
       return html(res, 200, oauthReturnBody("Instagram", `Social Cues exchanged the Instagram authorization code, encrypted the token material, and stored ${account.handle || account.name || "the Instagram account"}.`, { provider: "instagram", title: "Instagram connected" }), "/app");
@@ -27765,6 +27953,24 @@ async function route(req, res) {
     const session = await entitledSessionFromRequest(sharedModel, req);
     if (runtimeMode === "vercel" && !session) return appAccessRequiredResponse(res);
     const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    if (session?.user) {
+      for (const account of model.connectedAccounts || []) {
+        if (!instagramLoginRefreshDue(account) || !ownedByUser(account, session.user.id)) continue;
+        try {
+          await refreshInstagramAccount(model, account, session.user);
+        } catch (error) {
+          account.needsReconnect = true;
+          try {
+            await markProviderReconnectNeeded(model, account, "Instagram", error.message, session.user);
+          } catch {
+            account.status = "not connected";
+            account.connectedAt = null;
+            account.lastTokenError = error.message;
+            account.connectionEvidence = `Instagram token repair failed: ${error.message}`;
+          }
+        }
+      }
+    }
     let accounts = realMetaAccounts(model, "instagram")
       .filter(account => !session?.user || ownedByUser(account, session.user.id))
       .map(publicMetaAccount);
