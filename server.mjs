@@ -258,6 +258,7 @@ const tokenRefreshLeadByPlatformMinutes = Object.freeze({
   linkedin: 15,
   x: 15,
   etsy: 15,
+  canva: 15,
   tiktok: 360,
   discord: 1440,
   threads: 1440,
@@ -9382,7 +9383,7 @@ async function discoverWorkerJobs() {
   for (const profile of Array.isArray(scheduledProfiles) ? scheduledProfiles : []) {
     if (!ownerByWorkspace.has(profile.workspace_id)) ownerByWorkspace.set(profile.workspace_id, profile.id);
   }
-  const supportedRefreshPlatforms = new Set(["x", "etsy", "tiktok", "twitch", "discord", "linkedin", "pinterest", "youtube", "threads"]);
+  const supportedRefreshPlatforms = new Set(["x", "etsy", "tiktok", "twitch", "discord", "linkedin", "pinterest", "canva", "youtube", "threads"]);
   const jobs = [];
   const hourKey = now.slice(0, 13).replace(/[-T:]/g, "");
   const dayKey = now.slice(0, 10).replace(/-/g, "");
@@ -9688,7 +9689,8 @@ async function processTokenRefreshWorkerJob(job, registry) {
     threads: refreshThreadsAccount,
     instagram: refreshInstagramAccount,
     linkedin: refreshLinkedInAccount,
-    pinterest: refreshPinterestAccount
+    pinterest: refreshPinterestAccount,
+    canva: refreshCanvaAccount
   };
   const refresher = refreshers[platform];
   if (!refresher) throw new WorkerJobError(`Automatic refresh is not implemented for ${platform}.`, { blocked: true });
@@ -9703,9 +9705,9 @@ async function processTokenRefreshWorkerJob(job, registry) {
   } catch (error) {
     const retryable = /429|rate limit|timeout|temporar|network|fetch failed|\b5\d\d\b/i.test(String(error.message || error));
     if (!retryable) {
-      if (platform === "patreon" || platform === "instagram" || platform === "tiktok" || platform === "youtube" || platform === "twitch" || platform === "linkedin" || platform === "pinterest" || platform === "discord" || platform === "etsy") {
+      if (platform === "patreon" || platform === "instagram" || platform === "tiktok" || platform === "youtube" || platform === "twitch" || platform === "linkedin" || platform === "pinterest" || platform === "discord" || platform === "etsy" || platform === "canva") {
         account.needsReconnect = true;
-        if (platform === "youtube" || platform === "twitch" || platform === "linkedin" || platform === "etsy" || platform === "pinterest") account.refreshError = error.message;
+        if (platform === "youtube" || platform === "twitch" || platform === "linkedin" || platform === "etsy" || platform === "canva" || platform === "pinterest") account.refreshError = error.message;
         if (platform === "discord") account.refreshError = error.message;
       }
       await markProviderReconnectNeeded(model, account, platformDisplayName(platform), error.message, user).catch(() => {});
@@ -13394,31 +13396,159 @@ async function exchangeDiscordCode(code, redirectUri = discordRedirectUri()) {
 
 async function exchangeCanvaCode(code, verifier, redirectUri = canvaRedirectUri()) {
   if (!canvaClientId || !canvaClientSecret) throw new Error("CANVA_CLIENT_ID and CANVA_CLIENT_SECRET are required for token exchange.");
+  if (!verifier) throw new Error("Canva PKCE verifier is missing. Start the connection again.");
+  // Canva Connect public and private apps use the authorization-code grant with
+  // PKCE. Client authentication is HTTP Basic (base64 of client id and client
+  // secret). The verifier stays in this form body and is never placed in a URL.
   const payload = new URLSearchParams({
     grant_type: "authorization_code",
-    code,
+    code: cleanOAuthCode(code),
     code_verifier: verifier,
     redirect_uri: redirectUri
   });
   const response = await fetch("https://api.canva.com/rest/v1/oauth/token", {
     method: "POST",
     headers: {
-      Authorization: `Basic ${Buffer.from(`${canvaClientId}:${canvaClientSecret}`).toString("base64")}`,
+      Accept: "application/json",
+      Authorization: canvaBasicAuthorization(),
       "Content-Type": "application/x-www-form-urlencoded"
     },
     body: payload.toString()
   });
-  const token = await response.json().catch(() => ({}));
-  if (!response.ok || token.error) throw new Error(token.error_description || token.message || token.error || `Canva token exchange ${response.status}`);
-  const user = await canvaApi("/users/me/profile", {}, token.access_token).catch(() => null);
+  const token = await readCanvaJson(response);
+  if (canvaResponseRejected(token, response)) {
+    throw new Error(canvaProviderMessage(token, response.status, token ? `Canva token exchange ${response.status}` : "Canva token exchange returned an unusable response."));
+  }
+  if (typeof token.access_token !== "string" || !token.access_token.trim()) {
+    throw new Error("Canva token exchange returned no access token.");
+  }
+  const expiresAt = canvaAccessTokenExpiresAt(token.expires_in);
+  if (!expiresAt) throw new Error("Canva token exchange returned an unusable expiry.");
+  const accessToken = token.access_token.trim();
+  const user = await canvaUserIdentity(accessToken);
+  if (!user?.userId) throw new Error("Canva did not return a provider account id.");
   return {
-    accessToken: token.access_token,
-    refreshToken: token.refresh_token || "",
-    tokenType: token.token_type || "Bearer",
-    expiresIn: token.expires_in || null,
-    scope: token.scope || canvaScopes.join(" "),
+    accessToken,
+    refreshToken: typeof token.refresh_token === "string" ? token.refresh_token.trim() : "",
+    tokenType: typeof token.token_type === "string" && token.token_type.trim() ? token.token_type.trim() : "Bearer",
+    expiresIn: Math.round(Number(token.expires_in)),
+    expiresAt,
+    scope: canvaGrantedScopes(token.scope, canvaScopes).join(" "),
     user
   };
+}
+
+function canvaJsonObject(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+async function readCanvaJson(response) {
+  let responseText = "";
+  try {
+    responseText = await response.text();
+  } catch {
+    responseText = "";
+  }
+  if (!String(responseText || "").trim()) return null;
+  try {
+    return canvaJsonObject(JSON.parse(responseText));
+  } catch {
+    return null;
+  }
+}
+
+function canvaProviderMessage(body, status, fallback = "") {
+  const source = canvaJsonObject(body) || {};
+  const nested = canvaJsonObject(source.error);
+  const message = [
+    typeof source.error_description === "string" ? source.error_description : "",
+    typeof source.message === "string" ? source.message : "",
+    typeof nested?.message === "string" ? nested.message : "",
+    typeof source.error === "string" ? source.error : "",
+    fallback,
+    `Canva API ${status}`
+  ].find(item => String(item || "").trim());
+  return String(message || `Canva API ${status}`).replace(/\s+/g, " ").trim().slice(0, 300);
+}
+
+function canvaResponseRejected(body, response) {
+  if (!response?.ok || !canvaJsonObject(body)) return true;
+  if (typeof body.error === "string" && body.error.trim()) return true;
+  if (body.error && typeof body.error === "object") return true;
+  return false;
+}
+
+function canvaBasicAuthorization() {
+  return `Basic ${Buffer.from(`${canvaClientId}:${canvaClientSecret}`).toString("base64")}`;
+}
+
+function canvaAccessTokenExpiresAt(expiresIn, now = Date.now()) {
+  const seconds = Number(expiresIn);
+  // Canva documents expires_in in seconds. Access tokens currently last about
+  // four hours (14400), and Canva says that lifetime can change. Reject missing,
+  // non-positive, and values past 24 hours so a millisecond field cannot be
+  // stored as a multi-day session.
+  const maxSeconds = 24 * 60 * 60;
+  if (!Number.isFinite(seconds) || seconds <= 0 || seconds > maxSeconds) return "";
+  return new Date(now + Math.round(seconds) * 1000).toISOString();
+}
+
+function canvaGrantedScopes(scope, fallback = []) {
+  const values = Array.isArray(scope) ? scope : String(scope || "").split(/[\s,]+/);
+  const granted = values.map(item => String(item || "").trim()).filter(Boolean);
+  if (granted.length) return granted;
+  return Array.isArray(fallback) ? [...fallback] : String(fallback || "").split(/[\s,]+/).filter(Boolean);
+}
+
+function canvaTokenRefreshSkewMs() {
+  const leadMinutes = Math.min(tokenRefreshLeadMinutes, tokenRefreshLeadByPlatformMinutes.canva || 15);
+  return leadMinutes * 60 * 1000;
+}
+
+function canvaUserId(value = "") {
+  const id = String(value || "").trim();
+  if (!/^[A-Za-z0-9_-]{2,128}$/.test(id)) return "";
+  if (/^(?:acct|account|placeholder)(?:-|$)/i.test(id)) return "";
+  return id;
+}
+
+async function canvaAuthorizedJson(pathname, accessToken) {
+  const response = await fetch(`https://api.canva.com/rest/v1${pathname}`, {
+    headers: {
+      Accept: "application/json",
+      Authorization: `Bearer ${accessToken}`
+    }
+  });
+  const body = await readCanvaJson(response);
+  if (canvaResponseRejected(body, response)) {
+    throw new Error(canvaProviderMessage(body, response.status, body ? `Canva API ${response.status}` : "Canva API returned an unusable response."));
+  }
+  return body;
+}
+
+async function canvaUserIdentity(accessToken) {
+  const userBody = await canvaAuthorizedJson("/users/me", accessToken);
+  const profileBody = await canvaAuthorizedJson("/users/me/profile", accessToken).catch(() => null);
+  const teamUser = canvaJsonObject(userBody?.team_user) || {};
+  const profile = canvaJsonObject(profileBody?.profile) || canvaJsonObject(userBody?.profile) || {};
+  const userId = canvaUserId(teamUser.user_id || teamUser.id || profile.user_id || userBody?.user_id || userBody?.id || "");
+  if (!userId) return null;
+  const displayName = String(profile.display_name || teamUser.display_name || "").trim();
+  return {
+    userId,
+    displayName,
+    profile: profileBody || userBody
+  };
+}
+
+async function canvaRefreshPersistenceFailed() {
+  const marker = String(process.env.CANVA_OAUTH_TEST_SAVE_FAILURE || "").trim();
+  if (!marker) return false;
+  try {
+    return (await readFile(marker, "utf8")).trim() === "1";
+  } catch {
+    return false;
+  }
 }
 
 function normalizedGoogleScopes(rawScopes = "", fallbackScopes = []) {
@@ -13854,6 +13984,14 @@ function refreshTokenForPatreonAccount(account) {
 }
 
 function refreshTokenForEtsyAccount(account) {
+  return decryptedToken(account?.refreshCredential || account?.refreshToken);
+}
+
+function tokenForCanvaAccount(account) {
+  return decryptedToken(account?.credential || account?.token);
+}
+
+function refreshTokenForCanvaAccount(account) {
   return decryptedToken(account?.refreshCredential || account?.refreshToken);
 }
 
@@ -14944,6 +15082,111 @@ async function refreshYouTubeAccount(model, account, user = null) {
   return account;
 }
 
+async function noteCanvaRefreshFailure(model, account, error, user = null) {
+  if (!account) return;
+  const message = error?.message || "Canva token refresh failed.";
+  account.needsReconnect = true;
+  account.refreshError = message;
+  try {
+    await markProviderReconnectNeeded(model, account, "Canva", message, user);
+  } catch {
+    account.status = "not connected";
+    account.connectedAt = null;
+    account.lastTokenError = message;
+    account.connectionEvidence = `Canva token repair failed: ${message}`;
+  }
+}
+
+function restoreCanvaAccountSnapshot(account, previous) {
+  account.credential = previous.credential;
+  account.credentialUpdatedAt = previous.credentialUpdatedAt;
+  account.refreshCredential = previous.refreshCredential;
+  account.tokenType = previous.tokenType;
+  account.tokenExpiresAt = previous.tokenExpiresAt;
+  account.scopes = previous.scopes;
+  account.status = previous.status;
+  account.connectedAt = previous.connectedAt;
+  account.connectionEvidence = previous.connectionEvidence;
+  if (previous.needsReconnect) account.needsReconnect = previous.needsReconnect;
+  else delete account.needsReconnect;
+  if (previous.lastTokenError) account.lastTokenError = previous.lastTokenError;
+  else delete account.lastTokenError;
+  if (previous.refreshError) account.refreshError = previous.refreshError;
+  else delete account.refreshError;
+  if (previous.tokenValid === false) account.tokenValid = false;
+  else delete account.tokenValid;
+}
+
+async function refreshCanvaAccount(model, account, user = null) {
+  if (!account) throw new Error("No Canva account is stored.");
+  const refreshToken = refreshTokenForCanvaAccount(account);
+  if (!refreshToken) throw new Error("Canva refresh token is missing. Reconnect Canva OAuth.");
+  if (!canvaClientId || !canvaClientSecret) throw new Error("CANVA_CLIENT_ID and CANVA_CLIENT_SECRET are not configured.");
+  // Canva refresh tokens are single-use. Save the new refresh_token when the
+  // response includes one. When it is omitted, keep the stored refresh credential.
+  const payload = new URLSearchParams({
+    grant_type: "refresh_token",
+    refresh_token: refreshToken
+  });
+  const response = await fetch("https://api.canva.com/rest/v1/oauth/token", {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      Authorization: canvaBasicAuthorization(),
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
+    body: payload.toString()
+  });
+  const token = await readCanvaJson(response);
+  if (canvaResponseRejected(token, response)) {
+    throw new Error(canvaProviderMessage(token, response.status, token ? `Canva token refresh ${response.status}` : "Canva token refresh returned an unusable response."));
+  }
+  if (typeof token.access_token !== "string" || !token.access_token.trim()) {
+    throw new Error("Canva token refresh returned no access token.");
+  }
+  const expiresAt = canvaAccessTokenExpiresAt(token.expires_in);
+  if (!expiresAt) throw new Error("Canva token refresh returned an unusable expiry.");
+  const storedAccess = encryptedToken(token.access_token.trim());
+  if (!storedAccess) throw new Error("Canva token refresh could not be stored.");
+  const nextRefresh = typeof token.refresh_token === "string" ? token.refresh_token.trim() : "";
+  const storedRefresh = nextRefresh ? encryptedToken(nextRefresh) : null;
+  if (nextRefresh && !storedRefresh) throw new Error("Canva token refresh could not store the new refresh token.");
+  const previous = {
+    credential: account.credential,
+    credentialUpdatedAt: account.credentialUpdatedAt,
+    refreshCredential: account.refreshCredential,
+    tokenType: account.tokenType,
+    tokenExpiresAt: account.tokenExpiresAt,
+    scopes: account.scopes,
+    status: account.status,
+    connectedAt: account.connectedAt,
+    connectionEvidence: account.connectionEvidence,
+    needsReconnect: account.needsReconnect,
+    lastTokenError: account.lastTokenError,
+    refreshError: account.refreshError,
+    tokenValid: account.tokenValid
+  };
+  const updatedAt = new Date().toISOString();
+  account.credential = storedAccess;
+  account.credentialUpdatedAt = updatedAt;
+  if (storedRefresh) account.refreshCredential = storedRefresh;
+  account.tokenType = typeof token.token_type === "string" && token.token_type.trim() ? token.token_type.trim() : account.tokenType || "Bearer";
+  account.tokenExpiresAt = expiresAt;
+  account.scopes = canvaGrantedScopes(token.scope, account.scopes || canvaScopes);
+  account.status = "connected";
+  account.connectedAt = account.connectedAt || updatedAt;
+  account.connectionEvidence = "Canva access token refreshed server-side.";
+  clearProviderTokenErrors(account);
+  try {
+    if (await canvaRefreshPersistenceFailed()) throw new Error("Canva token refresh could not be saved.");
+    await saveModelForUser(model, user);
+  } catch (error) {
+    restoreCanvaAccountSnapshot(account, previous);
+    throw error;
+  }
+  return account;
+}
+
 async function usableXAccount(model, options = {}) {
   const account = usableProviderAccount(model, "x", { user: options.user || null });
   if (!account) return null;
@@ -14983,6 +15226,21 @@ async function usableEtsyAccount(model, options = {}) {
       return await refreshEtsyAccount(model, account, options.user || null);
     } catch (error) {
       await noteEtsyRefreshFailure(model, account, error, options.user || null);
+      return account;
+    }
+  }
+  return account;
+}
+
+async function usableCanvaAccount(model, options = {}) {
+  const account = usableProviderAccount(model, "canva", { user: options.user || null });
+  if (!account) return null;
+  if (tokenExpiresSoon(account.tokenExpiresAt, canvaTokenRefreshSkewMs()) || !tokenForCanvaAccount(account)) {
+    if (!options.refresh) return account;
+    try {
+      return await refreshCanvaAccount(model, account, options.user || null);
+    } catch (error) {
+      await noteCanvaRefreshFailure(model, account, error, options.user || null);
       return account;
     }
   }
@@ -19097,7 +19355,7 @@ function pinterestRedirectUri() {
 }
 
 function canvaRedirectUri() {
-  return `${canvaPublicAppUrl}/api/oauth/canva/callback`;
+  return `${configuredPublicBaseUrl(canvaPublicAppUrl)}/api/oauth/canva/callback`;
 }
 
 function youtubeRedirectUri() {
@@ -19689,7 +19947,29 @@ function discordUserInstallUrl() {
   return `https://discord.com/oauth2/authorize?${params.toString()}`;
 }
 
+function canvaMissingCredentialEnv() {
+  const missing = [];
+  if (!canvaClientId) missing.push("CANVA_CLIENT_ID");
+  if (!canvaClientSecret) missing.push("CANVA_CLIENT_SECRET");
+  return missing;
+}
+
+function canvaOAuthSetupPage() {
+  const safeRedirect = escapeHtml(canvaRedirectUri());
+  const safeScopes = escapeHtml(canvaScopes.join(" "));
+  const missing = canvaMissingCredentialEnv().map(name => `<code>${escapeHtml(name)}</code>`).join(" and ");
+  return `<h1>Canva Connect credentials needed</h1><p>Configure ${missing} before OAuth can start. Social Cues does not call Canva while the client id or client secret is missing.</p><p>Use this redirect URI in Canva Developer Portal &gt; Your integrations:</p><p><code>${safeRedirect}</code></p><p>Requested scopes: <code>${safeScopes}</code></p><p><a href="/app">Back to Social Cues</a></p>`;
+}
+
 function canvaOAuthUrl(state = "", challenge = "") {
+  // Canva Connect public and private apps use authorization-code with PKCE S256.
+  // The code verifier stays on the server-side OAuth state record. state is an
+  // opaque nonce and never embeds the verifier. The client secret is sent only
+  // as HTTP Basic auth on the token endpoint.
+  if (!canvaClientId || !canvaClientSecret) {
+    throw new Error(`${canvaMissingCredentialEnv().join(" and ")} must be configured before Canva OAuth can start.`);
+  }
+  if (!challenge) throw new Error("Canva PKCE code challenge is missing.");
   const params = new URLSearchParams({
     response_type: "code",
     client_id: canvaClientId,
@@ -21890,12 +22170,25 @@ async function route(req, res) {
     const sharedModel = await getModel();
     const session = await sessionFromRequest(sharedModel, req);
     const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
-    const account = session?.user ? await repairedProviderAccount(model, "canva", session.user) : null;
+    let account = null;
+    let refreshError = null;
+    if (session?.user) {
+      try {
+        account = await usableCanvaAccount(model, { refresh: true, user: session.user });
+      } catch (error) {
+        refreshError = error.message;
+        account = usableProviderAccount(model, "canva", { user: session.user });
+      }
+    }
+    refreshError = refreshError || account?.refreshError || null;
+    const connectionState = providerAccountConnectionState(account);
     return json(res, 200, {
       ok: true,
       configured: Boolean(canvaClientId && canvaClientSecret),
-      connected: Boolean(account),
+      connected: connectionState.connected,
       account: account ? publicAccount(account) : null,
+      connectionState,
+      refreshError,
       appShellCreated: Boolean(canvaAppId),
       appId: canvaAppId || null,
       clientIdPresent: Boolean(canvaClientId),
@@ -22902,10 +23195,24 @@ async function route(req, res) {
       }, { opaque: true });
       authUrl = twitchOAuthUrl(state);
     } else if (provider === "canva") {
+      if (!session?.user) return json(res, 401, { ok: false, error: "Sign in before connecting Canva." });
       if (!secureCanvaOAuthReady()) return json(res, 409, { ok: false, error: canvaSecurityWarning() });
-      if (!canvaClientId) return json(res, 409, { ok: false, error: "CANVA_CLIENT_ID is not configured." });
+      if (!canvaClientId || !canvaClientSecret) {
+        return json(res, 409, {
+          ok: false,
+          error: `${canvaMissingCredentialEnv().join(" and ")} must be configured before Canva OAuth can start.`,
+          missingEnv: canvaMissingCredentialEnv(),
+          acceptedEnv: envAcceptedMap(["CANVA_CLIENT_ID", "CANVA_CLIENT_SECRET"]),
+          redirectUri: canvaRedirectUri()
+        });
+      }
       const verifier = codeVerifier();
-      state = createOAuthState(model, "canva", "canva", { ...oauthOwnerFields(session), codeVerifier: verifier });
+      state = createOAuthState(model, "canva", "canva", {
+        ...oauthOwnerFields(session),
+        codeVerifier: verifier,
+        redirectUri: canvaRedirectUri(),
+        requestedScopes: canvaScopes
+      }, { opaque: true });
       authUrl = canvaOAuthUrl(state, codeChallenge(verifier));
     } else if (provider === "youtube") {
       if (!session?.user) return json(res, 401, { ok: false, error: "Sign in before connecting YouTube or Google Business Profile." });
@@ -24090,17 +24397,21 @@ async function route(req, res) {
   }
 
   if (url.pathname === "/api/oauth/canva/start" && req.method === "GET") {
-    if (!secureCanvaOAuthReady()) {
-      return html(res, 200, `<h1>Canva callback URL needed</h1><p>${canvaSecurityWarning()}</p><p>Current Canva callback:</p><p><code>${canvaRedirectUri()}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
-    if (!canvaClientId) {
-      return html(res, 200, `<h1>Canva client id needed</h1><p>Create a Canva Connect integration, then add <code>CANVA_CLIENT_ID</code> and <code>CANVA_CLIENT_SECRET</code> to Vercel environment variables.</p><p>Use this redirect URI in Canva Developer Portal:</p><p><code>${canvaRedirectUri()}</code></p><p>Requested scopes: <code>${canvaScopes.join(" ")}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
     const model = await getModel();
     const session = await oauthStartSession(model, req);
-    if (runtimeMode === "vercel" && !session) return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then connect Canva from inside the app.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    if (!session?.user) return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then connect Canva from inside the app.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    const safeRedirect = escapeHtml(canvaRedirectUri());
+    if (!secureCanvaOAuthReady()) {
+      return html(res, 200, `<h1>Canva callback URL needed</h1><p>${escapeHtml(canvaSecurityWarning() || "")}</p><p>Current Canva callback:</p><p><code>${safeRedirect}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    if (!canvaClientId || !canvaClientSecret) return html(res, 200, canvaOAuthSetupPage());
     const verifier = codeVerifier();
-    const state = createOAuthState(model, "canva", "canva", { ...oauthOwnerFields(session), codeVerifier: verifier });
+    const state = createOAuthState(model, "canva", "canva", {
+      ...oauthOwnerFields(session),
+      codeVerifier: verifier,
+      redirectUri: canvaRedirectUri(),
+      requestedScopes: canvaScopes
+    }, { opaque: true });
     await saveModel(model);
     res.writeHead(302, { Location: canvaOAuthUrl(state, codeChallenge(verifier)) });
     return res.end();
@@ -24108,20 +24419,27 @@ async function route(req, res) {
 
   if (url.pathname === "/api/oauth/canva/callback" && req.method === "GET") {
     const error = url.searchParams.get("error_description") || url.searchParams.get("error");
-    const code = url.searchParams.get("code");
+    const code = cleanOAuthCode(url.searchParams.get("code") || "");
     const state = url.searchParams.get("state") || "";
-    if (error) {
-      return html(res, 200, `<h1>Canva connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
-    if (!code) {
-      return html(res, 200, `<h1>No Canva code received</h1><p>Canva did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
-    }
     const sharedModel = await getModel();
     const session = await sessionFromRequest(sharedModel, req);
-    const stateCheck = consumeOAuthState(sharedModel, "canva", state, { session });
+    const stateCheck = consumeOAuthState(sharedModel, "canva", state, {
+      session,
+      allowSignedRecovery: false,
+      requireSessionOwner: true
+    });
     if (!stateCheck.ok) {
-      await saveModel(sharedModel);
+      if (!localWorkspacePersistence) await saveModel(sharedModel);
       return html(res, 400, `<h1>Canva OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    // A cancel, a return with no code, or a state with no server-side PKCE verifier
+    // already used the one-time state. Save that before leaving so the same link
+    // cannot be replayed.
+    if (error || !code || !stateCheck.record?.codeVerifier) {
+      await saveModel(sharedModel);
+      if (error) return html(res, 200, `<h1>Canva connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (!code) return html(res, 200, `<h1>No Canva code received</h1><p>Canva did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, `<h1>Canva OAuth state rejected</h1><p>${escapeHtml("Canva PKCE verifier is missing. Start the connection again.")}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
@@ -24133,22 +24451,34 @@ async function route(req, res) {
       model.connectedAccounts.push(account);
     }
     model.integrations = model.integrations || {};
+    let exchangeSucceeded = false;
     try {
-      const token = await exchangeCanvaCode(code, stateCheck.record.codeVerifier || "");
+      const token = await exchangeCanvaCode(code, stateCheck.record.codeVerifier, stateCheck.record.redirectUri || canvaRedirectUri());
+      if (!token.expiresAt) throw new Error("Canva token exchange returned an unusable expiry.");
+      const storedAccess = encryptedToken(token.accessToken);
+      if (!storedAccess) throw new Error("Canva access token could not be stored.");
+      const storedRefresh = token.refreshToken ? encryptedToken(token.refreshToken) : null;
+      if (token.refreshToken && !storedRefresh) throw new Error("Canva refresh token could not be stored.");
+      const displayName = token.user?.displayName || "Canva";
       account.status = "connected";
-      account.handle = token.user?.profile?.display_name || token.user?.display_name || "Canva";
-      account.name = token.user?.profile?.display_name || account.name || "Canva";
+      account.handle = displayName;
+      account.name = displayName || account.name || "Canva";
       account.connectedAt = new Date().toISOString();
       account.oauthProvider = "canva";
       Object.assign(account, ownerPatch);
-      account.providerAccountId = token.user?.profile?.user_id || token.user?.id || null;
-      account.scopes = String(token.scope || "").split(/\s+/).filter(Boolean);
-      account.credential = encryptedToken(token.accessToken);
-      account.refreshCredential = token.refreshToken ? encryptedToken(token.refreshToken) : null;
+      account.providerAccountId = String(token.user?.userId || "");
+      account.scopes = canvaGrantedScopes(token.scope, canvaScopes);
+      account.credential = storedAccess;
+      account.credentialUpdatedAt = account.connectedAt;
+      if (storedRefresh) account.refreshCredential = storedRefresh;
       account.tokenType = token.tokenType;
-      account.tokenExpiresAt = token.expiresIn ? new Date(Date.now() + token.expiresIn * 1000).toISOString() : null;
-      account.profile = token.user || {};
+      account.tokenExpiresAt = token.expiresAt;
+      account.profile = token.user?.profile || {};
+      account.connectionEvidence = `Canva OAuth verified ${account.handle || account.name} as provider account ${account.providerAccountId}.`;
+      clearProviderTokenErrors(account);
+      model.activeProviderAccounts = { ...(model.activeProviderAccounts || {}), canva: account.providerAccountId };
       model.integrations.canva = "Canva connected and token stored";
+      exchangeSucceeded = true;
     } catch (exchangeError) {
       account.status = "not connected";
       account.connectedAt = null;
@@ -24158,9 +24488,26 @@ async function route(req, res) {
       model.integrations.canva = account.connectionEvidence;
     }
     renewOAuthReturnSession(res, sharedModel, model, owner, stateCheck.record, req, session);
-    if (owner && model !== sharedModel) await saveModel(sharedModel);
+    if (localWorkspacePersistence && owner && model !== sharedModel) {
+      model.oauthEvents = cloneJson(sharedModel.oauthEvents || []);
+      model.oauthConsumedStates = cloneJson(sharedModel.oauthConsumedStates || []);
+      model.oauthStates = cloneJson(sharedModel.oauthStates || []);
+    }
+    if (owner && model !== sharedModel && !localWorkspacePersistence) await saveModel(sharedModel);
     await saveModelForUser(model, owner);
-    return html(res, 200, oauthReturnBody("Canva", model.integrations.canva, { provider: "canva" }), "/app");
+    if (exchangeSucceeded && owner) {
+      let persistenceCheck = await confirmPersistedProviderAccount(owner, "canva", account.providerAccountId, sharedModel, account);
+      if (!persistenceCheck.ok) {
+        await mirrorWorkspaceModel(model, owner);
+        persistenceCheck = await confirmPersistedProviderAccount(owner, "canva", account.providerAccountId, sharedModel, account);
+      }
+      if (!persistenceCheck.ok) model.integrations.canva = "Canva authorized; secure token storage still needs attention.";
+    }
+    return html(res, 200, oauthReturnBody("Canva", model.integrations.canva, {
+      provider: "canva",
+      status: exchangeSucceeded ? "connected" : "error",
+      title: exchangeSucceeded ? "Canva connected" : "Canva connection failed"
+    }), "/app");
   }
 
   if (url.pathname === "/api/oauth/youtube/start" && req.method === "GET") {
