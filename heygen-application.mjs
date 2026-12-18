@@ -55,26 +55,25 @@ export function createHeyGenApplication({
     return heyGenReadiness({ configuration, account, durableRepositoryReady });
   }
 
-  async function beginOAuth({ ledger, actorId, workspaceId, scopes = [] } = {}) {
+  async function beginOAuth({ ledger, actorId, workspaceId, scopes = [], state: suppliedState = "", verifier = "", redirectUri = "" } = {}) {
     if (configuration.safeReadiness.state !== "oauth_discovery_required") {
       throw appError(configuration.safeReadiness.state, "HeyGen OAuth remains unavailable until domain approval and client registration are complete.", 503);
     }
     const metadata = await oauthClient.discover();
-    const pkce = createHeyGenPkce();
-    const issued = repository
-      ? stateManager.issueRecord({
-        actorId,
-        workspaceId,
-        verifier: pkce.verifier,
-        metadata
-      })
-      : null;
-    const state = issued?.state || stateManager.issue(ledger, {
+    const callback = String(redirectUri || configuration.safeReadiness.callbackUrl || "");
+    const pkce = verifier
+      ? { verifier: String(verifier), challenge: crypto.createHash("sha256").update(String(verifier)).digest("base64url") }
+      : createHeyGenPkce();
+    const storedMetadata = { ...safeMetadata(metadata), redirectUri: callback };
+    const issueInput = {
       actorId,
       workspaceId,
       verifier: pkce.verifier,
-      metadata
-    });
+      metadata: storedMetadata,
+      state: suppliedState
+    };
+    const issued = repository ? stateManager.issueRecord(issueInput) : null;
+    const state = issued?.state || stateManager.issue(ledger, issueInput);
     if (repository) {
       await repository.issueOAuthState({
         actorId,
@@ -93,10 +92,11 @@ export function createHeyGenApplication({
         clientId: configuration.internal.clientId,
         state,
         codeChallenge: pkce.challenge,
-        scopes
+        scopes,
+        redirectUri: callback
       }),
       state,
-      callbackUrl: configuration.safeReadiness.callbackUrl,
+      callbackUrl: callback || configuration.safeReadiness.callbackUrl,
       metadata: safeMetadata(metadata)
     };
   }

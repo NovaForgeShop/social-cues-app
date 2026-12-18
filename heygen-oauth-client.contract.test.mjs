@@ -118,7 +118,7 @@ test("OAuth discovery rejects origin confusion and unsupported metadata", async 
   await assert.rejects(noPkce.client.discover(), error => error.code === "oauth_pkce_unsupported");
 });
 
-test("signed OAuth state is single-use, expiring, and bound to user plus workspace", () => {
+test("opaque OAuth state is single-use, expiring, and bound to user plus workspace", () => {
   let now = Date.parse("2026-09-13T12:00:00Z");
   const ledger = [];
   const manager = createHeyGenOAuthStateManager({
@@ -139,6 +139,9 @@ test("signed OAuth state is single-use, expiring, and bound to user plus workspa
     tokenEndpointAuthMethods: []
   };
   const state = manager.issue(ledger, { actorId: "user-a", workspaceId: "workspace-a", verifier: "v".repeat(64), metadata });
+  assert.match(state, /^state-[A-Za-z0-9_-]+$/);
+  assert.equal(state.includes("user-a"), false);
+  assert.equal(state.includes("v".repeat(64)), false);
   assert.equal(ledger.length, 1);
   assert.equal(JSON.stringify(ledger).includes("v".repeat(64)), false);
   assert.throws(() => manager.consume(ledger, { state, actorId: "user-b", workspaceId: "workspace-a" }), error => error.code === "oauth_state_owner_mismatch");
@@ -152,6 +155,29 @@ test("signed OAuth state is single-use, expiring, and bound to user plus workspa
   now += 11 * 60 * 1000;
   assert.throws(() => manager.consume(ledger, { state: expiringState, actorId: "user-a", workspaceId: "workspace-a" }), error => error.code === "oauth_state_expired");
   assert.equal(ledger.length, 0);
+});
+
+test("token responses reject empty, HTML, and unbounded expiry without leaking the body", async () => {
+  async function exchange(body, status = 200) {
+    const fetchImpl = async () => new Response(body, { status, headers: { "content-type": typeof body === "string" && body.startsWith("<") ? "text/html" : "application/json" } });
+    const client = createHeyGenOAuthClient({ fetchImpl });
+    return client.exchangeCode({
+      issuer,
+      tokenEndpoint: `${issuer}/oauth/token`,
+      tokenEndpointAuthMethods: []
+    }, { code: "fixture-code", verifier: "v".repeat(64), clientId: "client-r48" });
+  }
+  await assert.rejects(exchange(""), error => error.code === "oauth_token_response_invalid");
+  await assert.rejects(exchange("<html><script>alert(1)</script></html>"), error => error.code === "oauth_token_response_invalid" && !error.message.includes("<script"));
+  await assert.rejects(exchange("not-json"), error => error.code === "oauth_token_response_invalid");
+  for (const expires of [0, -5, 30 * 24 * 60 * 60 + 1, "3600000"]) {
+    await assert.rejects(
+      exchange(JSON.stringify({ access_token: "access", token_type: "Bearer", expires_in: expires })),
+      error => error.code === "oauth_token_expiry_invalid"
+    );
+  }
+  const bounded = await exchange(JSON.stringify({ access_token: "access", refresh_token: "refresh", token_type: "Bearer", expires_in: 3600 }));
+  assert.equal(bounded.expiresIn, 3600);
 });
 
 test("unexpected OAuth failures are sanitized without credential material", () => {
