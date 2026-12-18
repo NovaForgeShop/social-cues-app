@@ -4,16 +4,25 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
-  isWorkerRunRetentionWindow,
+  isRetryableWorkerRunReadError,
+  isWorkerRunRetentionDue,
   maintainWorkerRuns,
   workerRunAbandonedError,
   workerRunAbandonAfterMinutes,
+  workerRunExpiredQuery,
+  workerRunMaintenanceBatchSize,
+  workerRunMaintenanceMaxBatches,
+  workerRunMaintenanceTimeoutMs,
+  workerRunReadAttempts,
   workerRunRetentionDays,
-  workerRunRetentionUtcHour
+  workerRunRetentionIntervalMinutes,
+  workerRunStuckBatchSize,
+  workerRunStuckQuery
 } from "./worker-run-maintenance.mjs";
 
 const server = readFileSync(new URL("./server.mjs", import.meta.url), "utf8");
 const workerSql = readFileSync(new URL("./SUPABASE-DURABLE-WORKERS.sql", import.meta.url), "utf8");
+const maintenanceSql = readFileSync(new URL("./SUPABASE-WORKER-RUNS-MAINTENANCE.sql", import.meta.url), "utf8");
 
 function uuid(n) {
   return `00000000-0000-4000-8000-${n.toString(16).padStart(12, "0")}`;
@@ -23,9 +32,15 @@ function createLedger(rows, hooks = {}) {
   const calls = [];
   const table = rows.map(row => ({ ...row }));
   async function request(pathname, options = {}) {
-    calls.push({ pathname, method: options.method || "GET", body: options.body || "" });
-    if (hooks.fail === (options.method || "GET")) throw new Error("synthetic ledger failure");
     const method = options.method || "GET";
+    calls.push({ pathname, method, body: options.body || "" });
+    if (method === "GET" && hooks.failRead?.times > 0) {
+      hooks.failRead.times -= 1;
+      const error = new Error(hooks.failRead.message || "synthetic read failure");
+      error.name = hooks.failRead.name || "Error";
+      throw error;
+    }
+    if (hooks.fail === method) throw new Error("synthetic ledger failure");
     const params = new URL(pathname, "http://ledger.local").searchParams;
     if (method === "GET") {
       let matched = table.slice();
@@ -74,21 +89,32 @@ function createLedger(rows, hooks = {}) {
 }
 
 const insideWindow = new Date("2026-12-17T04:30:00.000Z");
-const outsideWindow = new Date("2026-12-17T05:00:00.000Z");
+const outsideWindow = new Date("2026-12-17T05:01:00.000Z");
+const outsideOldHourButDue = new Date("2026-12-17T17:10:00.000Z");
 
 function row(id, startedAt, status = "completed", extra = {}) {
   return { id, started_at: startedAt, status, metadata: { discovery: "synthetic" }, ...extra };
 }
 
-test("retention window is one UTC hour and the abandon timeout outlasts the function limit", () => {
+test("retention is throttled through the day and the abandon timeout outlasts the function limit", () => {
   assert.equal(workerRunRetentionDays, 30);
   assert.equal(workerRunAbandonAfterMinutes, 15);
-  assert.equal(workerRunRetentionUtcHour, 4);
-  assert.equal(isWorkerRunRetentionWindow(new Date("2026-12-17T03:59:00.000Z")), false);
-  assert.equal(isWorkerRunRetentionWindow(new Date("2026-12-17T04:00:00.000Z")), true);
-  assert.equal(isWorkerRunRetentionWindow(new Date("2026-12-17T04:59:00.000Z")), true);
-  assert.equal(isWorkerRunRetentionWindow(new Date("2026-12-17T05:00:00.000Z")), false);
+  assert.equal(workerRunRetentionIntervalMinutes, 10);
+  assert.ok(workerRunMaintenanceBatchSize >= 200 && workerRunMaintenanceBatchSize <= 500);
+  assert.equal(workerRunMaintenanceMaxBatches, 1);
+  assert.ok(workerRunStuckBatchSize >= 1 && workerRunStuckBatchSize <= 100);
+  assert.equal(workerRunReadAttempts, 2);
+  assert.ok(workerRunMaintenanceTimeoutMs >= 1_000 && workerRunMaintenanceTimeoutMs <= 15_000);
+  assert.equal(isWorkerRunRetentionDue(new Date("2026-12-17T04:00:00.000Z")), true);
+  assert.equal(isWorkerRunRetentionDue(new Date("2026-12-17T04:30:00.000Z")), true);
+  assert.equal(isWorkerRunRetentionDue(new Date("2026-12-17T04:31:00.000Z")), false);
+  assert.equal(isWorkerRunRetentionDue(new Date("2026-12-17T17:10:00.000Z")), true);
+  assert.equal(isWorkerRunRetentionDue(new Date("2026-12-17T17:11:00.000Z")), false);
   assert.ok(workerRunAbandonAfterMinutes * 60 > 300);
+  assert.equal(isRetryableWorkerRunReadError(Object.assign(new Error("slow"), { name: "TimeoutError" })), true);
+  assert.equal(isRetryableWorkerRunReadError(new Error("Supabase 504: upstream request timeout")), true);
+  assert.equal(isRetryableWorkerRunReadError(new Error("Supabase 500: {\"code\":\"57014\"}")), false);
+  assert.equal(isRetryableWorkerRunReadError(new Error("Supabase 400: bad filter")), false);
 });
 
 test("disabled maintenance makes no ledger request", async () => {
@@ -108,13 +134,14 @@ test("disabled maintenance makes no ledger request", async () => {
 test("a missing ledger is a no-op and does not write", async () => {
   const calls = [];
   const result = await maintainWorkerRuns({
-    now: insideWindow,
+    now: outsideWindow,
     request: async pathname => {
       calls.push(pathname);
       return null;
     }
   });
   assert.equal(result.ready, false);
+  assert.equal(result.ok, false);
   assert.equal(result.reason, "ledger-unavailable");
   assert.equal(calls.length, 1);
   assert.equal(result.abandoned, 0);
@@ -235,15 +262,137 @@ test("a write failure does not throw and stays bounded", async () => {
   assert.equal(ledger.calls.filter(call => call.method === "DELETE").length, 1);
 });
 
-test("authenticated cron is the only caller and it stays behind the worker secret", () => {
+test("authenticated cron is the only caller and maintenance cannot skip the tick", () => {
   assert.equal((server.match(/maintainWorkerRuns\(/g) || []).length, 1);
   const cron = server.slice(server.indexOf('url.pathname === "/api/cron/workers"'), server.indexOf('url.pathname === "/api/workers/status"'));
   const auth = cron.indexOf("workerRequestAuthorized");
   const maintain = cron.indexOf("maintainWorkerRuns(");
-  const tick = cron.indexOf("runDurableWorkerTick(");
-  assert.ok(auth >= 0 && maintain > auth && tick > maintain);
+  const tick = cron.indexOf("await runDurableWorkerTick(");
+  const settled = cron.indexOf("await maintenanceTask");
+  assert.ok(auth >= 0 && maintain > auth && tick > maintain && settled > tick);
   assert.match(cron, /if \(!workerRequestAuthorized\(req\)\)/);
   assert.match(cron, /enabled: supabaseEnabled/);
+  assert.match(cron, /timeoutMs: workerRunMaintenanceTimeoutMs/);
+  assert.match(cron, /event: "worker_run_maintenance_incomplete"/);
+  assert.match(cron, /event: "worker_run_maintenance_failed"/);
+  assert.match(cron, /finally \{/);
+  assert.doesNotMatch(cron.slice(cron.indexOf("try {"), tick), /maintainWorkerRuns\(/);
+  assert.match(server, /AbortSignal\.timeout\(timeout\)/);
+  assert.match(server, /path === "\/worker_runs"/);
+  assert.match(server, /path === "\/rpc\/social_cues_claim_worker_jobs"/);
+  assert.match(server, /workerLedgerRequestTimeoutMs = 30_000/);
   assert.match(workerSql, /status in \('running', 'completed', 'partial', 'failed'\)/);
   assert.doesNotMatch(workerSql, /'abandoned'/);
+});
+
+test("stuck-run reads use the partial-index predicate, a bounded limit, and one retry", async () => {
+  const ledger = createLedger([
+    row(uuid(2), "2026-12-17T04:00:00.000Z", "running")
+  ], { failRead: { times: 1, name: "TimeoutError", message: "Supabase 504: upstream request timeout" } });
+  const result = await maintainWorkerRuns({ request: ledger.request, now: outsideWindow, batchSize: 10, maxBatches: 2 });
+  assert.equal(result.ok, true);
+  assert.equal(result.abandoned, 1);
+  assert.equal(result.deleted, 0);
+  assert.equal(result.retentionDue, false);
+  const stuckReads = ledger.calls.filter(call => call.method === "GET" && call.pathname.includes("status=eq.running"));
+  assert.equal(stuckReads.length, 2);
+  assert.match(stuckReads[0].pathname, /status=eq\.running/);
+  assert.match(stuckReads[0].pathname, /started_at=lt\./);
+  assert.match(stuckReads[0].pathname, /order=started_at\.asc/);
+  assert.match(stuckReads[0].pathname, /limit=10/);
+  assert.equal(ledger.calls.filter(call => call.method === "GET" && !call.pathname.includes("status=eq.running")).length, 0);
+  const limit = Number(new URL(stuckReads[0].pathname, "http://ledger.local").searchParams.get("limit"));
+  assert.ok(limit <= workerRunStuckBatchSize);
+});
+
+test("a non-retryable stuck-run failure is logged as a result and is not retried", async () => {
+  const ledger = createLedger([
+    row(uuid(2), "2026-10-01T00:00:00.000Z", "running")
+  ], { failRead: { times: 4, name: "Error", message: "Supabase 400: rejected filter" } });
+  const result = await maintainWorkerRuns({ request: ledger.request, now: outsideWindow, batchSize: 10 });
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, "abandon-failed");
+  assert.match(result.detail, /Supabase 400/);
+  assert.equal(result.abandoned, 0);
+  assert.equal(result.deleted, 0);
+  assert.equal(ledger.calls.filter(call => call.method === "GET").length, 1);
+  assert.equal(ledger.calls.some(call => call.method === "PATCH" || call.method === "DELETE"), false);
+});
+
+test("retention deletes one bounded batch outside the old hour window and stays non-fatal", async () => {
+  const rows = [row(uuid(1), "2026-12-17T17:09:00.000Z", "completed")];
+  for (let index = 2; index <= 401; index += 1) {
+    rows.push(row(uuid(index), `2026-10-01T00:${String(index % 60).padStart(2, "0")}:00.000Z`, "completed"));
+  }
+  const ledger = createLedger(rows);
+  const due = await maintainWorkerRuns({ request: ledger.request, now: outsideOldHourButDue, batchSize: 300 });
+  assert.equal(due.retentionDue, true);
+  assert.equal(due.deleted, 300);
+  assert.equal(due.batches, 1);
+  assert.equal(ledger.calls.filter(call => call.method === "DELETE").length, 1);
+  const deleted = ledger.calls.find(call => call.method === "DELETE");
+  const count = deleted.pathname.slice(deleted.pathname.indexOf("(") + 1, -1).split(",").filter(Boolean).length;
+  assert.equal(count, 300);
+  assert.ok(ledger.table.some(item => item.id === uuid(1)));
+  assert.equal(ledger.table.length, 101);
+
+  const skippedClock = new Date("2026-12-17T17:11:00.000Z");
+  const before = ledger.calls.length;
+  const skipped = await maintainWorkerRuns({ request: ledger.request, now: skippedClock, batchSize: 300 });
+  assert.equal(skipped.retentionDue, false);
+  assert.equal(skipped.deleted, 0);
+  assert.equal(skipped.reason, "retention-not-due");
+  const added = ledger.calls.slice(before);
+  assert.equal(added.some(call => call.method === "DELETE"), false);
+  assert.equal(added.some(call => call.method === "GET" && !call.pathname.includes("status=eq.running")), false);
+
+  const failing = createLedger([
+    row(uuid(1), "2026-12-17T17:09:00.000Z", "completed"),
+    row(uuid(2), "2026-10-02T00:00:00.000Z", "completed")
+  ], { fail: "DELETE" });
+  const failed = await maintainWorkerRuns({ request: failing.request, now: outsideOldHourButDue, batchSize: 200 });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.reason, "retention-failed");
+  assert.equal(failed.deleted, 0);
+  assert.equal(failing.table.length, 2);
+  assert.equal(failing.calls.filter(call => call.method === "DELETE").length, 1);
+});
+
+test("a stuck-run failure does not throw or skip a due retention batch", async () => {
+  const ledger = createLedger([
+    row(uuid(1), "2026-12-17T04:29:00.000Z", "completed"),
+    row(uuid(2), "2026-10-01T00:00:00.000Z", "completed")
+  ], { failRead: { times: 1, name: "Error", message: "Supabase 500: canceling statement due to statement timeout" } });
+  const result = await maintainWorkerRuns({ request: ledger.request, now: insideWindow, batchSize: 10, readAttempts: 1 });
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, "abandon-failed");
+  assert.equal(result.deleted, 1);
+  assert.equal(ledger.table.some(item => item.id === uuid(1)), true);
+  assert.equal(ledger.table.some(item => item.id === uuid(2)), false);
+});
+
+test("migration indexes match the stuck-run and retention predicates", () => {
+  const executable = maintenanceSql
+    .split("\n")
+    .filter(line => !line.trim().startsWith("--"))
+    .join("\n");
+  assert.match(executable, /create index if not exists worker_runs_running_started_idx\s+on public\.worker_runs \(started_at\)\s+where status = 'running'/i);
+  assert.match(executable, /create index if not exists worker_runs_started_idx\s+on public\.worker_runs \(started_at desc\)/i);
+  assert.doesNotMatch(executable, /concurrently/i);
+  assert.match(maintenanceSql, /create index concurrently if not exists worker_runs_running_started_idx/i);
+  assert.match(maintenanceSql, /create index concurrently if not exists worker_runs_started_idx/i);
+  assert.match(maintenanceSql, /cannot run inside a transaction/i);
+  assert.match(workerSql, /create index if not exists worker_runs_running_started_idx/);
+  assert.match(workerSql, /where status = 'running'/);
+  const stuck = workerRunStuckQuery({ abandonBefore: "2026-12-17T04:00:00.000Z", limit: 50 });
+  assert.match(stuck, /\/worker_runs\?/);
+  assert.match(stuck, /status=eq\.running/);
+  assert.match(stuck, /started_at=lt\.2026-12-17T04%3A00%3A00\.000Z/);
+  assert.match(stuck, /order=started_at\.asc/);
+  assert.match(stuck, /limit=50$/);
+  const expired = workerRunExpiredQuery({ retainBefore: "2026-11-17T04:00:00.000Z", limit: 300 });
+  assert.match(expired, /started_at=lt\.2026-11-17T04%3A00%3A00\.000Z/);
+  assert.match(expired, /order=started_at\.asc/);
+  assert.match(expired, /limit=300$/);
+  assert.doesNotMatch(expired, /status=/);
 });
