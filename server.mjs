@@ -260,6 +260,7 @@ const tokenRefreshLeadByPlatformMinutes = Object.freeze({
   x: 15,
   etsy: 15,
   canva: 15,
+  heygen: 15,
   tiktok: 360,
   discord: 1440,
   threads: 1440,
@@ -334,6 +335,7 @@ const linkedInCommunityTier = process.env.LINKEDIN_COMMUNITY_MANAGEMENT_TIER || 
 const linkedInCommunityProductGranted = /^(development|standard|approved|granted)$/i.test(linkedInCommunityTier);
 const linkedInOidcProductGranted = /^(1|true|yes|approved|granted|standard)$/i.test(process.env.LINKEDIN_OIDC_PRODUCT_GRANTED || "");
 const patreonPublicAppUrl = (process.env.PATREON_PUBLIC_APP_URL || publicAppUrl).trim().replace(/\/$/, "");
+const heygenPublicAppUrl = (process.env.HEYGEN_PUBLIC_APP_URL || publicAppUrl).trim().replace(/\/$/, "");
 const patreonClientId = envValue("PATREON_CLIENT_ID").trim();
 const patreonClientSecret = envValue("PATREON_CLIENT_SECRET").trim();
 const patreonWebhookSecret = process.env.PATREON_WEBHOOK_SECRET || "";
@@ -1325,7 +1327,7 @@ function providerSetupFields() {
       id === "elevenlabs" ? { label: "Minimum key access", value: "Text to Speech: Access; Voices: Read. Set a credit quota before connecting." } : null,
       id === "heygen" ? { label: "Remote MCP resource", value: heygenConfiguration.safeReadiness.endpoint || "https://mcp.heygen.com/mcp/v1/" } : null,
       id === "heygen" ? { label: "Domain approval", value: "Register socialcuesapp.com for HeyGen Remote MCP OAuth before enabling account connection." } : null,
-      id === "heygen" ? { label: "OAuth callback URL", value: heygenConfiguration.safeReadiness.callbackUrl } : null,
+      id === "heygen" ? { label: "OAuth callback URL", value: heygenRedirectUri() } : null,
       id === "heygen" ? { label: "Customer billing boundary", value: "Each customer uses their own HeyGen account, plan, and credits. Social Cues does not collect HeyGen API keys or resell credits." } : null,
       id === "etsy" ? { label: "Existing app", value: "Etsy portal shows personal app social-cues with Personal Access, callback editor, commercial-access request, webhook portal, and 5 QPS / 5K QPD limit." } : null,
       id === "etsy" ? { label: "Callback URL", value: callbackUrl } : null,
@@ -9404,7 +9406,7 @@ async function discoverWorkerJobs() {
   for (const profile of Array.isArray(scheduledProfiles) ? scheduledProfiles : []) {
     if (!ownerByWorkspace.has(profile.workspace_id)) ownerByWorkspace.set(profile.workspace_id, profile.id);
   }
-  const supportedRefreshPlatforms = new Set(["x", "etsy", "tiktok", "twitch", "discord", "linkedin", "pinterest", "canva", "youtube", "threads"]);
+  const supportedRefreshPlatforms = new Set(["x", "etsy", "tiktok", "twitch", "discord", "linkedin", "pinterest", "canva", "heygen", "youtube", "threads"]);
   const jobs = [];
   const hourKey = now.slice(0, 13).replace(/[-T:]/g, "");
   const dayKey = now.slice(0, 10).replace(/-/g, "");
@@ -9711,7 +9713,8 @@ async function processTokenRefreshWorkerJob(job, registry) {
     instagram: refreshInstagramAccount,
     linkedin: refreshLinkedInAccount,
     pinterest: refreshPinterestAccount,
-    canva: refreshCanvaAccount
+    canva: refreshCanvaAccount,
+    heygen: refreshHeyGenAccount
   };
   const refresher = refreshers[platform];
   if (!refresher) throw new WorkerJobError(`Automatic refresh is not implemented for ${platform}.`, { blocked: true });
@@ -9726,10 +9729,11 @@ async function processTokenRefreshWorkerJob(job, registry) {
   } catch (error) {
     const retryable = /429|rate limit|timeout|temporar|network|fetch failed|\b5\d\d\b/i.test(String(error.message || error));
     if (!retryable) {
-      if (platform === "patreon" || platform === "instagram" || platform === "tiktok" || platform === "youtube" || platform === "twitch" || platform === "linkedin" || platform === "pinterest" || platform === "discord" || platform === "etsy" || platform === "canva") {
+      if (platform === "patreon" || platform === "instagram" || platform === "tiktok" || platform === "youtube" || platform === "twitch" || platform === "linkedin" || platform === "pinterest" || platform === "discord" || platform === "etsy" || platform === "canva" || platform === "heygen") {
         account.needsReconnect = true;
         if (platform === "youtube" || platform === "twitch" || platform === "linkedin" || platform === "etsy" || platform === "canva" || platform === "pinterest") account.refreshError = error.message;
         if (platform === "discord") account.refreshError = error.message;
+        if (platform === "heygen") account.refreshError = error.message;
       }
       await markProviderReconnectNeeded(model, account, platformDisplayName(platform), error.message, user).catch(() => {});
       if (isUuid(job.payload?.connectedAccountId)) {
@@ -10719,6 +10723,182 @@ function publicHeygenFailure(error) {
 function heygenJsonFailure(res, error) {
   const failure = publicHeygenFailure(error);
   return json(res, failure.status, { ok: false, code: failure.code, error: failure.error });
+}
+
+function copyOAuthRegistry(target, source) {
+  if (!target || !source || target === source) return target;
+  target.oauthStates = cloneJson(source.oauthStates || []);
+  target.oauthConsumedStates = cloneJson(source.oauthConsumedStates || []);
+  target.oauthEvents = cloneJson(source.oauthEvents || []);
+  return target;
+}
+
+async function issueHeyGenOAuth(context, persistence) {
+  const sharedModel = context.sharedModel || context.model;
+  const verifier = codeVerifier();
+  const redirectUri = heygenRedirectUri();
+  const state = createOAuthState(sharedModel, "heygen", "heygen", {
+    ...oauthOwnerFields(context.session),
+    codeVerifier: verifier,
+    redirectUri
+  }, { opaque: true });
+  if (!persistence.repository) {
+    sharedModel.heygenOAuthStates = Array.isArray(sharedModel.heygenOAuthStates) ? sharedModel.heygenOAuthStates : [];
+  }
+  const application = heygenApplicationFor({
+    repository: persistence.repository,
+    persistStateLedger: async () => {
+      await saveModel(sharedModel);
+    }
+  });
+  const started = await application.beginOAuth({
+    ledger: persistence.repository ? undefined : sharedModel.heygenOAuthStates,
+    actorId: context.actorId,
+    workspaceId: context.workspaceId,
+    state,
+    verifier,
+    redirectUri
+  });
+  await saveModel(sharedModel);
+  return started;
+}
+
+function heygenTokenRefreshSkewMs() {
+  const leadMinutes = Math.min(tokenRefreshLeadMinutes, tokenRefreshLeadByPlatformMinutes.heygen || 15);
+  return leadMinutes * 60 * 1000;
+}
+
+async function heygenRefreshPersistenceFailed() {
+  const marker = String(process.env.HEYGEN_OAUTH_TEST_SAVE_FAILURE || "").trim();
+  if (!marker) return false;
+  try {
+    return (await readFile(marker, "utf8")).trim() === "1";
+  } catch {
+    return false;
+  }
+}
+
+function restoreHeyGenAccountSnapshot(account, previous) {
+  account.credential = previous.credential;
+  account.credentialUpdatedAt = previous.credentialUpdatedAt;
+  account.refreshCredential = previous.refreshCredential;
+  account.tokenType = previous.tokenType;
+  account.tokenExpiresAt = previous.tokenExpiresAt;
+  account.scopes = previous.scopes;
+  account.status = previous.status;
+  account.connectedAt = previous.connectedAt;
+  account.connectionEvidence = previous.connectionEvidence;
+  account.profile = previous.profile;
+  account.handle = previous.handle;
+  account.name = previous.name;
+  account.providerAccountId = previous.providerAccountId;
+  if (previous.needsReconnect) account.needsReconnect = previous.needsReconnect;
+  else delete account.needsReconnect;
+  if (previous.lastTokenError) account.lastTokenError = previous.lastTokenError;
+  else delete account.lastTokenError;
+  if (previous.refreshError) account.refreshError = previous.refreshError;
+  else delete account.refreshError;
+  if (previous.tokenValid === false) account.tokenValid = false;
+  else delete account.tokenValid;
+}
+
+async function noteHeyGenRefreshFailure(model, account, error, user = null) {
+  if (!account) return;
+  const message = error?.message || "HeyGen token refresh failed.";
+  account.needsReconnect = true;
+  account.refreshError = message;
+  try {
+    await markProviderReconnectNeeded(model, account, "HeyGen", message, user);
+  } catch {
+    account.status = "not connected";
+    account.connectedAt = null;
+    account.lastTokenError = message;
+    account.connectionEvidence = `HeyGen token repair failed: ${message}`;
+  }
+}
+
+async function refreshHeyGenAccount(model, account, user = null) {
+  if (!account) throw new Error("No HeyGen account is stored.");
+  const metadata = account.profile?.oauthMetadata;
+  if (!metadata?.tokenEndpoint || !metadata?.issuer) throw new Error("HeyGen OAuth metadata is missing. Reconnect HeyGen.");
+  const refreshToken = decryptedToken(account.refreshCredential);
+  if (!refreshToken) throw new Error("HeyGen refresh token is missing. Reconnect HeyGen.");
+  // HeyGen may rotate refresh tokens. Store a returned refresh_token. When the
+  // response omits one, keep the refresh token already saved for this account.
+  let token;
+  try {
+    token = await heygenOAuthClient.refresh(metadata, {
+      refreshToken,
+      clientId: heygenConfiguration.internal.clientId,
+      clientSecret: heygenConfiguration.internal.clientSecret
+    });
+  } catch (error) {
+    const failure = publicHeygenFailure(error);
+    throw new Error(failure.error || "HeyGen token refresh returned an unusable response.");
+  }
+  if (!token?.accessToken) throw new Error("HeyGen token refresh returned no access token.");
+  if (!token.expiresIn) throw new Error("HeyGen token refresh returned an unusable expiry.");
+  const expiresAt = new Date(Date.now() + Number(token.expiresIn) * 1000).toISOString();
+  if (!Number.isFinite(Date.parse(expiresAt))) throw new Error("HeyGen token refresh returned an unusable expiry.");
+  const storedAccess = encryptedToken(token.accessToken);
+  if (!storedAccess) throw new Error("HeyGen token refresh could not be stored.");
+  const nextRefresh = token.refreshToken ? String(token.refreshToken) : "";
+  const storedRefresh = nextRefresh ? encryptedToken(nextRefresh) : null;
+  if (nextRefresh && !storedRefresh) throw new Error("HeyGen token refresh could not store the new refresh token.");
+  const previous = {
+    credential: account.credential,
+    credentialUpdatedAt: account.credentialUpdatedAt,
+    refreshCredential: account.refreshCredential,
+    tokenType: account.tokenType,
+    tokenExpiresAt: account.tokenExpiresAt,
+    scopes: account.scopes,
+    status: account.status,
+    connectedAt: account.connectedAt,
+    connectionEvidence: account.connectionEvidence,
+    profile: account.profile,
+    handle: account.handle,
+    name: account.name,
+    providerAccountId: account.providerAccountId,
+    needsReconnect: account.needsReconnect,
+    lastTokenError: account.lastTokenError,
+    refreshError: account.refreshError,
+    tokenValid: account.tokenValid
+  };
+  account.credential = storedAccess;
+  account.credentialUpdatedAt = new Date().toISOString();
+  if (storedRefresh) account.refreshCredential = storedRefresh;
+  account.tokenType = token.tokenType || account.tokenType || "Bearer";
+  account.tokenExpiresAt = expiresAt;
+  account.scopes = String(token.scope || account.scopes?.join?.(" ") || "").split(/\s+/).filter(Boolean);
+  account.status = "connected";
+  account.connectedAt = account.connectedAt || account.credentialUpdatedAt;
+  account.connectionEvidence = "HeyGen access token refreshed server-side.";
+  clearProviderTokenErrors(account);
+  try {
+    if (await heygenRefreshPersistenceFailed()) throw new Error("HeyGen token refresh could not be saved.");
+    await saveModelForUser(model, user);
+  } catch (error) {
+    restoreHeyGenAccountSnapshot(account, previous);
+    throw error;
+  }
+  return account;
+}
+
+async function usableHeyGenAccount(model, options = {}) {
+  const account = heygenAccountForUser(model, options.user || {});
+  if (!account) return null;
+  const accessToken = decryptedToken(account.credential);
+  const refreshToken = decryptedToken(account.refreshCredential);
+  if (refreshToken && (tokenExpiresSoon(account.tokenExpiresAt, heygenTokenRefreshSkewMs()) || !accessToken)) {
+    if (!options.refresh) return account;
+    try {
+      return await refreshHeyGenAccount(model, account, options.user || null);
+    } catch (error) {
+      await noteHeyGenRefreshFailure(model, account, error, options.user || null);
+      throw error;
+    }
+  }
+  return account;
 }
 
 function cleanOAuthCode(code = "") {
@@ -19399,6 +19579,10 @@ function patreonRedirectUri() {
   return `${configuredPublicBaseUrl(patreonPublicAppUrl)}/api/oauth/patreon/callback`;
 }
 
+function heygenRedirectUri() {
+  return `${configuredPublicBaseUrl(heygenPublicAppUrl)}/api/oauth/heygen/callback`;
+}
+
 function twitchRedirectUri() {
   return `${configuredPublicBaseUrl(twitchPublicAppUrl)}/api/oauth/twitch/callback`;
 }
@@ -19453,6 +19637,10 @@ function secureLinkedInOAuthReady() {
 
 function securePatreonOAuthReady() {
   return patreonRedirectUri().startsWith("https://");
+}
+
+function secureHeyGenOAuthReady() {
+  return heygenRedirectUri().startsWith("https://");
 }
 
 function secureTwitchOAuthReady() {
@@ -19560,6 +19748,11 @@ function linkedInSecurityWarning() {
 function patreonSecurityWarning() {
   if (securePatreonOAuthReady()) return null;
   return "Patreon OAuth requires an absolute HTTPS redirect URI. Set PATREON_PUBLIC_APP_URL or PUBLIC_APP_URL to the hosted Social Cues URL, then add the matching callback to the Patreon API v2 client.";
+}
+
+function heygenSecurityWarning() {
+  if (secureHeyGenOAuthReady()) return null;
+  return "HeyGen OAuth requires an HTTPS redirect URI. Set HEYGEN_PUBLIC_APP_URL or PUBLIC_APP_URL to the hosted Social Cues URL, then register that exact callback for HeyGen Remote MCP. Social Cues does not trust the request Host header.";
 }
 
 function twitchSecurityWarning() {
@@ -22574,20 +22767,27 @@ async function route(req, res) {
   if (url.pathname === "/api/oauth/heygen/start" && req.method === "GET") {
     const context = await heygenRequestContext(req);
     if (!context.ok) return json(res, context.status, { ok: false, error: context.error });
+    if (!secureHeyGenOAuthReady()) {
+      return html(res, 200, `<h1>HeyGen callback URL needed</h1><p>${escapeHtml(heygenSecurityWarning() || "")}</p><p>Current callback:</p><p><code>${escapeHtml(heygenRedirectUri())}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    if (!heygenConfiguration.safeReadiness.readyToDiscover) {
+      return json(res, 409, {
+        ok: false,
+        code: heygenConfiguration.safeReadiness.state,
+        error: "HeyGen OAuth remains unavailable until domain approval and client registration are complete.",
+        missingEnv: [...heygenConfiguration.safeReadiness.missingEnv],
+        redirectUri: heygenRedirectUri()
+      });
+    }
     try {
       const persistence = await heygenPersistenceForContext(context);
-      const application = heygenApplicationFor({
-        repository: persistence.repository,
-        persistStateLedger: async () => saveModelForUser(context.model, context.session.user)
-      });
-      if (!persistence.repository) {
-        context.model.heygenOAuthStates = Array.isArray(context.model.heygenOAuthStates) ? context.model.heygenOAuthStates : [];
-      }
-      const started = await application.beginOAuth({
-        ledger: persistence.repository ? undefined : context.model.heygenOAuthStates,
+      const started = await issueHeyGenOAuth({
+        model: context.sharedModel,
+        sharedModel: context.sharedModel,
+        session: context.session,
         actorId: context.actorId,
         workspaceId: context.workspaceId
-      });
+      }, persistence);
       res.writeHead(302, { Location: started.authorizationUrl });
       return res.end();
     } catch (error) {
@@ -22598,34 +22798,53 @@ async function route(req, res) {
   if (url.pathname === "/api/oauth/heygen/callback" && req.method === "GET") {
     const context = await heygenRequestContext(req);
     if (!context.ok) return json(res, context.status, { ok: false, error: context.error });
-    const state = url.searchParams.get("state") || "";
+    const providerError = url.searchParams.get("error_description") || url.searchParams.get("error");
     const code = cleanOAuthCode(url.searchParams.get("code") || "");
-    const providerStopped = Boolean(url.searchParams.get("error"));
+    const state = url.searchParams.get("state") || "";
+    const stateCheck = consumeOAuthState(context.sharedModel, "heygen", state, {
+      session: context.session,
+      allowSignedRecovery: false,
+      requireSessionOwner: true
+    });
+    if (!stateCheck.ok) {
+      if (!localWorkspacePersistence) await saveModel(context.sharedModel);
+      return html(res, 400, `<h1>HeyGen OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    copyOAuthRegistry(context.model, context.sharedModel);
     try {
       const persistence = await heygenPersistenceForContext(context);
       const durable = Boolean(persistence.repository);
       const application = heygenApplicationFor({
         repository: persistence.repository,
-        persistStateLedger: async () => saveModelForUser(context.model, context.session.user)
+        persistStateLedger: async () => {
+          if (Array.isArray(context.model.heygenOAuthStates)) {
+            context.sharedModel.heygenOAuthStates = cloneJson(context.model.heygenOAuthStates);
+          }
+        }
       });
       if (!durable) {
         context.model.heygenOAuthStates = Array.isArray(context.model.heygenOAuthStates) ? context.model.heygenOAuthStates : [];
       }
-      if (providerStopped || !code) {
-        await application.cancelOAuth({
-          ledger: durable ? undefined : context.model.heygenOAuthStates,
-          actorId: context.actorId,
-          workspaceId: context.workspaceId,
-          state
-        });
-        const message = providerStopped
-          ? "HeyGen connection was not authorized. Start again from Accounts when ready."
-          : "HeyGen returned without an authorization code. Start the connection again.";
-        return html(res, 400, oauthReturnBody("HeyGen", message, {
-          provider: "heygen",
-          status: "error",
-          title: "HeyGen connection stopped"
-        }), "/app");
+      // Cancel, missing code, and a missing PKCE verifier already consumed the
+      // one-time state. Save that before leaving so the callback cannot be replayed.
+      if (providerError || !code || !stateCheck.record?.codeVerifier) {
+        try {
+          await application.cancelOAuth({
+            ledger: durable ? undefined : context.model.heygenOAuthStates,
+            actorId: context.actorId,
+            workspaceId: context.workspaceId,
+            state
+          });
+        } catch {
+          // The shared owner-bound state is already consumed.
+        }
+        if (!durable && Array.isArray(context.model.heygenOAuthStates)) {
+          context.sharedModel.heygenOAuthStates = cloneJson(context.model.heygenOAuthStates);
+        }
+        await saveModel(context.sharedModel);
+        if (providerError) return html(res, 200, `<h1>HeyGen connection stopped</h1><p>${escapeHtml(providerError)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+        if (!code) return html(res, 200, `<h1>No HeyGen code received</h1><p>HeyGen did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
+        return html(res, 400, `<h1>HeyGen OAuth state rejected</h1><p>${escapeHtml("HeyGen PKCE verifier is missing. Start the connection again.")}</p><p><a href="/app">Back to Social Cues</a></p>`);
       }
       const completed = await application.completeOAuth({
         ledger: durable ? undefined : context.model.heygenOAuthStates,
@@ -22657,8 +22876,11 @@ async function route(req, res) {
         persistenceVerified: durable
       }, req, context.session);
       if (!durable) {
-        if (context.model !== context.sharedModel && !localWorkspacePersistence) await saveModel(context.sharedModel);
+        if (Array.isArray(context.model.heygenOAuthStates)) {
+          context.sharedModel.heygenOAuthStates = cloneJson(context.model.heygenOAuthStates);
+        }
         await saveModelForUser(context.model, context.session.user);
+        if (!localWorkspacePersistence) await saveModel(context.sharedModel);
         const persistenceProof = await confirmPersistedProviderAccount(
           context.session.user,
           "heygen",
@@ -22673,6 +22895,8 @@ async function route(req, res) {
             error: "HeyGen authorized, but secure account persistence could not be verified. Reconnect before using video tools."
           });
         }
+      } else {
+        await saveModel(context.sharedModel);
       }
       return html(res, 200, oauthReturnBody("HeyGen", "Your HeyGen account is connected through MCP OAuth.", {
         provider: "heygen",
@@ -22680,13 +22904,38 @@ async function route(req, res) {
         title: "HeyGen connected"
       }), "/app");
     } catch (error) {
+      if (Array.isArray(context.model?.heygenOAuthStates)) {
+        context.sharedModel.heygenOAuthStates = cloneJson(context.model.heygenOAuthStates);
+      }
+      await saveModel(context.sharedModel);
       const failure = publicHeygenFailure(error);
-      return html(res, failure.status, oauthReturnBody("HeyGen", failure.error, {
-        provider: "heygen",
-        status: "error",
-        title: "HeyGen connection unavailable"
-      }), "/app");
+      return html(res, failure.status, `<h1>HeyGen connection unavailable</h1><p>${escapeHtml(failure.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
+  }
+
+  if (url.pathname === "/api/oauth/heygen/status" && req.method === "GET") {
+    const context = await heygenRequestContext(req);
+    if (!context.ok) return json(res, context.status, { ok: false, error: context.error });
+    let account = heygenAccountForUser(context.model, context.session.user);
+    let refreshError = null;
+    if (account) {
+      try {
+        account = await usableHeyGenAccount(context.model, { refresh: true, user: context.session.user }) || account;
+      } catch (error) {
+        refreshError = error.message;
+        account = heygenAccountForUser(context.model, context.session.user);
+      }
+    }
+    const connection = account ? providerAccountConnectionState(account) : null;
+    const connected = Boolean(connection?.connected);
+    return json(res, 200, {
+      ok: true,
+      connected,
+      connectionState: connected ? "connected" : refreshError || connection?.needsReconnect ? "needs-reconnect" : account ? "stored-but-incomplete" : "not-connected",
+      account: account ? publicAccount(account) : null,
+      refreshError,
+      redirectUri: heygenRedirectUri()
+    });
   }
 
   if (url.pathname === "/api/heygen/refresh" && req.method === "POST") {
@@ -23273,6 +23522,32 @@ async function route(req, res) {
         requestedScopes: discordScopes
       }, { opaque: true });
       authUrl = discordOAuthUrl(state);
+    } else if (provider === "heygen") {
+      if (!session?.user) return json(res, 401, { ok: false, error: "Sign in before connecting HeyGen." });
+      if (!hasActiveAppAccess(session.user)) return json(res, 402, { ok: false, error: "An active Social Cues subscription is required before using HeyGen." });
+      if (!secureHeyGenOAuthReady()) return json(res, 409, { ok: false, error: heygenSecurityWarning() });
+      if (!heygenConfiguration.safeReadiness.readyToDiscover) {
+        return json(res, 409, {
+          ok: false,
+          error: "HeyGen OAuth remains unavailable until domain approval and client registration are complete.",
+          missingEnv: [...heygenConfiguration.safeReadiness.missingEnv],
+          redirectUri: heygenRedirectUri()
+        });
+      }
+      ensureUserWorkspace(model, session.user);
+      const persistence = await heygenPersistenceForContext({
+        actorId: session.user.id,
+        workspaceId: workspaceIdForUser(session.user)
+      });
+      const started = await issueHeyGenOAuth({
+        model,
+        sharedModel: model,
+        session,
+        actorId: session.user.id,
+        workspaceId: workspaceIdForUser(session.user)
+      }, persistence);
+      state = started.state;
+      authUrl = started.authorizationUrl;
     } else {
       return json(res, 400, { ok: false, error: "Unknown OAuth provider." });
     }
@@ -24095,8 +24370,13 @@ async function route(req, res) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
       return html(res, 400, `<h1>Patreon OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
-    if (error) return html(res, 200, `<h1>Patreon connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
-    if (!code) return html(res, 200, `<h1>No Patreon code received</h1><p>Patreon did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    // A cancel or a return with no code already used the one-time state. Save that
+    // before leaving so the same link cannot be replayed.
+    if (error || !code) {
+      await saveModel(sharedModel);
+      if (error) return html(res, 200, `<h1>Patreon connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, `<h1>No Patreon code received</h1><p>Patreon did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
     const ownerPatch = accountOwnerPatch(owner);

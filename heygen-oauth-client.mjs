@@ -88,6 +88,28 @@ async function fetchMetadata(fetchImpl, url) {
   return boundedJson(response, metadataMaxBytes, "oauth_metadata_invalid");
 }
 
+function approvedHeyGenCallback(value = HEYGEN_OAUTH_CALLBACK) {
+  let url;
+  try {
+    url = new URL(String(value || ""));
+  } catch {
+    throw oauthError("oauth_callback_invalid", "The HeyGen OAuth callback must use the approved Social Cues URL.");
+  }
+  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || url.pathname !== "/api/oauth/heygen/callback") {
+    throw oauthError("oauth_callback_invalid", "The HeyGen OAuth callback must use the approved Social Cues URL.");
+  }
+  return `${url.origin}${url.pathname}`;
+}
+
+function boundedHeyGenExpiresIn(value) {
+  const seconds = Number(value);
+  // Access tokens are seconds. Reject missing, sub-minute, and values past 30 days
+  // so a millisecond field cannot be stored as a multi-year session.
+  const maxSeconds = 30 * 24 * 60 * 60;
+  if (!Number.isFinite(seconds) || seconds < 60 || seconds > maxSeconds) return null;
+  return Math.round(seconds);
+}
+
 export function createHeyGenOAuthClient({
   fetchImpl = globalThis.fetch,
   endpoint = HEYGEN_MCP_ENDPOINT,
@@ -95,7 +117,7 @@ export function createHeyGenOAuthClient({
 } = {}) {
   if (typeof fetchImpl !== "function") throw new TypeError("fetchImpl is required");
   strictHttpsUrl(endpoint, { resource: true });
-  if (callbackUrl !== HEYGEN_OAUTH_CALLBACK) throw oauthError("oauth_callback_invalid", "The HeyGen OAuth callback must use the approved Social Cues URL.");
+  const canonicalCallback = approvedHeyGenCallback(callbackUrl);
 
   async function discover() {
     const resourceDocument = await fetchMetadata(fetchImpl, protectedResourceMetadataUrl(endpoint));
@@ -140,16 +162,17 @@ export function createHeyGenOAuthClient({
     });
   }
 
-  function authorizationUrl(metadata, { clientId, state, codeChallenge, scopes = [] } = {}) {
+  function authorizationUrl(metadata, { clientId, state, codeChallenge, scopes = [], redirectUri = "" } = {}) {
     const endpointUrl = strictHttpsUrl(metadata?.authorizationEndpoint, { issuerOrigin: strictHttpsUrl(metadata?.issuer).origin });
     if (!cleanText(clientId, 500) || !cleanText(state, 4000) || !/^[A-Za-z0-9_-]{43,128}$/.test(String(codeChallenge || ""))) {
       throw oauthError("oauth_start_invalid", "HeyGen OAuth could not start with incomplete PKCE state.");
     }
+    const redirect = approvedHeyGenCallback(redirectUri || metadata?.redirectUri || canonicalCallback);
     const supported = new Set(Array.isArray(metadata.scopesSupported) ? metadata.scopesSupported : []);
     const requestedScopes = (Array.isArray(scopes) ? scopes : []).map(String).filter(scope => !supported.size || supported.has(scope));
     endpointUrl.searchParams.set("response_type", "code");
     endpointUrl.searchParams.set("client_id", cleanText(clientId, 500));
-    endpointUrl.searchParams.set("redirect_uri", callbackUrl);
+    endpointUrl.searchParams.set("redirect_uri", redirect);
     endpointUrl.searchParams.set("state", state);
     endpointUrl.searchParams.set("code_challenge", codeChallenge);
     endpointUrl.searchParams.set("code_challenge_method", "S256");
@@ -182,11 +205,13 @@ export function createHeyGenOAuthClient({
     if (!response.ok) throw oauthError("oauth_token_exchange_failed", "HeyGen OAuth did not accept the authorization grant.", 502);
     const accessToken = cleanText(payload.access_token, 8192);
     if (!accessToken) throw oauthError("oauth_token_missing", "HeyGen OAuth did not return an access token.", 502);
+    const expiresIn = boundedHeyGenExpiresIn(payload.expires_in);
+    if (!expiresIn) throw oauthError("oauth_token_expiry_invalid", "HeyGen OAuth returned an unusable expiry.", 502);
     return {
       accessToken,
       refreshToken: cleanText(payload.refresh_token, 8192),
       tokenType: cleanText(payload.token_type || "Bearer", 40),
-      expiresIn: Number.isFinite(Number(payload.expires_in)) ? Math.max(1, Number(payload.expires_in)) : null,
+      expiresIn,
       scope: cleanText(payload.scope, 4000)
     };
   }
@@ -195,11 +220,12 @@ export function createHeyGenOAuthClient({
     if (!cleanText(code, 8192) || !/^[A-Za-z0-9._~-]{43,128}$/.test(String(verifier || ""))) {
       throw oauthError("oauth_callback_invalid", "HeyGen OAuth returned an incomplete authorization grant.");
     }
+    const redirect = approvedHeyGenCallback(metadata?.redirectUri || canonicalCallback);
     const form = new URLSearchParams({
       grant_type: "authorization_code",
       code,
       code_verifier: verifier,
-      redirect_uri: callbackUrl,
+      redirect_uri: redirect,
       resource: HEYGEN_MCP_ENDPOINT
     });
     return tokenRequest(metadata, form, { clientId, clientSecret });
@@ -236,10 +262,6 @@ export function createHeyGenPkce({ randomBytes = crypto.randomBytes } = {}) {
   return Object.freeze({ verifier, challenge, method: "S256" });
 }
 
-function stateSignature(secret, payloadText) {
-  return crypto.createHmac("sha256", secret).update(payloadText).digest("base64url");
-}
-
 function stateHash(state) {
   return crypto.createHash("sha256").update(state).digest("base64url");
 }
@@ -259,28 +281,22 @@ export function createHeyGenOAuthStateManager({
 } = {}) {
   if (String(secret || "").length < 16) throw new TypeError("A server-only OAuth state secret is required");
 
-  function issueRecord({ actorId, workspaceId, verifier, metadata } = {}) {
+  function issueRecord({ actorId, workspaceId, verifier, metadata, state = "" } = {}) {
     if (!actorId || !workspaceId || !verifier || !metadata?.issuer) {
       throw oauthError("oauth_state_invalid", "HeyGen OAuth state could not be issued.");
     }
     const now = clock();
-    const payload = {
+    const opaque = state ? String(state) : `state-${randomBytes(24).toString("base64url")}`;
+    if (!/^state-[A-Za-z0-9_-]{16,200}$/.test(opaque) || opaque.includes(String(verifier))) {
+      throw oauthError("oauth_state_invalid", "HeyGen OAuth state could not be issued.");
+    }
+    const record = {
       provider: "heygen",
-      nonce: randomBytes(24).toString("base64url"),
+      stateHash: stateHash(opaque),
       actorId: String(actorId),
       workspaceId: String(workspaceId),
       issuedAt: now,
-      expiresAt: now + stateLifetimeMs
-    };
-    const encoded = Buffer.from(JSON.stringify(payload)).toString("base64url");
-    const state = `${encoded}.${stateSignature(secret, encoded)}`;
-    const record = {
-      provider: "heygen",
-      stateHash: stateHash(state),
-      actorId: payload.actorId,
-      workspaceId: payload.workspaceId,
-      issuedAt: payload.issuedAt,
-      expiresAt: payload.expiresAt,
+      expiresAt: now + stateLifetimeMs,
       protectedVerifier: protectVerifier(verifier),
       metadata: {
         resource: metadata.resource,
@@ -290,35 +306,18 @@ export function createHeyGenOAuthStateManager({
         registrationEndpoint: metadata.registrationEndpoint || null,
         revocationEndpoint: metadata.revocationEndpoint || null,
         scopesSupported: [...(metadata.scopesSupported || [])],
-        tokenEndpointAuthMethods: [...(metadata.tokenEndpointAuthMethods || [])]
+        tokenEndpointAuthMethods: [...(metadata.tokenEndpointAuthMethods || [])],
+        redirectUri: metadata.redirectUri || null
       }
     };
-    return Object.freeze({ state, record: Object.freeze(record) });
+    return Object.freeze({ state: opaque, record: Object.freeze(record) });
   }
 
   function verify(state, { actorId, workspaceId } = {}) {
-    if (!state || !actorId || !workspaceId) {
+    if (!actorId || !workspaceId || !/^state-[A-Za-z0-9_-]{16,200}$/.test(String(state || ""))) {
       throw oauthError("oauth_state_rejected", "HeyGen OAuth state was rejected.", 400);
     }
-    const [encoded, signature, extra] = String(state).split(".");
-    if (!encoded || !signature || extra || !safeEqual(signature, stateSignature(secret, encoded))) {
-      throw oauthError("oauth_state_rejected", "HeyGen OAuth state was rejected.", 400);
-    }
-    let payload;
-    try {
-      payload = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
-    } catch {
-      throw oauthError("oauth_state_rejected", "HeyGen OAuth state was rejected.", 400);
-    }
-    if (payload.provider !== "heygen"
-      || String(payload.actorId) !== String(actorId)
-      || String(payload.workspaceId) !== String(workspaceId)) {
-      throw oauthError("oauth_state_owner_mismatch", "HeyGen OAuth state belongs to a different workspace.", 403);
-    }
-    if (Number(payload.expiresAt || 0) <= clock()) {
-      throw oauthError("oauth_state_expired", "HeyGen OAuth state expired.", 400);
-    }
-    return Object.freeze({ payload: Object.freeze(payload), stateHash: stateHash(state) });
+    return Object.freeze({ stateHash: stateHash(state) });
   }
 
   function consumeRecord(record, { state, actorId, workspaceId } = {}) {
@@ -353,19 +352,13 @@ export function createHeyGenOAuthStateManager({
 
   function consume(ledger, input = {}) {
     if (!Array.isArray(ledger)) throw oauthError("oauth_state_rejected", "HeyGen OAuth state was rejected.", 400);
-    let verified;
-    try {
-      verified = verify(input.state, input);
-    } catch (error) {
-      if (error?.code === "oauth_state_expired") {
-        const expiredIndex = ledger.findIndex(item => item?.provider === "heygen" && safeEqual(item.stateHash, stateHash(input.state)));
-        if (expiredIndex >= 0) ledger.splice(expiredIndex, 1);
-      }
-      throw error;
-    }
+    const verified = verify(input.state, input);
     const index = ledger.findIndex(item => item?.provider === "heygen" && safeEqual(item.stateHash, verified.stateHash));
     if (index < 0) throw oauthError("oauth_state_replayed", "HeyGen OAuth state was already used or is unknown.", 409);
     const record = ledger[index];
+    if (String(record.actorId) !== String(input.actorId) || String(record.workspaceId) !== String(input.workspaceId)) {
+      throw oauthError("oauth_state_owner_mismatch", "HeyGen OAuth state belongs to a different workspace.", 403);
+    }
     if (Number(record.expiresAt || 0) <= clock()) {
       ledger.splice(index, 1);
       throw oauthError("oauth_state_expired", "HeyGen OAuth state expired.", 400);

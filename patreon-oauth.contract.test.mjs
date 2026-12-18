@@ -123,6 +123,9 @@ test("Patreon redirect URI is canonical and the callback refuses signed recovery
   assert.match(callback, /requireSessionOwner: true/);
   assert.match(callback, /escapeHtml\(stateCheck\.error\)/);
   assert.match(callback, /escapeHtml\(error\)/);
+  assert.match(callback, /if \(error \|\| !code\)/);
+  assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("Patreon connection stopped"));
+  assert.ok(callback.indexOf("await saveModel(sharedModel)") < callback.indexOf("No Patreon code received"));
   assert.match(callback, /token\.expiresAt/);
   assert.doesNotMatch(callback, /Number\(token\.expiresIn\)/);
   const start = block(serverSource, 'url.pathname === "/api/oauth/patreon/start"', 'url.pathname === "/api/oauth/patreon/callback"');
@@ -432,6 +435,25 @@ globalThis.fetch = async (input, init = {}) => {
     assert.equal(stoppedResponse.status, 200);
     assert.match(stoppedText, /&lt;img src=x onerror=alert\(1\)&gt;/);
     assert.equal(stoppedText.includes("<img"), false);
+    const callsBeforeStoppedReplay = (await readCalls()).length;
+    const stoppedReplay = await finishPatreon("patreon-ok", stopped.state);
+    const stoppedReplayText = await stoppedReplay.text();
+    assert.equal(stoppedReplay.status, 400);
+    assert.match(stoppedReplayText, /already used/);
+    assert.equal((await readCalls()).length, callsBeforeStoppedReplay);
+
+    const missingCode = await startPatreon();
+    const missingCodeResponse = await fetch(`${base}/api/oauth/patreon/callback?state=${encodeURIComponent(missingCode.state)}`, {
+      headers: authHeaders
+    });
+    const missingCodeText = await missingCodeResponse.text();
+    assert.equal(missingCodeResponse.status, 200);
+    assert.match(missingCodeText, /No Patreon code received/);
+    const missingCodeReplay = await finishPatreon("patreon-ok", missingCode.state);
+    const missingCodeReplayText = await missingCodeReplay.text();
+    assert.equal(missingCodeReplay.status, 400);
+    assert.match(missingCodeReplayText, /already used/);
+    assert.equal((await readCalls()).length, callsBeforeStoppedReplay);
 
     const callCountAfterOk = (await readCalls()).length;
     const replay = await finishPatreon("patreon-ok", readStart.state);
