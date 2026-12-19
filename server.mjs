@@ -261,6 +261,7 @@ const tokenRefreshLeadByPlatformMinutes = Object.freeze({
   etsy: 15,
   canva: 15,
   heygen: 15,
+  shopify: 15,
   tiktok: 360,
   discord: 1440,
   threads: 1440,
@@ -2621,7 +2622,8 @@ async function providerLiveProbe(providerId, model = {}, session = null, row = {
       };
     }
     if (providerId === "shopify") {
-      const accessToken = decryptedToken(account.credential || account.token);
+      const refreshedAccount = await maybeRefreshShopifyAccount(model, account, session?.user || null);
+      const accessToken = decryptedToken(refreshedAccount?.credential || account.credential || account.token);
       if (syntheticProbeToken(accessToken)) throw new Error("Synthetic test token; provider network probe intentionally skipped.");
       const shop = normalizeShopifyShop(account.providerAccountId || account.shop || account.handle || account.name || shopifyShopDomain);
       const body = await shopifyGraphql(shop, `query SocialCuesShopProbe { shop { id name myshopifyDomain } }`, {}, accessToken);
@@ -8314,7 +8316,8 @@ const externalSignedPostPaths = new Set([
   "/api/meta/webhook",
   "/api/patreon/webhook",
   "/api/linkedin/webhook",
-  "/api/billing/webhook"
+  "/api/billing/webhook",
+  "/api/shopify/webhooks"
 ]);
 
 const anonymousApiGetPaths = new Set([
@@ -8739,6 +8742,18 @@ async function bodyText(req) {
     raw += chunk;
   }
   return raw;
+}
+
+async function bodyRaw(req) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buffer.length;
+    if (total > maxJsonBodyBytes) throw new Error(`Request body exceeds ${maxJsonBodyBytes} bytes.`);
+    chunks.push(buffer);
+  }
+  return Buffer.concat(chunks);
 }
 
 function uid(prefix) {
@@ -9406,7 +9421,7 @@ async function discoverWorkerJobs() {
   for (const profile of Array.isArray(scheduledProfiles) ? scheduledProfiles : []) {
     if (!ownerByWorkspace.has(profile.workspace_id)) ownerByWorkspace.set(profile.workspace_id, profile.id);
   }
-  const supportedRefreshPlatforms = new Set(["x", "etsy", "tiktok", "twitch", "discord", "linkedin", "pinterest", "canva", "heygen", "youtube", "threads"]);
+  const supportedRefreshPlatforms = new Set(["x", "etsy", "tiktok", "twitch", "discord", "linkedin", "pinterest", "canva", "heygen", "shopify", "youtube", "threads"]);
   const jobs = [];
   const hourKey = now.slice(0, 13).replace(/[-T:]/g, "");
   const dayKey = now.slice(0, 10).replace(/-/g, "");
@@ -9714,7 +9729,8 @@ async function processTokenRefreshWorkerJob(job, registry) {
     linkedin: refreshLinkedInAccount,
     pinterest: refreshPinterestAccount,
     canva: refreshCanvaAccount,
-    heygen: refreshHeyGenAccount
+    heygen: refreshHeyGenAccount,
+    shopify: refreshShopifyAccount
   };
   const refresher = refreshers[platform];
   if (!refresher) throw new WorkerJobError(`Automatic refresh is not implemented for ${platform}.`, { blocked: true });
@@ -9729,11 +9745,12 @@ async function processTokenRefreshWorkerJob(job, registry) {
   } catch (error) {
     const retryable = /429|rate limit|timeout|temporar|network|fetch failed|\b5\d\d\b/i.test(String(error.message || error));
     if (!retryable) {
-      if (platform === "patreon" || platform === "instagram" || platform === "tiktok" || platform === "youtube" || platform === "twitch" || platform === "linkedin" || platform === "pinterest" || platform === "discord" || platform === "etsy" || platform === "canva" || platform === "heygen") {
+      if (platform === "patreon" || platform === "instagram" || platform === "tiktok" || platform === "youtube" || platform === "twitch" || platform === "linkedin" || platform === "pinterest" || platform === "discord" || platform === "etsy" || platform === "canva" || platform === "heygen" || platform === "shopify") {
         account.needsReconnect = true;
         if (platform === "youtube" || platform === "twitch" || platform === "linkedin" || platform === "etsy" || platform === "canva" || platform === "pinterest") account.refreshError = error.message;
         if (platform === "discord") account.refreshError = error.message;
         if (platform === "heygen") account.refreshError = error.message;
+        if (platform === "shopify") account.refreshError = error.message;
       }
       await markProviderReconnectNeeded(model, account, platformDisplayName(platform), error.message, user).catch(() => {});
       if (isUuid(job.payload?.connectedAccountId)) {
@@ -15846,8 +15863,27 @@ async function requireShopifyAccountForRead(req, res, purpose = "read Shopify da
   }
   const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
   const account = await repairedProviderAccount(model, "shopify", session?.user || null);
-  const accessToken = decryptedToken(account?.credential || account?.token);
+  let accessToken = decryptedToken(account?.credential || account?.token);
   const shop = normalizeShopifyShop(account?.providerAccountId || account?.shop || account?.handle || account?.name || shopifyShopDomain);
+  if (account && accessToken && shop) {
+    try {
+      const refreshed = await maybeRefreshShopifyAccount(model, account, session?.user || null);
+      accessToken = decryptedToken(refreshed?.credential || account.credential || account.token) || accessToken;
+    } catch (error) {
+      const expiresAtMs = Date.parse(account.tokenExpiresAt || "");
+      const stillValid = !Number.isFinite(expiresAtMs) || expiresAtMs > Date.now();
+      if (!stillValid) {
+        json(res, 409, {
+          ok: false,
+          error: `Reconnect Shopify before Social Cues can ${purpose}.`,
+          connectRoute: "/api/oauth/shopify/start",
+          requiredScopes,
+          capabilityLanes: shopifyCapabilityLanes(account)
+        });
+        return null;
+      }
+    }
+  }
   if (!account || !isRealConnectedAccount(account) || !accessToken || !shop) {
     json(res, 409, {
       ok: false,
@@ -20034,6 +20070,13 @@ function shopifyAccessTokenExpiresAt(expiresIn, now = Date.now()) {
   return new Date(now + Math.round(seconds) * 1000).toISOString();
 }
 
+function shopifyRefreshTokenExpiresAt(expiresIn, now = Date.now()) {
+  const seconds = Number(expiresIn);
+  const maxSeconds = 91 * 24 * 60 * 60;
+  if (!Number.isFinite(seconds) || seconds < 60 || seconds > maxSeconds) return "";
+  return new Date(now + Math.round(seconds) * 1000).toISOString();
+}
+
 function shopifyGrantedScopes(scope) {
   const values = Array.isArray(scope) ? scope : String(scope || "").split(/[,\s]+/);
   return values.map(item => String(item || "").trim()).filter(Boolean);
@@ -20071,7 +20114,8 @@ async function exchangeShopifyCode(shop, code) {
     body: JSON.stringify({
       client_id: shopifyClientId,
       client_secret: shopifyClientSecret,
-      code
+      code,
+      expiring: 1
     })
   });
   const payload = await readShopifyJson(response);
@@ -20084,6 +20128,12 @@ async function exchangeShopifyCode(shop, code) {
   const expiresAt = shopifyExpiryProvided(payload) ? shopifyAccessTokenExpiresAt(payload.expires_in) : null;
   if (shopifyExpiryProvided(payload) && !expiresAt) throw new Error("Shopify token exchange returned an unusable expiry.");
   const refreshToken = typeof payload.refresh_token === "string" ? payload.refresh_token.trim() : "";
+  const refreshExpiresAt = Object.prototype.hasOwnProperty.call(payload, "refresh_token_expires_in")
+    ? shopifyRefreshTokenExpiresAt(payload.refresh_token_expires_in)
+    : "";
+  if (refreshToken && Object.prototype.hasOwnProperty.call(payload, "refresh_token_expires_in") && !refreshExpiresAt) {
+    throw new Error("Shopify token exchange returned an unusable refresh expiry.");
+  }
   const shopProfile = await shopifyShopIdentity(normalizedShop, payload.access_token.trim());
   return {
     accessToken: payload.access_token.trim(),
@@ -20091,8 +20141,304 @@ async function exchangeShopifyCode(shop, code) {
     scopes: shopifyGrantedScopes(payload.scope),
     shop: normalizedShop,
     expiresAt,
+    refreshTokenExpiresAt: refreshExpiresAt || null,
     shopProfile
   };
+}
+
+const shopifyRefreshInFlight = new Map();
+
+function shopifyTokenRefreshSkewMs() {
+  const leadMinutes = Math.min(tokenRefreshLeadMinutes, tokenRefreshLeadByPlatformMinutes.shopify || 15);
+  return leadMinutes * 60 * 1000;
+}
+
+function refreshTokenForShopifyAccount(account) {
+  return decryptedToken(account?.refreshCredential || account?.refreshToken);
+}
+
+async function shopifyRefreshPersistenceFailed() {
+  const marker = String(process.env.SHOPIFY_OAUTH_TEST_SAVE_FAILURE || "").trim();
+  if (!marker) return false;
+  try {
+    return (await readFile(marker, "utf8")).trim() === "1";
+  } catch {
+    return false;
+  }
+}
+
+function restoreShopifyAccountSnapshot(account, previous) {
+  account.credential = previous.credential;
+  account.credentialUpdatedAt = previous.credentialUpdatedAt;
+  account.refreshCredential = previous.refreshCredential;
+  account.tokenType = previous.tokenType;
+  account.tokenExpiresAt = previous.tokenExpiresAt;
+  account.refreshTokenExpiresAt = previous.refreshTokenExpiresAt;
+  account.scopes = previous.scopes;
+  account.status = previous.status;
+  account.connectedAt = previous.connectedAt;
+  account.connectionEvidence = previous.connectionEvidence;
+  if (previous.needsReconnect) account.needsReconnect = previous.needsReconnect;
+  else delete account.needsReconnect;
+  if (previous.lastTokenError) account.lastTokenError = previous.lastTokenError;
+  else delete account.lastTokenError;
+  if (previous.refreshError) account.refreshError = previous.refreshError;
+  else delete account.refreshError;
+  if (previous.tokenValid === false) account.tokenValid = false;
+  else delete account.tokenValid;
+}
+
+function shopifyRefreshTransient(error, status = 0) {
+  if (status === 429 || status >= 500) return true;
+  return /429|rate limit|timeout|temporar|network|fetch failed|\b5\d\d\b/i.test(String(error?.message || error || ""));
+}
+
+async function refreshShopifyAccount(model, account, user = null) {
+  if (!account) throw new Error("No Shopify account is stored.");
+  const shop = strictShopifyShopDomain(normalizeShopifyShop(account.providerAccountId || account.shop || account.handle || account.name || ""));
+  if (!shop) throw new Error("A valid Shopify shop domain is required.");
+  const flightKey = `${user?.id || account.ownerUserId || "local"}:${shop}`;
+  if (shopifyRefreshInFlight.has(flightKey)) return shopifyRefreshInFlight.get(flightKey);
+  const pending = refreshShopifyAccountOnce(model, account, user, shop).finally(() => {
+    if (shopifyRefreshInFlight.get(flightKey) === pending) shopifyRefreshInFlight.delete(flightKey);
+  });
+  shopifyRefreshInFlight.set(flightKey, pending);
+  return pending;
+}
+
+async function refreshShopifyAccountOnce(model, account, user, shop) {
+  const refreshToken = refreshTokenForShopifyAccount(account);
+  if (!refreshToken) throw new Error("Shopify refresh token is missing. Reconnect Shopify OAuth.");
+  if (!shopifyCredentialsReady()) throw new Error("Valid SHOPIFY_CLIENT_ID and SHOPIFY_CLIENT_SECRET are required for token refresh.");
+  let response;
+  try {
+    response = await fetch(`https://${shop}/admin/oauth/access_token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({
+        client_id: shopifyClientId,
+        client_secret: shopifyClientSecret,
+        grant_type: "refresh_token",
+        refresh_token: refreshToken
+      })
+    });
+  } catch (error) {
+    throw new Error(`Shopify token refresh network failure: ${error.message || "fetch failed"}`);
+  }
+  const payload = await readShopifyJson(response);
+  if (shopifyTokenRejected(payload, response)) {
+    const message = shopifyProviderMessage(payload, response.status, payload ? `Shopify token refresh ${response.status}` : "Shopify token refresh returned an unusable response.");
+    const failure = new Error(message);
+    failure.status = response.status;
+    failure.transient = shopifyRefreshTransient(failure, response.status);
+    throw failure;
+  }
+  if (typeof payload.access_token !== "string" || !payload.access_token.trim()) {
+    throw new Error("Shopify token refresh returned no access token.");
+  }
+  const expiresAt = shopifyExpiryProvided(payload) ? shopifyAccessTokenExpiresAt(payload.expires_in) : "";
+  if (!expiresAt) throw new Error("Shopify token refresh returned an unusable expiry.");
+  const storedAccess = encryptedToken(payload.access_token.trim());
+  if (!storedAccess) throw new Error("Shopify token refresh could not be stored.");
+  const nextRefresh = typeof payload.refresh_token === "string" ? payload.refresh_token.trim() : "";
+  const storedRefresh = nextRefresh ? encryptedToken(nextRefresh) : null;
+  if (nextRefresh && !storedRefresh) throw new Error("Shopify token refresh could not store the new refresh token.");
+  const refreshExpiresAt = Object.prototype.hasOwnProperty.call(payload, "refresh_token_expires_in")
+    ? shopifyRefreshTokenExpiresAt(payload.refresh_token_expires_in)
+    : "";
+  if (nextRefresh && Object.prototype.hasOwnProperty.call(payload, "refresh_token_expires_in") && !refreshExpiresAt) {
+    throw new Error("Shopify token refresh returned an unusable refresh expiry.");
+  }
+  const previous = {
+    credential: account.credential,
+    credentialUpdatedAt: account.credentialUpdatedAt,
+    refreshCredential: account.refreshCredential,
+    tokenType: account.tokenType,
+    tokenExpiresAt: account.tokenExpiresAt,
+    refreshTokenExpiresAt: account.refreshTokenExpiresAt,
+    scopes: account.scopes,
+    status: account.status,
+    connectedAt: account.connectedAt,
+    connectionEvidence: account.connectionEvidence,
+    needsReconnect: account.needsReconnect,
+    lastTokenError: account.lastTokenError,
+    refreshError: account.refreshError,
+    tokenValid: account.tokenValid
+  };
+  const updatedAt = new Date().toISOString();
+  account.credential = storedAccess;
+  account.credentialUpdatedAt = updatedAt;
+  if (storedRefresh) account.refreshCredential = storedRefresh;
+  account.tokenType = "Bearer";
+  account.tokenExpiresAt = expiresAt;
+  if (refreshExpiresAt) account.refreshTokenExpiresAt = refreshExpiresAt;
+  if (payload.scope) account.scopes = shopifyGrantedScopes(payload.scope);
+  account.status = "connected";
+  account.connectedAt = account.connectedAt || updatedAt;
+  account.connectionEvidence = "Shopify access token refreshed server-side.";
+  clearProviderTokenErrors(account);
+  try {
+    if (await shopifyRefreshPersistenceFailed()) throw new Error("Shopify token refresh could not be saved.");
+    await saveModelForUser(model, user);
+  } catch (error) {
+    restoreShopifyAccountSnapshot(account, previous);
+    throw error;
+  }
+  return account;
+}
+
+async function maybeRefreshShopifyAccount(model, account, user = null) {
+  if (!account || account.platform !== "shopify") return account;
+  const refreshToken = refreshTokenForShopifyAccount(account);
+  if (!refreshToken) return account;
+  const accessToken = decryptedToken(account.credential || account.token);
+  if (accessToken && !tokenExpiresSoon(account.tokenExpiresAt, shopifyTokenRefreshSkewMs())) return account;
+  try {
+    return await refreshShopifyAccount(model, account, user);
+  } catch (error) {
+    const expiresAtMs = Date.parse(account.tokenExpiresAt || "");
+    const stillValid = Boolean(accessToken) && (!Number.isFinite(expiresAtMs) || expiresAtMs > Date.now());
+    if (stillValid || error?.transient || shopifyRefreshTransient(error, error?.status)) return account;
+    throw error;
+  }
+}
+
+function shopifyAccountMatchesShop(account = {}, shop = "") {
+  const expected = strictShopifyShopDomain(shop);
+  if (!expected || account?.platform !== "shopify") return false;
+  return [
+    account.providerAccountId,
+    account.shop,
+    account.handle,
+    account.name,
+    account.profile?.shop,
+    account.profile?.myshopifyDomain
+  ].some(value => strictShopifyShopDomain(normalizeShopifyShop(value || "")) === expected);
+}
+
+function clearShopifyAccountConnection(account, reason = "Shopify app uninstalled") {
+  if (!account) return account;
+  const clearKeys = ["credential", "refreshCredential", "token", "accessToken", "refreshToken", "oauthCode", "tokenType", "tokenExpiresAt", "refreshTokenExpiresAt", "scopes", "tokenStored", "connected", "needsReconnect", "lastTokenError", "refreshError"];
+  account.status = "not connected";
+  account.connectedAt = null;
+  account.connected = false;
+  account.connectionEvidence = reason;
+  for (const key of clearKeys) delete account[key];
+  return account;
+}
+
+async function clearShopifyProviderTokensForUser(user = {}, shop = "") {
+  const workspaceId = workspaceModelIdForUser(user);
+  const ownerUserId = supabaseUserIdForUser(user);
+  if (!supabaseEnabled || !workspaceId || !ownerUserId || !shop) return { ok: false, skipped: true };
+  const accountRows = await optionalSupabaseRequest(`/connected_accounts?workspace_id=eq.${encodeURIComponent(workspaceId)}&user_id=eq.${encodeURIComponent(ownerUserId)}&platform=eq.shopify&provider_account_id=eq.${encodeURIComponent(shop)}&select=id`);
+  const ids = Array.isArray(accountRows) ? accountRows.map(row => row.id).filter(Boolean) : [];
+  if (ids.length) {
+    await optionalSupabaseRequest(`/provider_tokens?connected_account_id=in.(${ids.map(id => encodeURIComponent(id)).join(",")})`, {
+      method: "DELETE",
+      headers: { Prefer: "return=minimal" }
+    });
+    await optionalSupabaseRequest(`/connected_accounts?id=in.(${ids.map(id => encodeURIComponent(id)).join(",")})`, {
+      method: "PATCH",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify({ status: "not_connected", connected_at: null, updated_at: new Date().toISOString() })
+    });
+  }
+  return { ok: true, clearedAccounts: ids.length };
+}
+
+async function disconnectShopifyShop(shop = "", reason = "Shopify app uninstalled") {
+  const normalizedShop = strictShopifyShopDomain(shop);
+  if (!normalizedShop) return { disconnected: 0 };
+  const sharedModel = await getModel();
+  const users = Array.isArray(sharedModel.authUsers) ? sharedModel.authUsers : [];
+  let disconnected = 0;
+  const seen = new Set();
+  for (const user of users) {
+    if (!user?.id || seen.has(user.id)) continue;
+    seen.add(user.id);
+    const workspaceModel = isRegistryOnlyModel(sharedModel)
+      ? await workspaceModelForRegistryWrite(sharedModel, user)
+      : await modelForSession({ user }, sharedModel);
+    const matches = (workspaceModel.connectedAccounts || []).filter(account => shopifyAccountMatchesShop(account, normalizedShop));
+    if (!matches.length) continue;
+    for (const account of matches) clearShopifyAccountConnection(account, reason);
+    if (workspaceModel.activeProviderAccounts?.shopify && strictShopifyShopDomain(normalizeShopifyShop(workspaceModel.activeProviderAccounts.shopify)) === normalizedShop) {
+      delete workspaceModel.activeProviderAccounts.shopify;
+    }
+    workspaceModel.integrations = workspaceModel.integrations || {};
+    workspaceModel.integrations.shopify = reason;
+    await saveModelForUser(workspaceModel, user);
+    await clearShopifyProviderTokensForUser(user, normalizedShop).catch(() => null);
+    disconnected += matches.length;
+  }
+  if (!disconnected && Array.isArray(sharedModel.connectedAccounts)) {
+    const matches = sharedModel.connectedAccounts.filter(account => shopifyAccountMatchesShop(account, normalizedShop));
+    for (const account of matches) {
+      clearShopifyAccountConnection(account, reason);
+      disconnected += 1;
+    }
+    if (disconnected && !isRegistryOnlyModel(sharedModel)) await saveModel(sharedModel);
+  }
+  return { disconnected };
+}
+
+function verifyShopifyWebhookHmac(rawBody, headerValue = "") {
+  if (!shopifyClientSecret) return false;
+  const presented = String(headerValue || "").trim();
+  if (!presented || !Buffer.isBuffer(rawBody)) return false;
+  const digest = crypto.createHmac("sha256", shopifyClientSecret).update(rawBody).digest("base64");
+  const expected = Buffer.from(digest, "utf8");
+  const actual = Buffer.from(presented, "utf8");
+  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+}
+
+const shopifyComplianceTopics = new Set([
+  "customers/data_request",
+  "customers/redact",
+  "shop/redact",
+  "app/uninstalled"
+]);
+
+async function handleShopifyWebhook(req, res) {
+  let rawBody;
+  try {
+    rawBody = await bodyRaw(req);
+  } catch {
+    return json(res, 401, { ok: false, error: "Shopify webhook HMAC validation failed." });
+  }
+  const hmacHeader = req.headers["x-shopify-hmac-sha256"];
+  if (!verifyShopifyWebhookHmac(rawBody, hmacHeader)) {
+    return json(res, 401, { ok: false, error: "Shopify webhook HMAC validation failed." });
+  }
+  const topic = String(req.headers["x-shopify-topic"] || "").trim().toLowerCase();
+  if (!shopifyComplianceTopics.has(topic)) {
+    return json(res, 200, { ok: true, ignored: true });
+  }
+  let payload = {};
+  try {
+    payload = rawBody.length ? JSON.parse(rawBody.toString("utf8")) : {};
+  } catch {
+    return json(res, 401, { ok: false, error: "Shopify webhook HMAC validation failed." });
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return json(res, 401, { ok: false, error: "Shopify webhook HMAC validation failed." });
+  }
+  const shop = strictShopifyShopDomain(
+    req.headers["x-shopify-shop-domain"]
+    || payload.shop_domain
+    || payload.myshopify_domain
+    || ""
+  );
+  if (topic === "customers/data_request" || topic === "customers/redact") {
+    return json(res, 200, { ok: true, received: true, topic, storedCustomerData: false });
+  }
+  if (!shop) return json(res, 200, { ok: true, received: true, topic, disconnected: 0 });
+  const reason = topic === "shop/redact"
+    ? "Shopify shop data redacted after uninstall"
+    : "Shopify app uninstalled";
+  const result = await disconnectShopifyShop(shop, reason);
+  return json(res, 200, { ok: true, received: true, topic, disconnected: result.disconnected });
 }
 
 function twitchOAuthSetupPage() {
@@ -24559,6 +24905,8 @@ async function route(req, res) {
       account.tokenType = "Bearer";
       if (token.expiresAt) account.tokenExpiresAt = token.expiresAt;
       else delete account.tokenExpiresAt;
+      if (token.refreshTokenExpiresAt) account.refreshTokenExpiresAt = token.refreshTokenExpiresAt;
+      else delete account.refreshTokenExpiresAt;
       account.profile = {
         shop: token.shop,
         scope: token.scopes,
@@ -29430,6 +29778,10 @@ async function route(req, res) {
       missingEnv: ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"].filter(name => !envPresent(name)),
       optionalMissingEnv: ["YOUTUBE_CHANNEL_ID"].filter(name => !envPresent(name))
     });
+  }
+
+  if (url.pathname === "/api/shopify/webhooks" && req.method === "POST") {
+    return handleShopifyWebhook(req, res);
   }
 
   if (url.pathname === "/api/shopify/readiness" && req.method === "GET") {

@@ -88,73 +88,73 @@ const capabilityDefinitions = Object.freeze({
   }),
   prompt_to_video: Object.freeze({
     label: "Video Agent prompt-to-video",
-    names: Object.freeze(["video_agent", "generate_video", "create_video_from_prompt"]),
+    names: Object.freeze(["create_video_agent", "video_agent", "generate_video", "create_video_from_prompt"]),
     mutates: true,
     allowedArguments: Object.freeze(["prompt", "title", "brandKitId", "operationId"])
   }),
   revise_video: Object.freeze({
     label: "Video Agent chat revision",
-    names: Object.freeze(["revise_video", "video_agent_revision", "chat_video_revision"]),
+    names: Object.freeze(["send_video_agent_message", "revise_video", "video_agent_revision", "chat_video_revision"]),
     mutates: true,
     allowedArguments: Object.freeze(["prompt", "sessionId", "sourceAssetId", "parentVersionId", "operationId"])
   }),
   session_resources: Object.freeze({
     label: "Session resources",
-    names: Object.freeze(["get_session_resources", "list_session_resources"]),
+    names: Object.freeze(["get_video_agent_session", "get_video_agent_resource", "list_video_agent_session_videos", "get_session_resources", "list_session_resources"]),
     mutates: false,
     allowedArguments: Object.freeze(["sessionId", "sourceAssetId"])
   }),
   create_variant: Object.freeze({
     label: "Session video variant",
-    names: Object.freeze(["create_video_variant", "generate_video_variant"]),
+    names: Object.freeze(["send_video_agent_message", "create_video_variant", "generate_video_variant"]),
     mutates: true,
     allowedArguments: Object.freeze(["prompt", "sessionId", "sourceAssetId", "parentVersionId", "operationId"])
   }),
   avatar_video: Object.freeze({
     label: "Avatar or image video",
-    names: Object.freeze(["generate_avatar_video", "create_avatar_video", "create_image_video"]),
+    names: Object.freeze(["create_video_from_avatar", "create_video_from_image", "create_video_from_cinematic_avatar", "create_video_from_studio", "generate_avatar_video", "create_avatar_video", "create_image_video"]),
     mutates: true,
     allowedArguments: Object.freeze(["prompt", "avatarId", "imageAssetId", "voiceId", "title", "operationId"])
   }),
   template_video: Object.freeze({
     label: "Template video",
-    names: Object.freeze(["generate_template_video", "create_video_from_template"]),
+    names: Object.freeze(["generate_from_template", "generate_template_video", "create_video_from_template"]),
     mutates: true,
     allowedArguments: Object.freeze(["templateId", "prompt", "title", "voiceId", "operationId"])
   }),
   list_voices: Object.freeze({
     label: "Voice catalog",
-    names: Object.freeze(["list_voices", "get_voices"]),
+    names: Object.freeze(["list_voices", "list_voice_languages", "get_voices"]),
     mutates: false,
     allowedArguments: Object.freeze(["locale"])
   }),
   replace_audio: Object.freeze({
     label: "Lip-sync or audio replacement",
-    names: Object.freeze(["replace_video_audio", "lip_sync_video", "replace_audio"]),
+    names: Object.freeze(["create_lipsync", "get_lipsync", "replace_video_audio", "lip_sync_video", "replace_audio"]),
     mutates: true,
     allowedArguments: Object.freeze(["sourceAssetId", "audioAssetId", "voiceId", "parentVersionId", "operationId"])
   }),
   translate_video: Object.freeze({
     label: "Video translation",
-    names: Object.freeze(["translate_video", "video_translate"]),
+    names: Object.freeze(["create_video_translation", "get_video_translation", "list_video_translation_languages", "translate_video", "video_translate"]),
     mutates: true,
     allowedArguments: Object.freeze(["sourceAssetId", "locale", "glossaryId", "parentVersionId", "operationId"])
   }),
   remove_fillers: Object.freeze({
     label: "Filler-word removal",
-    names: Object.freeze(["remove_filler_words", "remove_fillers"]),
+    names: Object.freeze(["create_filler_word_removal", "get_filler_word_removal", "remove_filler_words", "remove_fillers"]),
     mutates: true,
     allowedArguments: Object.freeze(["sourceAssetId", "parentVersionId", "operationId"])
   }),
   brand_resources: Object.freeze({
     label: "Brand kits and glossaries",
-    names: Object.freeze(["list_brand_kits", "get_brand_kits", "list_glossaries", "get_glossaries"]),
+    names: Object.freeze(["list_brand_kits", "list_brand_glossaries", "get_brand_kits", "list_glossaries", "get_glossaries"]),
     mutates: false,
     allowedArguments: Object.freeze(["locale"])
   }),
   job_status: Object.freeze({
     label: "Generation status",
-    names: Object.freeze(["get_video_status", "get_generation_status", "get_job_status"]),
+    names: Object.freeze(["get_video", "get_video_agent_session", "get_model_video", "bulk_video_statuses", "get_video_status", "get_generation_status", "get_job_status"]),
     mutates: false,
     allowedArguments: Object.freeze(["providerJobId", "sessionId", "operationId"])
   })

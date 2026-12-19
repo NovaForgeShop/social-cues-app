@@ -73,20 +73,20 @@ function parseMcpPayload(body, contentType, expectedId) {
 }
 
 const argumentAliases = Object.freeze({
-  prompt: Object.freeze(["prompt", "message", "instructions"]),
+  prompt: Object.freeze(["prompt", "message", "instructions", "script"]),
   title: Object.freeze(["title", "name"]),
   brandKitId: Object.freeze(["brandKitId", "brand_kit_id"]),
   sessionId: Object.freeze(["sessionId", "session_id"]),
-  sourceAssetId: Object.freeze(["sourceAssetId", "source_asset_id", "video_id", "asset_id"]),
-  parentVersionId: Object.freeze(["parentVersionId", "parent_version_id"]),
+  sourceAssetId: Object.freeze(["sourceAssetId", "source_asset_id", "video_id", "asset_id", "resource_id"]),
+  parentVersionId: Object.freeze(["parentVersionId", "parent_version_id", "edit_version"]),
   avatarId: Object.freeze(["avatarId", "avatar_id"]),
-  imageAssetId: Object.freeze(["imageAssetId", "image_asset_id"]),
+  imageAssetId: Object.freeze(["imageAssetId", "image_asset_id", "image_url"]),
   voiceId: Object.freeze(["voiceId", "voice_id"]),
   templateId: Object.freeze(["templateId", "template_id"]),
-  audioAssetId: Object.freeze(["audioAssetId", "audio_asset_id"]),
-  locale: Object.freeze(["locale", "language", "target_language"]),
-  glossaryId: Object.freeze(["glossaryId", "glossary_id"]),
-  providerJobId: Object.freeze(["providerJobId", "provider_job_id", "job_id", "video_id"]),
+  audioAssetId: Object.freeze(["audioAssetId", "audio_asset_id", "audio_url"]),
+  locale: Object.freeze(["locale", "language", "target_language", "output_language"]),
+  glossaryId: Object.freeze(["glossaryId", "glossary_id", "brand_glossary_id"]),
+  providerJobId: Object.freeze(["providerJobId", "provider_job_id", "job_id", "video_id", "video_translation_id", "lipsync_id"]),
   operationId: Object.freeze(["operationId", "operation_id", "idempotency_key"])
 });
 
@@ -133,6 +133,8 @@ function normalizeLogicalArguments(action, args = {}, tool = {}) {
     const providerKey = (argumentAliases[logicalKey] || [logicalKey]).find(key => Object.prototype.hasOwnProperty.call(schemaProperties, key));
     if (!providerKey) {
       if (!Object.keys(schemaProperties).length && !definition.mutates) continue;
+      const required = Array.isArray(tool.inputSchema?.required) ? tool.inputSchema.required : [];
+      if (!required.includes(logicalKey) && !(argumentAliases[logicalKey] || []).some(alias => required.includes(alias))) continue;
       throw mcpError("mcp_schema_mismatch", `HeyGen did not advertise an input field for ${logicalKey}.`, 503);
     }
     const property = schemaProperties[providerKey] || {};
@@ -161,6 +163,26 @@ function payloadObject(result) {
     }
   }
   return result && typeof result === "object" ? result : {};
+}
+
+function heyGenPlanUpgradeRequired(result) {
+  const payload = payloadObject(result);
+  const haystack = [
+    payload.code,
+    payload.error,
+    payload.error_code,
+    payload.failure_code,
+    payload.message,
+    payload.failure_message,
+    result?.code,
+    result?.message
+  ].map(value => String(value || "")).join(" ");
+  if (/plan_upgrade_required/i.test(haystack)) return true;
+  try {
+    return /plan_upgrade_required/i.test(JSON.stringify(payload));
+  } catch {
+    return false;
+  }
 }
 
 function nestedCandidate(payload = {}) {
@@ -319,6 +341,13 @@ export function createHeyGenMcpClient({
       arguments: normalizeLogicalArguments(capabilityId, args, tool),
       _meta: args.operationId ? { operationId: String(args.operationId) } : undefined
     });
+    if (heyGenPlanUpgradeRequired(result)) {
+      throw mcpError(
+        "plan_upgrade_required",
+        "HeyGen requires a plan upgrade for that tool. Use create_video_from_avatar for a standard talking-avatar video.",
+        402
+      );
+    }
     if (result?.isError) throw mcpError("mcp_tool_failed", "HeyGen could not complete the requested operation.", 502);
     return { result, tools, capability };
   }

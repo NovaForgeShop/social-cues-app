@@ -19,7 +19,7 @@ const metadata = {
 
 const advertisedTools = [
   { name: "get_current_user", inputSchema: { type: "object", properties: {} } },
-  { name: "video_agent", inputSchema: { type: "object", properties: { prompt: { type: "string" }, operation_id: { type: "string" } }, required: ["prompt"] } }
+  { name: "create_video_agent", inputSchema: { type: "object", properties: { prompt: { type: "string" }, operation_id: { type: "string" } }, required: ["prompt"] } }
 ];
 
 function fixture({ identityAccountId = "provider-user-a", failIdentity = false, repository = null, createId = () => "account-r48" } = {}) {
@@ -73,7 +73,7 @@ function fixture({ identityAccountId = "provider-user-a", failIdentity = false, 
       mcpCalls += 1;
       return {
         outcome: { status: "processing", providerJobId: "provider-job-r48", sessionId: "session-r48" },
-        capability: { id: action, toolName: "video_agent" },
+        capability: { id: action, toolName: "create_video_agent" },
         receivedArgs: args
       };
     }
@@ -259,7 +259,7 @@ test("disconnect revokes only through advertised metadata and action calls remai
   });
   assert.deepEqual(invocation, {
     outcome: { status: "processing", providerJobId: "provider-job-r48", sessionId: "session-r48" },
-    capability: { id: "prompt_to_video", toolName: "video_agent" }
+    capability: { id: "prompt_to_video", toolName: "create_video_agent" }
   });
   const disconnected = await application.disconnect(completed.account);
   assert.deepEqual(disconnected.remoteRevocation, { attempted: true, state: "remote_revocation_confirmed" });
