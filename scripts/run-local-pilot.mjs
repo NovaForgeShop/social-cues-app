@@ -21,7 +21,7 @@ export function pilotEnvironment(config, parent = process.env) {
     E2E_USE_LOCAL_SERVER: "1", SOCIAL_CUES_TESTER_LOOP_PROVIDER_FIXTURE: "1",
     SOCIAL_CUES_TESTER_LOOP_SERVER_PROCESS: "1",
     SOCIAL_CUES_TESTER_LOOP_PROVIDER_FIXTURE_LOG: path.join(config.dataDir, "provider-fixture.jsonl"),
-    META_APP_ID: "123456789012345", META_APP_SECRET: "social-cues-e2e-meta-secret", META_API_VERSION: "v23.0",
+    META_APP_ID: "123456789012345", META_APP_SECRET: "social-cues-e2e-meta-secret", META_API_VERSION: "v26.0",
     OPENAI_API_KEY: "", NODE_OPTIONS: "--import=" + pathToFileURL(fixtureModule).href
   };
 }

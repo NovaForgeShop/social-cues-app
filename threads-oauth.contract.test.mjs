@@ -125,6 +125,13 @@ test("Threads redirect URI uses the configured site address, never the request h
   assert.match(exchange, /grant_type: "th_exchange_token"/);
   assert.match(exchange, /Threads long-lived token exchange returned no access token/);
   assert.match(exchange, /scopes: \[\.\.\.new Set\(\["threads_basic", \.\.\.returnedScopes\]\)\]/);
+  const scopes = block(serverSource, "const threadsScopes = [", "const xScopes = envScopeList(");
+  for (const scope of ["threads_basic", "threads_content_publish", "threads_manage_insights", "threads_manage_replies", "threads_read_replies"]) {
+    assert.match(scopes, new RegExp(`"${scope}"`));
+  }
+  for (const scope of ["threads_manage_mentions", "threads_keyword_search", "threads_profile_discovery", "threads_location_tagging", "threads_share_to_instagram"]) {
+    assert.doesNotMatch(scopes, new RegExp(`"${scope}"`));
+  }
 });
 
 test("Threads callback, long-lived exchange, refresh, and rejected state stay on the fake provider", async () => {
@@ -324,6 +331,7 @@ globalThis.fetch = async (input, init = {}) => {
       const location = new URL(start.headers.get("location"));
       assert.equal(location.hostname, "threads.net");
       assert.equal(location.searchParams.get("redirect_uri"), CANONICAL_THREADS_CALLBACK);
+      assert.equal(location.searchParams.get("scope"), "threads_basic,threads_content_publish,threads_manage_insights,threads_manage_replies,threads_read_replies");
       assert.equal(location.href.includes("attacker.example"), false);
       const state = location.searchParams.get("state");
       assert.ok(state);

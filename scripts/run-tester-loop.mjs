@@ -170,7 +170,7 @@ async function run() {
     // Never load production Meta credentials into an isolated browser regression run.
     META_APP_ID: '123456789012345',
     META_APP_SECRET: 'social-cues-e2e-meta-secret',
-    META_API_VERSION: 'v23.0',
+    META_API_VERSION: 'v26.0',
     // Browser regression runs must never inherit a paid production AI key.
     OPENAI_API_KEY: ''
   };

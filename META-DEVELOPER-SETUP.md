@@ -28,7 +28,7 @@ http://127.0.0.1:4177/api/oauth/meta/status
 PUBLIC_APP_URL=http://127.0.0.1:4177
 META_APP_ID=
 META_APP_SECRET=
-META_API_VERSION=v23.0
+META_API_VERSION=v26.0
 ```
 
 Do not put `META_APP_SECRET` in browser code or chat.

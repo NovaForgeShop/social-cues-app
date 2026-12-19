@@ -156,6 +156,9 @@ test("Twitch redirect URI is canonical, state is owner-bound, and the confidenti
   assert.ok(refresh.indexOf("twitchAccessTokenExpiresAt") < refresh.indexOf("account.credential = storedAccess"));
   assert.equal(serverSource.includes('"/api/oauth/twitch/debug'), false);
   assert.equal(serverSource.includes('"/api/oauth/twitch/diagnostic'), false);
+  const scopes = block(serverSource, "const twitchScopes = [", "const discordScopes = [");
+  assert.match(scopes, /"moderator:read:followers"/);
+  assert.doesNotMatch(scopes, /"analytics:read:games"/);
 });
 
 test("Twitch OAuth fails closed until the client id and secret are configured", async () => {

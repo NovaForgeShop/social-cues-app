@@ -141,6 +141,16 @@ test("Instagram Login redirect URI is canonical and the callback refuses signed 
   assert.match(exchange, /Instagram long-lived token exchange returned an unusable expiry/);
   assert.match(exchange, /accessToken: longToken\.access_token/);
   assert.doesNotMatch(exchange, /shortLivedAccessToken|exchangeWarning/);
+  assert.match(serverSource, /process\.env\.META_API_VERSION \|\| "v26.0"/);
+  assert.match(serverSource, /process\.env\.INSTAGRAM_API_VERSION \|\| metaApiVersion/);
+  const insights = block(serverSource, 'url.pathname === "/api/meta/insights/instagram"', 'url.pathname === "/api/meta/instagram/media"');
+  assert.match(insights, /fetchInstagramAccountInsights/);
+  assert.match(serverSource, /metric_type: "total_value"/);
+  assert.match(serverSource, /function normalizeInstagramMediaItem/);
+  assert.match(serverSource, /previewUrl: mediaUrl \|\| thumbnailUrl \|\| permalink \|\| null/);
+  const signedRequest = block(serverSource, "function metaSignedRequestSecrets(", "function metaSignedRequestUserId(");
+  assert.match(signedRequest, /instagramAppSecret/);
+  assert.match(signedRequest, /metaAppSecret/);
 });
 
 test("Instagram Login fails closed until its own app credentials are configured", async () => {
@@ -252,7 +262,11 @@ globalThis.fetch = async (input, init = {}) => {
       grantType,
       redirectUri: body.get("redirect_uri") || target.searchParams.get("redirect_uri") || "",
       code: body.get("code") || "",
-      accessToken
+      accessToken,
+      metric: target.searchParams.get("metric") || "",
+      metricType: target.searchParams.get("metric_type") || "",
+      period: target.searchParams.get("period") || "",
+      fields: target.searchParams.get("fields") || ""
     });
     if (target.hostname === "api.instagram.com" && pathName === "/oauth/access_token") {
       const code = body.get("code") || "";
@@ -311,6 +325,34 @@ globalThis.fetch = async (input, init = {}) => {
         username: "socialcues",
         account_type: "BUSINESS",
         media_count: 3
+      });
+    }
+    if (target.hostname === "graph.instagram.com" && pathName.endsWith("/insights")) {
+      const metric = target.searchParams.get("metric") || "";
+      const metricType = target.searchParams.get("metric_type") || "";
+      if (metric.includes("profile_views") && metricType !== "total_value") {
+        return jsonResponse({ error: { message: "profile_views requires metric_type=total_value" } }, 400);
+      }
+      if (metric.includes("reach") && metric.includes("profile_views")) {
+        return jsonResponse({ error: { message: "reach and profile_views cannot share one Insights query" } }, 400);
+      }
+      return jsonResponse({
+        data: metric.split(",").filter(Boolean).map(name => ({
+          name,
+          period: target.searchParams.get("period") || "day",
+          values: metricType === "total_value" ? undefined : [{ value: 12 }],
+          total_value: metricType === "total_value" ? { value: 7 } : undefined
+        }))
+      });
+    }
+    if (target.hostname === "graph.instagram.com" && pathName.endsWith("/media") && method === "GET") {
+      return jsonResponse({
+        data: [{
+          id: "ig-media-copyrighted-audio",
+          media_type: "VIDEO",
+          permalink: "https://www.instagram.com/reel/socialcues/",
+          thumbnail_url: "https://scontent.example.test/thumb.jpg"
+        }]
       });
     }
     return jsonResponse({ error_message: "unexpected Instagram path" }, 404);
@@ -461,7 +503,7 @@ globalThis.fetch = async (input, init = {}) => {
     assert.deepEqual(okCalls.map(call => `${call.method} ${call.path}`), [
       "POST /oauth/access_token",
       "GET /access_token",
-      "GET /v23.0/me"
+      "GET /v26.0/me"
     ]);
     assert.equal(okCalls[0].redirectUri, CANONICAL_INSTAGRAM_CALLBACK);
     assert.equal(okCalls[0].code, "ig-ok");
@@ -483,6 +525,25 @@ globalThis.fetch = async (input, init = {}) => {
     const quietAccounts = await fetch(`${base}/api/meta/instagram/accounts`, { headers: authHeaders });
     assert.equal(quietAccounts.status, 200);
     assert.equal((await readCalls()).some(call => call.path === "/refresh_access_token"), false);
+
+    const insightsResponse = await fetch(`${base}/api/meta/insights/instagram`, { headers: authHeaders });
+    const insightsBody = await insightsResponse.json();
+    assert.equal(insightsResponse.status, 200, JSON.stringify(insightsBody));
+    const insightCalls = (await readCalls()).filter(call => String(call.path || "").endsWith("/insights"));
+    assert.equal(insightCalls.length, 2);
+    assert.equal(insightCalls[0].metric, "reach");
+    assert.equal(insightCalls[0].metricType, "");
+    assert.equal(insightCalls[1].metric, "profile_views");
+    assert.equal(insightCalls[1].metricType, "total_value");
+    assert.equal(insightsBody.insights.some(item => item.name === "reach"), true);
+    assert.equal(insightsBody.insights.some(item => item.name === "profile_views"), true);
+
+    const mediaResponse = await fetch(`${base}/api/meta/instagram/media`, { headers: authHeaders });
+    const mediaBody = await mediaResponse.json();
+    assert.equal(mediaResponse.status, 200, JSON.stringify(mediaBody));
+    assert.equal(mediaBody.media[0].media_url, null);
+    assert.equal(mediaBody.media[0].previewUrl, "https://scontent.example.test/thumb.jpg");
+    assert.equal(mediaBody.media[0].permalink, "https://www.instagram.com/reel/socialcues/");
 
     const callCountAfterOk = (await readCalls()).length;
     const replay = await finishInstagram("ig-ok", started.state);
@@ -647,6 +708,39 @@ globalThis.fetch = async (input, init = {}) => {
     const health = await fetch(`${base}/health`);
     assert.equal(health.ok, true);
     assert.equal((await readCalls()).some(call => call.blocked), false);
+
+    const deletionPayload = Buffer.from(JSON.stringify({
+      algorithm: "HMAC-SHA256",
+      user_id: PROFILE_ID,
+      issued_at: Math.floor(Date.now() / 1000)
+    })).toString("base64url");
+    const metaSignature = crypto.createHmac("sha256", "meta-secret-must-not-be-used").update(deletionPayload).digest("base64url");
+    const facebookStyleDeauthorize = await fetch(`${base}/api/meta/deauthorize`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ signed_request: `${metaSignature}.${deletionPayload}` })
+    });
+    assert.equal(facebookStyleDeauthorize.status, 200, await facebookStyleDeauthorize.text());
+
+    const instagramSignature = crypto.createHmac("sha256", "ig-oauth-test-app-secret").update(deletionPayload).digest("base64url");
+    const instagramDeletion = await fetch(`${base}/api/meta/data-deletion`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ signed_request: `${instagramSignature}.${deletionPayload}` })
+    });
+    const instagramDeletionBody = await instagramDeletion.json();
+    assert.equal(instagramDeletion.status, 200, JSON.stringify(instagramDeletionBody));
+    assert.ok(instagramDeletionBody.confirmation_code);
+    const deletedAccounts = [];
+    const walkDeleted = value => {
+      if (!value || typeof value !== "object") return;
+      if (value.platform === "instagram" && String(value.providerAccountId || value.instagramUserId || "") === PROFILE_ID) deletedAccounts.push(value);
+      for (const child of Object.values(value)) walkDeleted(child);
+    };
+    walkDeleted(await readDocument());
+    assert.ok(deletedAccounts.length >= 1, "Instagram account missing after signed data deletion");
+    assert.equal(deletedAccounts[0].status, "deleted by user request");
+    assert.equal(deletedAccounts[0].credential, undefined);
   } finally {
     await stopChild(child);
     await rm(dataDir, { recursive: true, force: true });
