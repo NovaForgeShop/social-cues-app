@@ -178,6 +178,8 @@ test("Pinterest redirect URI is canonical, state is owner-bound, and the confide
   assert.doesNotMatch(serverSource, /source_type: mediaUrl\.match/);
   assert.match(serverSource, /Pinterest API v5 does not accept source_type video_url/);
   assert.match(serverSource, /source_type: "video_id"/);
+  assert.match(serverSource, /function pinterestMediaLooksLikeVideo/);
+  assert.match(serverSource, /mediaKind: item\.variant\.media\?\.type/);
 });
 
 test("Pinterest OAuth fails closed until the app id and secret are configured", async () => {

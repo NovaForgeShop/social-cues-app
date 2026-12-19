@@ -151,6 +151,8 @@ test("Instagram Login redirect URI is canonical and the callback refuses signed 
   const signedRequest = block(serverSource, "function metaSignedRequestSecrets(", "function metaSignedRequestUserId(");
   assert.match(signedRequest, /instagramAppSecret/);
   assert.match(signedRequest, /metaAppSecret/);
+  assert.match(serverSource, /function persistMetaSignedRequestDisconnect/);
+  assert.match(serverSource, /parseMetaSignedRequestDetails/);
 });
 
 test("Instagram Login fails closed until its own app credentials are configured", async () => {
@@ -734,7 +736,9 @@ globalThis.fetch = async (input, init = {}) => {
     const deletedAccounts = [];
     const walkDeleted = value => {
       if (!value || typeof value !== "object") return;
-      if (value.platform === "instagram" && String(value.providerAccountId || value.instagramUserId || "") === PROFILE_ID) deletedAccounts.push(value);
+      if (value.platform === "instagram" && (value.status === "deleted by user request" || String(value.providerAccountId || value.instagramUserId || "") === PROFILE_ID)) {
+        deletedAccounts.push(value);
+      }
       for (const child of Object.values(value)) walkDeleted(child);
     };
     walkDeleted(await readDocument());

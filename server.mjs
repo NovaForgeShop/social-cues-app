@@ -505,7 +505,8 @@ const threadsScopes = [
   "threads_content_publish",
   "threads_manage_insights",
   "threads_manage_replies",
-  "threads_read_replies"
+  "threads_read_replies",
+  "threads_keyword_search"
 ];
 
 const xScopes = envScopeList("X_OAUTH_SCOPES", [
@@ -10545,8 +10546,10 @@ function metaSignedRequestSignature(encodedPayload, secret) {
     .replace(/=+$/, "");
 }
 
-function parseMetaSignedRequest(signedRequest) {
-  const secrets = metaSignedRequestSecrets();
+function parseMetaSignedRequestDetails(signedRequest) {
+  const secrets = [];
+  if (instagramAppSecret) secrets.push({ source: "instagram", secret: instagramAppSecret });
+  if (metaAppSecret && metaAppSecret !== instagramAppSecret) secrets.push({ source: "meta", secret: metaAppSecret });
   if (!secrets.length) throw new Error("META_APP_SECRET or INSTAGRAM_APP_SECRET is required to verify data deletion requests.");
   const [encodedSignature, encodedPayload] = String(signedRequest || "").split(".");
   if (!encodedSignature || !encodedPayload) throw new Error("Missing signed_request.");
@@ -10556,21 +10559,32 @@ function parseMetaSignedRequest(signedRequest) {
     throw new Error("Unsupported signed_request algorithm.");
   }
 
-  const matched = secrets.some(secret => timingSafeEqualText(encodedSignature, metaSignedRequestSignature(encodedPayload, secret)));
+  const matched = secrets.find(item => timingSafeEqualText(encodedSignature, metaSignedRequestSignature(encodedPayload, item.secret)));
   if (!matched) throw new Error("Invalid signed_request signature.");
-  return payload;
+  return { payload, source: matched.source };
+}
+
+function parseMetaSignedRequest(signedRequest) {
+  return parseMetaSignedRequestDetails(signedRequest).payload;
 }
 
 function metaSignedRequestUserId(payload = {}) {
   return String(payload.user_id || payload.user?.id || payload.user?.user_id || "").trim();
 }
 
-function metaSignedRequestOwnerKeys(model = {}, metaUserId = "") {
+function instagramLoginAccount(account = {}) {
+  return account.oauthProvider === "instagram";
+}
+
+function metaSignedRequestOwnerKeys(model = {}, metaUserId = "", source = "meta") {
   const ownerUserIds = new Set();
   const workspaceIds = new Set();
   for (const account of model.connectedAccounts || []) {
-    const instagramLogin = account.platform === "instagram" || account.oauthProvider === "instagram";
-    if (account.platform !== "meta" && !instagramLogin) continue;
+    if (source === "instagram") {
+      if (!instagramLoginAccount(account)) continue;
+    } else if (account.platform !== "meta") {
+      continue;
+    }
     const accountIds = [account.providerAccountId, account.instagramUserId].map(value => String(value || ""));
     if (!accountIds.includes(String(metaUserId || ""))) continue;
     if (account.ownerUserId) ownerUserIds.add(String(account.ownerUserId));
@@ -10579,22 +10593,113 @@ function metaSignedRequestOwnerKeys(model = {}, metaUserId = "") {
   return { ownerUserIds, workspaceIds };
 }
 
-function accountMatchesMetaSignedRequest(model = {}, account = {}, metaUserId = "") {
+function accountMatchesMetaSignedRequest(model = {}, account = {}, metaUserId = "", source = "meta") {
   if (!metaUserId || !account) return false;
-  const instagramLogin = account.platform === "instagram" || account.oauthProvider === "instagram";
-  const platformMatches = ["meta", "facebook"].includes(account.platform) || account.oauthProvider === "meta" || instagramLogin;
+  if (source === "instagram") {
+    if (!instagramLoginAccount(account)) return false;
+    return String(account.providerAccountId || "") === String(metaUserId)
+      || String(account.instagramUserId || "") === String(metaUserId);
+  }
+  const platformMatches = ["meta", "facebook"].includes(account.platform) || account.oauthProvider === "meta";
   if (!platformMatches) return false;
-  if ((account.platform === "meta" || instagramLogin) && (
-    String(account.providerAccountId || "") === String(metaUserId)
-    || String(account.instagramUserId || "") === String(metaUserId)
-  )) return true;
+  if (account.platform === "meta" && String(account.providerAccountId || "") === String(metaUserId)) return true;
 
-  const { ownerUserIds, workspaceIds } = metaSignedRequestOwnerKeys(model, metaUserId);
+  const { ownerUserIds, workspaceIds } = metaSignedRequestOwnerKeys(model, metaUserId, "meta");
   if (account.ownerUserId && ownerUserIds.has(String(account.ownerUserId))) return true;
   if (account.workspaceId && workspaceIds.has(String(account.workspaceId))) return true;
 
   const legacySingleUserMeta = !hasOwnerMarker(account) && String(model.metaConnection?.userId || "") === String(metaUserId);
   return Boolean(legacySingleUserMeta);
+}
+
+function authUserById(model = {}, userId = "") {
+  return (model.authUsers || []).find(item => String(item.id || "") === String(userId || "")
+    || String(item.supabaseUserId || "") === String(userId || "")) || null;
+}
+
+async function metaSignedRequestOwnerUsers(sharedModel = {}, metaUserId = "", source = "meta") {
+  const users = [];
+  const seen = new Set();
+  const addUser = user => {
+    if (!user?.id || seen.has(String(user.id))) return;
+    seen.add(String(user.id));
+    users.push(user);
+  };
+  for (const account of sharedModel.connectedAccounts || []) {
+    if (!accountMatchesMetaSignedRequest(sharedModel, account, metaUserId, source)) continue;
+    addUser(authUserById(sharedModel, account.ownerUserId));
+  }
+  if (supabaseEnabled) {
+    const rows = await optionalSupabaseRequest(`/connected_accounts?provider_account_id=eq.${encodeURIComponent(metaUserId)}&select=id,workspace_id,user_id,platform,provider_account_id&limit=50`);
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (source === "instagram" && row.platform && row.platform !== "instagram") continue;
+      if (source !== "instagram" && row.platform && !["meta", "facebook", "instagram"].includes(row.platform)) continue;
+      const user = (sharedModel.authUsers || []).find(item =>
+        [row.user_id, row.workspace_id].some(value => value && [item.id, item.supabaseUserId, item.workspaceId].map(String).includes(String(value)))
+      );
+      addUser(user);
+    }
+    for (const user of sharedModel.authUsers || []) {
+      const workspaceModel = await workspaceModelForRegistryWrite(sharedModel, user);
+      if ((workspaceModel.connectedAccounts || []).some(account => accountMatchesMetaSignedRequest(workspaceModel, account, metaUserId, source))) {
+        addUser(user);
+      }
+    }
+  }
+  return users;
+}
+
+function disconnectMetaSignedRequestAccount(account, mode = "deauthorize") {
+  if (mode === "delete") {
+    account.status = "deleted by user request";
+    account.connectedAt = null;
+    delete account.oauthProvider;
+    delete account.oauthCode;
+    delete account.accessToken;
+    delete account.refreshToken;
+    delete account.token;
+    delete account.credential;
+    delete account.refreshCredential;
+    delete account.tokenType;
+    delete account.tokenExpiresAt;
+    delete account.providerAccountId;
+    delete account.parentFacebookPageId;
+    account.scopes = [];
+    account.tokenDeletedAt = new Date().toISOString();
+    return;
+  }
+  account.status = "deauthorized";
+  account.connectedAt = null;
+  account.scopes = [];
+  account.tokenDeletedAt = new Date().toISOString();
+  for (const key of ["credential", "refreshCredential", "token", "accessToken", "refreshToken", "oauthCode", "tokenType", "tokenExpiresAt"]) {
+    delete account[key];
+  }
+}
+
+function disconnectMatchingMetaSignedRequestAccounts(model, metaUserId, source, mode) {
+  if (!Array.isArray(model?.connectedAccounts)) return;
+  for (const account of model.connectedAccounts) {
+    if (accountMatchesMetaSignedRequest(model, account, metaUserId, source)) {
+      disconnectMetaSignedRequestAccount(account, mode);
+    }
+  }
+}
+
+async function persistMetaSignedRequestDisconnect(sharedModel, metaUserId, source, mode) {
+  disconnectMatchingMetaSignedRequestAccounts(sharedModel, metaUserId, source, mode);
+  const owners = await metaSignedRequestOwnerUsers(sharedModel, metaUserId, source);
+  const context = requestModelContext.getStore();
+  for (const user of owners) {
+    if (context) context.localActor = user;
+    const workspaceModel = await modelForSession({ user }, sharedModel);
+    if (workspaceModel !== sharedModel) {
+      disconnectMatchingMetaSignedRequestAccounts(workspaceModel, metaUserId, source, mode);
+    }
+    workspaceModel.integrations = workspaceModel.integrations || {};
+    workspaceModel.integrations.meta = mode === "delete" ? "User data deletion callback received" : "Meta deauthorization callback received";
+    await saveModelForUser(workspaceModel, user);
+  }
 }
 
 function oauthTokenEncryptionKeyMaterial() {
@@ -11543,7 +11648,16 @@ function pinterestLooksLikeVideoUrl(mediaUrl = "") {
   return /\.(mp4|mov|m4v)(\?|$)/i.test(String(mediaUrl || ""));
 }
 
-function pinterestPinMediaSource({ mediaUrl = "", videoId = "", coverImageUrl = "" } = {}) {
+function pinterestMediaLooksLikeVideo({ mediaUrl = "", mediaKind = "", mimeType = "", videoUrl = "" } = {}) {
+  const kind = String(mediaKind || "").trim().toLowerCase();
+  const mime = String(mimeType || "").trim().toLowerCase();
+  if (kind === "video" || kind.startsWith("video/") || kind.startsWith("video")) return true;
+  if (mime.startsWith("video/")) return true;
+  if (videoUrl && String(mediaUrl || "").trim() === String(videoUrl).trim()) return true;
+  return pinterestLooksLikeVideoUrl(mediaUrl);
+}
+
+function pinterestPinMediaSource({ mediaUrl = "", videoId = "", coverImageUrl = "", mediaKind = "", mimeType = "", videoUrl = "" } = {}) {
   const normalizedVideoId = String(videoId || "").trim();
   const normalizedCover = String(coverImageUrl || "").trim();
   const normalizedMediaUrl = String(mediaUrl || "").trim();
@@ -11564,7 +11678,7 @@ function pinterestPinMediaSource({ mediaUrl = "", videoId = "", coverImageUrl = 
       }
     };
   }
-  if (normalizedMediaUrl && pinterestLooksLikeVideoUrl(normalizedMediaUrl)) {
+  if (normalizedMediaUrl && pinterestMediaLooksLikeVideo({ mediaUrl: normalizedMediaUrl, mediaKind, mimeType, videoUrl })) {
     return {
       ok: false,
       error: "Pinterest API v5 does not accept source_type video_url. Register the video with POST /v5/media, wait until status is succeeded, then create the Pin with source_type video_id and cover_image_url.",
@@ -15338,8 +15452,20 @@ async function noteCanvaRefreshFailure(model, account, error, user = null) {
   account.needsReconnect = true;
   account.refreshError = message;
   try {
+    await reloadCanvaAccountCredentials(model, account, user);
+    if (account.needsReconnect && account.refreshError === message && account.status !== "connected") return;
+    account.needsReconnect = true;
+    account.refreshError = message;
     await markProviderReconnectNeeded(model, account, "Canva", message, user);
-  } catch {
+  } catch (saveError) {
+    if (/workspace_revision_conflict/.test(String(saveError?.code || saveError?.message || ""))) {
+      const context = requestModelContext.getStore();
+      if (context) context.persistenceError = null;
+      await reloadCanvaAccountCredentials(model, account, user).catch(() => {});
+      account.needsReconnect = true;
+      account.refreshError = account.refreshError || message;
+      return;
+    }
     account.status = "not connected";
     account.connectedAt = null;
     account.lastTokenError = message;
@@ -15398,7 +15524,8 @@ function applyCanvaAccountCredentials(target, source) {
 }
 
 async function reloadCanvaAccountCredentials(model, account, user = null) {
-  const latestModel = await loadModel();
+  const sharedModel = await getModel();
+  const latestModel = user ? await modelForSession({ user }, sharedModel) : sharedModel;
   const latest = usableProviderAccount(latestModel, "canva", { user })
     || (latestModel.connectedAccounts || []).find(item =>
       item.platform === "canva"
@@ -15415,19 +15542,28 @@ async function refreshCanvaAccount(model, account, user = null) {
   const lockKey = canvaRefreshLockKey(account, user);
   const inflight = canvaRefreshInFlight.get(lockKey);
   if (inflight) {
-    await inflight;
-    await reloadCanvaAccountCredentials(model, account, user);
+    const refreshed = await inflight;
+    applyCanvaAccountCredentials(account, refreshed);
+    const modelAccount = usableProviderAccount(model, "canva", { user });
+    if (modelAccount && modelAccount !== account) applyCanvaAccountCredentials(modelAccount, refreshed);
     return account;
   }
-  let release;
-  const pending = new Promise(resolve => {
-    release = resolve;
+  let resolvePending;
+  let rejectPending;
+  const pending = new Promise((resolve, reject) => {
+    resolvePending = resolve;
+    rejectPending = reject;
   });
+  pending.catch(() => {});
   canvaRefreshInFlight.set(lockKey, pending);
   try {
-    return await refreshCanvaAccountUnlocked(model, account, user);
+    const refreshed = await refreshCanvaAccountUnlocked(model, account, user);
+    resolvePending(refreshed);
+    return refreshed;
+  } catch (error) {
+    rejectPending(error);
+    throw error;
   } finally {
-    release();
     if (canvaRefreshInFlight.get(lockKey) === pending) canvaRefreshInFlight.delete(lockKey);
   }
 }
@@ -21765,7 +21901,10 @@ async function attemptQueuedVariantPublish(model, item, options = {}) {
       const mediaSource = pinterestPinMediaSource({
         mediaUrl,
         videoId: item.variant.pinterestMediaId || item.variant.videoId || "",
-        coverImageUrl: item.variant.coverImageUrl || item.variant.pinterestCoverImageUrl || item.variant.imageUrl || ""
+        coverImageUrl: item.variant.coverImageUrl || item.variant.pinterestCoverImageUrl || item.variant.imageUrl || "",
+        mediaKind: item.variant.media?.type || item.variant.media?.kind || item.variant.mediaKind || item.variant.kind || "",
+        mimeType: item.variant.media?.contentType || item.variant.media?.mimeType || item.variant.contentType || item.variant.mimeType || "",
+        videoUrl: item.variant.videoUrl || ""
       });
       if (!mediaSource.ok) {
         return publishBlocked("pinterest", item, mediaSource.error, {
@@ -22589,6 +22728,8 @@ async function route(req, res) {
       } catch (error) {
         refreshError = error.message;
         account = usableProviderAccount(model, "canva", { user: session.user });
+        const context = requestModelContext.getStore();
+        if (context) context.persistenceError = null;
       }
     }
     refreshError = refreshError || account?.refreshError || null;
@@ -23355,8 +23496,11 @@ async function route(req, res) {
     }
 
     let payload;
+    let signedRequestSource = "meta";
     try {
-      payload = parseMetaSignedRequest(signedRequest);
+      const verified = parseMetaSignedRequestDetails(signedRequest);
+      payload = verified.payload;
+      signedRequestSource = verified.source;
     } catch (error) {
       return json(res, 400, { ok: false, error: error.message });
     }
@@ -23368,25 +23512,16 @@ async function route(req, res) {
     model.metaDeauthorizationRequests.push({
       id: uid("meta-deauth"),
       userId: metaUserId,
+      source: signedRequestSource,
       issuedAt: payload.issued_at || null,
       receivedAt: new Date().toISOString()
     });
-    if (Array.isArray(model.connectedAccounts)) {
-      for (const account of model.connectedAccounts) {
-        if (accountMatchesMetaSignedRequest(model, account, metaUserId)) {
-          account.status = "deauthorized";
-          account.connectedAt = null;
-          account.scopes = [];
-          account.tokenDeletedAt = new Date().toISOString();
-          for (const key of ["credential", "refreshCredential", "token", "accessToken", "refreshToken", "oauthCode", "tokenType", "tokenExpiresAt"]) {
-            delete account[key];
-          }
-        }
-      }
-    }
+    await persistMetaSignedRequestDisconnect(model, metaUserId, signedRequestSource, "deauthorize");
     model.integrations = model.integrations || {};
     model.integrations.meta = "Meta deauthorization callback received";
-    await saveModel(model);
+    const context = requestModelContext.getStore();
+    if (context?.localActor) await saveModelForUser(model, context.localActor);
+    else await saveModel(model);
     return json(res, 200, { ok: true });
   }
 
@@ -23411,8 +23546,11 @@ async function route(req, res) {
     }
 
     let payload;
+    let signedRequestSource = "meta";
     try {
-      payload = parseMetaSignedRequest(signedRequest);
+      const verified = parseMetaSignedRequestDetails(signedRequest);
+      payload = verified.payload;
+      signedRequestSource = verified.source;
     } catch (error) {
       return json(res, 400, { ok: false, error: error.message });
     }
@@ -23425,34 +23563,17 @@ async function route(req, res) {
     model.metaDeletionRequests.push({
       confirmationCode,
       userId: metaUserId,
+      source: signedRequestSource,
       issuedAt: payload.issued_at || null,
       receivedAt: new Date().toISOString()
     });
 
-    if (Array.isArray(model.connectedAccounts)) {
-      for (const account of model.connectedAccounts) {
-        if (accountMatchesMetaSignedRequest(model, account, metaUserId)) {
-          account.status = "deleted by user request";
-          account.connectedAt = null;
-          delete account.oauthProvider;
-          delete account.oauthCode;
-          delete account.accessToken;
-          delete account.refreshToken;
-          delete account.token;
-          delete account.credential;
-          delete account.refreshCredential;
-          delete account.tokenType;
-          delete account.tokenExpiresAt;
-          delete account.providerAccountId;
-          delete account.parentFacebookPageId;
-          account.scopes = [];
-          account.tokenDeletedAt = new Date().toISOString();
-        }
-      }
-    }
+    await persistMetaSignedRequestDisconnect(model, metaUserId, signedRequestSource, "delete");
     model.integrations = model.integrations || {};
     model.integrations.meta = "User data deletion callback received";
-    await saveModel(model);
+    const context = requestModelContext.getStore();
+    if (context?.localActor) await saveModelForUser(model, context.localActor);
+    else await saveModel(model);
 
     return json(res, 200, {
       url: metaDataDeletionStatusUri(confirmationCode),

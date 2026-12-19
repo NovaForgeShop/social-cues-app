@@ -8562,10 +8562,10 @@ try {
 
   const threadsStatus = await request("/api/oauth/threads/status");
   if (!threadsStatus.ok || !threadsStatus.redirectUri.includes("/api/oauth/threads/callback")) throw new Error("threads status failed");
-  for (const scope of ["threads_basic", "threads_content_publish", "threads_manage_insights", "threads_manage_replies", "threads_read_replies"]) {
+  for (const scope of ["threads_basic", "threads_content_publish", "threads_manage_insights", "threads_manage_replies", "threads_read_replies", "threads_keyword_search"]) {
     if (!threadsStatus.scopes.includes(scope)) throw new Error(`threads status missing ${scope}`);
   }
-  for (const scope of ["threads_manage_mentions", "threads_keyword_search", "threads_profile_discovery", "threads_location_tagging", "threads_share_to_instagram"]) {
+  for (const scope of ["threads_manage_mentions", "threads_profile_discovery", "threads_location_tagging", "threads_share_to_instagram"]) {
     if (threadsStatus.scopes.includes(scope)) throw new Error(`threads default OAuth should not request unused scope ${scope}`);
   }
   if (!threadsStatus.blockedRedirectFix?.exactValue?.endsWith("/api/oauth/threads/callback") || threadsStatus.blockedRedirectFix.errorCode !== 1349168) throw new Error("threads redirect whitelist guidance missing");

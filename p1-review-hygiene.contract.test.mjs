@@ -45,14 +45,17 @@ test("Instagram Login signed_request verification accepts the Instagram App Secr
   const parser = block(serverSource, "function metaSignedRequestSecrets(", "function metaSignedRequestUserId(");
   assert.match(parser, /instagramAppSecret/);
   assert.match(parser, /metaAppSecret/);
-  assert.match(serverSource, /account.platform === "instagram" \|\| account.oauthProvider === "instagram"/);
+  assert.match(serverSource, /function persistMetaSignedRequestDisconnect/);
+  assert.match(serverSource, /saveModelForUser\(workspaceModel, user\)/);
+  assert.match(serverSource, /source === "instagram"/);
+  assert.match(serverSource, /if \(!instagramLoginAccount\(account\)\) return false/);
 });
 
 test("default OAuth scopes match the live endpoints for Threads, Pinterest, Twitch, Etsy, and Canva", () => {
   const threads = block(serverSource, "const threadsScopes = [", "const xScopes = envScopeList(");
   assert.deepEqual(
     [...threads.matchAll(/"([^"]+)"/g)].map(match => match[1]),
-    ["threads_basic", "threads_content_publish", "threads_manage_insights", "threads_manage_replies", "threads_read_replies"]
+    ["threads_basic", "threads_content_publish", "threads_manage_insights", "threads_manage_replies", "threads_read_replies", "threads_keyword_search"]
   );
 
   const pinterest = block(serverSource, "const pinterestScopes = [", "const canvaScopes = [");
@@ -77,4 +80,30 @@ test("default OAuth scopes match the live endpoints for Threads, Pinterest, Twit
   }
   assert.match(serverSource, /const canvaRefreshInFlight = new Map\(\)/);
   assert.match(serverSource, /async function refreshCanvaAccountUnlocked/);
+  const refresh = block(serverSource, "async function refreshCanvaAccount(", "async function refreshCanvaAccountUnlocked(");
+  assert.match(refresh, /applyCanvaAccountCredentials\(account, refreshed\)/);
+  assert.match(refresh, /rejectPending\(error\)/);
+  assert.doesNotMatch(refresh, /loadModel\(/);
+  const reload = block(serverSource, "async function reloadCanvaAccountCredentials(", "async function refreshCanvaAccount(");
+  assert.match(reload, /modelForSession/);
+  assert.doesNotMatch(reload, /loadModel\(/);
+});
+
+test("Pinterest video detection treats extensionless hosted provider videos as video", () => {
+  const helpers = block(serverSource, "function pinterestLooksLikeVideoUrl(", "function shopifyJsonObject(");
+  const loaded = new Function(`${helpers}; return { pinterestPinMediaSource, pinterestMediaLooksLikeVideo };`)();
+  const hostedVideo = loaded.pinterestPinMediaSource({
+    mediaUrl: "https://socialcuesapp.com/api/media/provider/hosted-video-token",
+    mediaKind: "video",
+    mimeType: "video/mp4"
+  });
+  assert.equal(hostedVideo.ok, false);
+  assert.match(hostedVideo.error, /does not accept source_type video_url/);
+  const hostedImage = loaded.pinterestPinMediaSource({
+    mediaUrl: "https://socialcuesapp.com/api/media/provider/hosted-image-token",
+    mediaKind: "image",
+    mimeType: "image/jpeg"
+  });
+  assert.equal(hostedImage.ok, true);
+  assert.equal(hostedImage.media_source.source_type, "image_url");
 });
