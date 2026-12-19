@@ -30,7 +30,7 @@ const REFRESHED_TOKEN = "synthetic-canva-access-refreshed";
 const ROTATED_TOKEN = "synthetic-canva-access-rotated";
 const ROTATED_REFRESH = "synthetic-canva-refresh-rotated";
 const SAVE_FAIL_TOKEN = "synthetic-canva-access-save-fail";
-const SCOPES = "asset:read design:meta:read design:content:write profile:read";
+const SCOPES = "asset:read design:meta:read design:content:read profile:read";
 const FOUR_HOURS = 14400;
 const SOON_SECONDS = 180;
 const HUGE_SECONDS = 24 * 60 * 60 + 1;
@@ -202,6 +202,15 @@ test("Canva redirect URI is canonical and PKCE stays on the server", () => {
   assert.equal(serverSource.includes('"/api/oauth/canva/debug'), false);
   assert.equal(serverSource.includes('"/api/oauth/canva/diagnostic'), false);
   assert.equal(serverSource.includes('"/api/canva/debug'), false);
+  const scopes = block(serverSource, "const canvaScopes = [", "const shopifyScopes = [");
+  for (const scope of ["asset:read", "brandtemplate:meta:read", "brandtemplate:content:read", "design:meta:read", "design:content:read", "folder:read", "profile:read"]) {
+    assert.match(scopes, new RegExp(`"${scope}"`));
+  }
+  for (const scope of ["asset:write", "design:content:write", "folder:write", "comment:read", "comment:write"]) {
+    assert.doesNotMatch(scopes, new RegExp(`"${scope}"`));
+  }
+  assert.match(refresh, /canvaRefreshInFlight/);
+  assert.match(serverSource, /function canvaRefreshLockKey/);
 });
 
 test("Canva OAuth fails closed until the client id and secret are configured", async () => {
@@ -376,14 +385,20 @@ globalThis.fetch = async (input, init = {}) => {
       const mode = (await readFile(modePath, "utf8").catch(() => "keep-refresh")).trim();
       const grantType = form.get("grant_type") || "";
       if (grantType === "refresh_token") {
-        if (mode === "fail") return jsonResponse({ error: "invalid_grant", error_description: "Canva refresh rejected by synthetic provider" }, 400);
+        if (mode === "fail") {
+          await new Promise(resolve => setTimeout(resolve, 150));
+          return jsonResponse({ error: "invalid_grant", error_description: "Canva refresh rejected by synthetic provider" }, 400);
+        }
         if (mode === "malformed") return new Response("null", { status: 200, headers: { "Content-Type": "application/json" } });
         if (mode === "html") return new Response("<html><img src=x onerror=alert(1)></html>", { status: 502, headers: { "Content-Type": "text/html" } });
         if (mode === "empty") return new Response("", { status: 200, headers: { "Content-Type": "application/json" } });
         if (mode === "bad-expiry") return jsonResponse(tokenBody("${ROTATED_TOKEN}", "", "nope"));
         if (mode === "save-fail") return jsonResponse(tokenBody("${SAVE_FAIL_TOKEN}", "${ROTATED_REFRESH}", ${SOON_SECONDS}));
         if (mode === "rotate") return jsonResponse(tokenBody("${ROTATED_TOKEN}", "${ROTATED_REFRESH}", ${SOON_SECONDS}));
-        if (mode === "keep-refresh") return jsonResponse(tokenBody("${REFRESHED_TOKEN}", "", ${SOON_SECONDS}));
+        if (mode === "keep-refresh") {
+          await new Promise(resolve => setTimeout(resolve, 150));
+          return jsonResponse(tokenBody("${REFRESHED_TOKEN}", "", ${SOON_SECONDS}));
+        }
         return jsonResponse({ error: "invalid_request", error_description: "unexpected refresh mode" }, 400);
       }
       if (form.get("redirect_uri") !== "${CANONICAL_CALLBACK}") {
@@ -543,7 +558,10 @@ globalThis.fetch = async (input, init = {}) => {
       assert.equal(location.searchParams.get("code_challenge_method"), "S256");
       assert.match(location.searchParams.get("scope") || "", /design:meta:read/);
       assert.match(location.searchParams.get("scope") || "", /profile:read/);
-      assert.match(location.searchParams.get("scope") || "", /design:content:write/);
+      assert.match(location.searchParams.get("scope") || "", /design:content:read/);
+      assert.doesNotMatch(location.searchParams.get("scope") || "", /design:content:write/);
+      assert.doesNotMatch(location.searchParams.get("scope") || "", /asset:write/);
+      assert.doesNotMatch(location.searchParams.get("scope") || "", /comment:write/);
       assert.equal(location.searchParams.has("code_verifier"), false);
       assert.equal(location.href.includes(CLIENT_SECRET), false);
       assert.equal(location.href.includes("attacker.example"), false);
@@ -773,8 +791,12 @@ globalThis.fetch = async (input, init = {}) => {
     assert.ok(secondsUntil(soonAccount.tokenExpiresAt) > 60 && secondsUntil(soonAccount.tokenExpiresAt) < SOON_SECONDS + 30, soonAccount.tokenExpiresAt);
 
     await writeFile(mockMode, "keep-refresh\n");
-    const kept = await fetch(`${base}/api/oauth/canva/status`, { headers: authHeaders });
+    const [kept, keptAgain] = await Promise.all([
+      fetch(`${base}/api/oauth/canva/status`, { headers: authHeaders }),
+      fetch(`${base}/api/oauth/canva/status`, { headers: authHeaders })
+    ]);
     assert.equal(kept.status, 200, await kept.text());
+    assert.equal(keptAgain.status, 200, await keptAgain.text());
     const keepCalls = (await readCalls()).filter(call => call.grantType === "refresh_token");
     assert.equal(keepCalls.length, 1);
     assert.equal(keepCalls[0].refreshToken, SOON_REFRESH);
@@ -802,16 +824,26 @@ globalThis.fetch = async (input, init = {}) => {
     await writeFile(mockMode, "fail\n");
     const stableAccess = decryptCredential(rotatedAccount.credential);
     const stableRefresh = decryptCredential(rotatedAccount.refreshCredential);
-    const failed = await fetch(`${base}/api/oauth/canva/status`, { headers: authHeaders });
+    const failCallsBefore = (await readCalls()).filter(call => call.grantType === "refresh_token").length;
+    const [failed, failedAgain] = await Promise.all([
+      fetch(`${base}/api/oauth/canva/status`, { headers: authHeaders }),
+      fetch(`${base}/api/oauth/canva/status`, { headers: authHeaders })
+    ]);
     const failedBody = await failed.json();
+    const failedAgainBody = await failedAgain.json();
     assert.equal(failed.status, 200, JSON.stringify(failedBody));
+    assert.equal(failedAgain.status, 200, JSON.stringify(failedAgainBody));
     assert.equal(failedBody.connectionState?.needsReconnect, true);
+    assert.equal(failedAgainBody.connectionState?.needsReconnect, true);
     assert.match(failedBody.refreshError || "", /Canva refresh rejected by synthetic provider/);
-    assert.equal(child.exitCode, null, output.text);
+    assert.match(failedAgainBody.refreshError || "", /Canva refresh rejected by synthetic provider/);
+    assert.equal((await readCalls()).filter(call => call.grantType === "refresh_token").length, failCallsBefore + 1);
     const failedAccount = await storedCanvaAccount();
     assert.equal(decryptCredential(failedAccount.credential), stableAccess);
     assert.equal(decryptCredential(failedAccount.refreshCredential), stableRefresh);
     assert.equal(failedAccount.needsReconnect, true);
+
+    assert.equal(child.exitCode, null, output.text);
 
     await writeFile(mockMode, "malformed\n");
     const malformed = await fetch(`${base}/api/oauth/canva/status`, { headers: authHeaders });

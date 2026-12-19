@@ -31,7 +31,7 @@ const REFRESHED_TOKEN = `${USER_ID}.synthetic-etsy-access-refreshed`;
 const ROTATED_TOKEN = `${USER_ID}.synthetic-etsy-access-rotated`;
 const ROTATED_REFRESH = "synthetic-etsy-refresh-rotated";
 const SAVE_FAIL_TOKEN = `${USER_ID}.synthetic-etsy-access-save-fail`;
-const SCOPES = "shops_r listings_r listings_w transactions_r email_r";
+const SCOPES = "shops_r listings_r transactions_r";
 const HOUR = 3600;
 const SOON_SECONDS = 120;
 const HUGE_SECONDS = 24 * 60 * 60 + 1;
@@ -202,6 +202,12 @@ test("Etsy redirect URI is canonical and PKCE stays on the server", () => {
   assert.equal(serverSource.includes('"/api/oauth/etsy/debug'), false);
   assert.equal(serverSource.includes('"/api/oauth/etsy/diagnostic'), false);
   assert.equal(serverSource.includes('"/api/etsy/debug'), false);
+  const scopes = block(serverSource, "const etsyScopes = [", "const linkedInIdentityScopes = [");
+  assert.match(scopes, /"shops_r"/);
+  assert.match(scopes, /"listings_r"/);
+  assert.match(scopes, /"transactions_r"/);
+  assert.doesNotMatch(scopes, /"listings_w"/);
+  assert.doesNotMatch(scopes, /"email_r"/);
 });
 
 test("Etsy OAuth fails closed until the keystring is configured", async () => {
@@ -555,6 +561,8 @@ globalThis.fetch = async (input, init = {}) => {
       assert.equal(location.searchParams.get("code_challenge_method"), "S256");
       assert.match(location.searchParams.get("scope") || "", /shops_r/);
       assert.match(location.searchParams.get("scope") || "", /transactions_r/);
+      assert.doesNotMatch(location.searchParams.get("scope") || "", /listings_w/);
+      assert.doesNotMatch(location.searchParams.get("scope") || "", /email_r/);
       assert.equal(location.searchParams.has("code_verifier"), false);
       assert.equal(location.href.includes(SHARED_SECRET), false);
       assert.equal(location.href.includes("attacker.example"), false);

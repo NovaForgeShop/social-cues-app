@@ -289,7 +289,7 @@ const releaseReadinessGates = Object.freeze({
 const corsOrigin = new URL(publicAppUrl).origin;
 const metaAppId = envValue("META_APP_ID");
 const metaAppSecret = envValue("META_APP_SECRET");
-const metaApiVersion = process.env.META_API_VERSION || "v23.0";
+const metaApiVersion = process.env.META_API_VERSION || "v26.0";
 const instagramPublicAppUrl = (process.env.INSTAGRAM_PUBLIC_APP_URL || publicAppUrl).replace(/\/$/, "");
 const instagramAppId = envValue("INSTAGRAM_APP_ID");
 const instagramAppSecret = envValue("INSTAGRAM_APP_SECRET");
@@ -505,13 +505,9 @@ const threadsScopes = [
   "threads_basic",
   "threads_content_publish",
   "threads_manage_insights",
-  "threads_manage_mentions",
   "threads_manage_replies",
   "threads_read_replies",
-  "threads_keyword_search",
-  "threads_profile_discovery",
-  "threads_location_tagging",
-  "threads_share_to_instagram"
+  "threads_keyword_search"
 ];
 
 const xScopes = envScopeList("X_OAUTH_SCOPES", [
@@ -656,22 +652,16 @@ const pinterestScopes = [
   "boards:read",
   "boards:write",
   "pins:read",
-  "pins:write",
-  "ads:read"
+  "pins:write"
 ];
 
 const canvaScopes = [
   "asset:read",
-  "asset:write",
   "brandtemplate:meta:read",
   "brandtemplate:content:read",
   "design:meta:read",
   "design:content:read",
-  "design:content:write",
   "folder:read",
-  "folder:write",
-  "comment:read",
-  "comment:write",
   "profile:read"
 ];
 
@@ -684,9 +674,7 @@ const shopifyScopes = [
 const etsyScopes = [
   "shops_r",
   "listings_r",
-  "listings_w",
-  "transactions_r",
-  "email_r"
+  "transactions_r"
 ];
 
 const linkedInIdentityScopes = [
@@ -725,7 +713,7 @@ const patreonScopes = envScopeList("PATREON_OAUTH_SCOPES", [
 const twitchScopes = [
   "user:read:email",
   "channel:read:subscriptions",
-  "analytics:read:games",
+  "moderator:read:followers",
   "clips:edit"
 ];
 
@@ -1877,12 +1865,12 @@ function providerTruthCapabilities(platformId, account = null) {
     youtube: () => hasAnyScope(account, ["https://www.googleapis.com/auth/yt-analytics.readonly", "yt-analytics.readonly"]),
     x: () => hasAnyScope(account, ["tweet.read", "users.read"]),
     tiktok: () => hasAnyScope(account, ["video.list"]),
-    pinterest: () => hasAnyScope(account, ["pins:read", "boards:read", "ads:read"]),
+    pinterest: () => hasAnyScope(account, ["pins:read", "boards:read", "user_accounts:read"]),
     shopify: () => hasAnyScope(account, ["read_products", "read_marketing_events"]),
     etsy: () => hasAnyScope(account, ["listings_r", "shops_r"]),
     linkedin: () => hasAnyScope(account, ["r_organization_social", "r_member_profileanalytics", "r_member_postanalytics"]),
     patreon: () => hasAnyScope(account, ["campaigns.members", "campaigns.posts"]),
-    twitch: () => hasAnyScope(account, ["analytics:read:extensions", "analytics:read:games", "channel:read:subscriptions", "user:read:broadcast"]),
+    twitch: () => hasAnyScope(account, ["analytics:read:extensions", "moderator:read:followers", "channel:read:subscriptions", "user:read:broadcast"]),
     discord: () => hasAnyScope(account, ["identify", "guilds"]),
     canva: () => hasAnyScope(account, ["design:meta:read", "asset:read"])
   }[platformId]?.() || false;
@@ -10556,8 +10544,30 @@ function timingSafeEqualText(left, right) {
   return leftBuffer.length === rightBuffer.length && crypto.timingSafeEqual(leftBuffer, rightBuffer);
 }
 
-function parseMetaSignedRequest(signedRequest) {
-  if (!metaAppSecret) throw new Error("META_APP_SECRET is required to verify data deletion requests.");
+function metaSignedRequestSecrets() {
+  const secrets = [];
+  // Instagram Login deauthorize and data-deletion callbacks are signed with the
+  // Instagram App Secret. Facebook Login callbacks keep using META_APP_SECRET.
+  if (instagramAppSecret) secrets.push(instagramAppSecret);
+  if (metaAppSecret && metaAppSecret !== instagramAppSecret) secrets.push(metaAppSecret);
+  return secrets;
+}
+
+function metaSignedRequestSignature(encodedPayload, secret) {
+  return crypto
+    .createHmac("sha256", secret)
+    .update(encodedPayload)
+    .digest("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+}
+
+function parseMetaSignedRequestDetails(signedRequest) {
+  const secrets = [];
+  if (instagramAppSecret) secrets.push({ source: "instagram", secret: instagramAppSecret });
+  if (metaAppSecret && metaAppSecret !== instagramAppSecret) secrets.push({ source: "meta", secret: metaAppSecret });
+  if (!secrets.length) throw new Error("META_APP_SECRET or INSTAGRAM_APP_SECRET is required to verify data deletion requests.");
   const [encodedSignature, encodedPayload] = String(signedRequest || "").split(".");
   if (!encodedSignature || !encodedPayload) throw new Error("Missing signed_request.");
 
@@ -10566,46 +10576,147 @@ function parseMetaSignedRequest(signedRequest) {
     throw new Error("Unsupported signed_request algorithm.");
   }
 
-  const expected = crypto
-    .createHmac("sha256", metaAppSecret)
-    .update(encodedPayload)
-    .digest("base64")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/, "");
+  const matched = secrets.find(item => timingSafeEqualText(encodedSignature, metaSignedRequestSignature(encodedPayload, item.secret)));
+  if (!matched) throw new Error("Invalid signed_request signature.");
+  return { payload, source: matched.source };
+}
 
-  if (!timingSafeEqualText(encodedSignature, expected)) throw new Error("Invalid signed_request signature.");
-  return payload;
+function parseMetaSignedRequest(signedRequest) {
+  return parseMetaSignedRequestDetails(signedRequest).payload;
 }
 
 function metaSignedRequestUserId(payload = {}) {
   return String(payload.user_id || payload.user?.id || payload.user?.user_id || "").trim();
 }
 
-function metaSignedRequestOwnerKeys(model = {}, metaUserId = "") {
+function instagramLoginAccount(account = {}) {
+  return account.oauthProvider === "instagram";
+}
+
+function metaSignedRequestOwnerKeys(model = {}, metaUserId = "", source = "meta") {
   const ownerUserIds = new Set();
   const workspaceIds = new Set();
   for (const account of model.connectedAccounts || []) {
-    if (account.platform !== "meta") continue;
-    if (String(account.providerAccountId || "") !== String(metaUserId || "")) continue;
+    if (source === "instagram") {
+      if (!instagramLoginAccount(account)) continue;
+    } else if (account.platform !== "meta") {
+      continue;
+    }
+    const accountIds = [account.providerAccountId, account.instagramUserId].map(value => String(value || ""));
+    if (!accountIds.includes(String(metaUserId || ""))) continue;
     if (account.ownerUserId) ownerUserIds.add(String(account.ownerUserId));
     if (account.workspaceId) workspaceIds.add(String(account.workspaceId));
   }
   return { ownerUserIds, workspaceIds };
 }
 
-function accountMatchesMetaSignedRequest(model = {}, account = {}, metaUserId = "") {
+function accountMatchesMetaSignedRequest(model = {}, account = {}, metaUserId = "", source = "meta") {
   if (!metaUserId || !account) return false;
+  if (source === "instagram") {
+    if (!instagramLoginAccount(account)) return false;
+    return String(account.providerAccountId || "") === String(metaUserId)
+      || String(account.instagramUserId || "") === String(metaUserId);
+  }
   const platformMatches = ["meta", "facebook"].includes(account.platform) || account.oauthProvider === "meta";
   if (!platformMatches) return false;
   if (account.platform === "meta" && String(account.providerAccountId || "") === String(metaUserId)) return true;
 
-  const { ownerUserIds, workspaceIds } = metaSignedRequestOwnerKeys(model, metaUserId);
+  const { ownerUserIds, workspaceIds } = metaSignedRequestOwnerKeys(model, metaUserId, "meta");
   if (account.ownerUserId && ownerUserIds.has(String(account.ownerUserId))) return true;
   if (account.workspaceId && workspaceIds.has(String(account.workspaceId))) return true;
 
   const legacySingleUserMeta = !hasOwnerMarker(account) && String(model.metaConnection?.userId || "") === String(metaUserId);
   return Boolean(legacySingleUserMeta);
+}
+
+function authUserById(model = {}, userId = "") {
+  return (model.authUsers || []).find(item => String(item.id || "") === String(userId || "")
+    || String(item.supabaseUserId || "") === String(userId || "")) || null;
+}
+
+async function metaSignedRequestOwnerUsers(sharedModel = {}, metaUserId = "", source = "meta") {
+  const users = [];
+  const seen = new Set();
+  const addUser = user => {
+    if (!user?.id || seen.has(String(user.id))) return;
+    seen.add(String(user.id));
+    users.push(user);
+  };
+  for (const account of sharedModel.connectedAccounts || []) {
+    if (!accountMatchesMetaSignedRequest(sharedModel, account, metaUserId, source)) continue;
+    addUser(authUserById(sharedModel, account.ownerUserId));
+  }
+  if (supabaseEnabled) {
+    const rows = await optionalSupabaseRequest(`/connected_accounts?provider_account_id=eq.${encodeURIComponent(metaUserId)}&select=id,workspace_id,user_id,platform,provider_account_id&limit=50`);
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (source === "instagram" && row.platform && row.platform !== "instagram") continue;
+      if (source !== "instagram" && row.platform && !["meta", "facebook", "instagram"].includes(row.platform)) continue;
+      const user = (sharedModel.authUsers || []).find(item =>
+        [row.user_id, row.workspace_id].some(value => value && [item.id, item.supabaseUserId, item.workspaceId].map(String).includes(String(value)))
+      );
+      addUser(user);
+    }
+    for (const user of sharedModel.authUsers || []) {
+      const workspaceModel = await workspaceModelForRegistryWrite(sharedModel, user);
+      if ((workspaceModel.connectedAccounts || []).some(account => accountMatchesMetaSignedRequest(workspaceModel, account, metaUserId, source))) {
+        addUser(user);
+      }
+    }
+  }
+  return users;
+}
+
+function disconnectMetaSignedRequestAccount(account, mode = "deauthorize") {
+  if (mode === "delete") {
+    account.status = "deleted by user request";
+    account.connectedAt = null;
+    delete account.oauthProvider;
+    delete account.oauthCode;
+    delete account.accessToken;
+    delete account.refreshToken;
+    delete account.token;
+    delete account.credential;
+    delete account.refreshCredential;
+    delete account.tokenType;
+    delete account.tokenExpiresAt;
+    delete account.providerAccountId;
+    delete account.parentFacebookPageId;
+    account.scopes = [];
+    account.tokenDeletedAt = new Date().toISOString();
+    return;
+  }
+  account.status = "deauthorized";
+  account.connectedAt = null;
+  account.scopes = [];
+  account.tokenDeletedAt = new Date().toISOString();
+  for (const key of ["credential", "refreshCredential", "token", "accessToken", "refreshToken", "oauthCode", "tokenType", "tokenExpiresAt"]) {
+    delete account[key];
+  }
+}
+
+function disconnectMatchingMetaSignedRequestAccounts(model, metaUserId, source, mode) {
+  if (!Array.isArray(model?.connectedAccounts)) return;
+  for (const account of model.connectedAccounts) {
+    if (accountMatchesMetaSignedRequest(model, account, metaUserId, source)) {
+      disconnectMetaSignedRequestAccount(account, mode);
+    }
+  }
+}
+
+async function persistMetaSignedRequestDisconnect(sharedModel, metaUserId, source, mode) {
+  disconnectMatchingMetaSignedRequestAccounts(sharedModel, metaUserId, source, mode);
+  const owners = await metaSignedRequestOwnerUsers(sharedModel, metaUserId, source);
+  const context = requestModelContext.getStore();
+  for (const user of owners) {
+    if (context) context.localActor = user;
+    const workspaceModel = await modelForSession({ user }, sharedModel);
+    if (workspaceModel !== sharedModel) {
+      disconnectMatchingMetaSignedRequestAccounts(workspaceModel, metaUserId, source, mode);
+    }
+    workspaceModel.integrations = workspaceModel.integrations || {};
+    workspaceModel.integrations.meta = mode === "delete" ? "User data deletion callback received" : "Meta deauthorization callback received";
+    await saveModelForUser(workspaceModel, user);
+  }
 }
 
 function oauthTokenEncryptionKeyMaterial() {
@@ -11548,6 +11659,58 @@ async function pinterestApi(pathname, params = {}, accessToken = "", options = {
     throw new Error(pinterestProviderMessage(body, response.status, body ? `Pinterest API ${response.status}` : "Pinterest API returned an unusable response."));
   }
   return body;
+}
+
+function pinterestLooksLikeVideoUrl(mediaUrl = "") {
+  return /\.(mp4|mov|m4v)(\?|$)/i.test(String(mediaUrl || ""));
+}
+
+function pinterestMediaLooksLikeVideo({ mediaUrl = "", mediaKind = "", mimeType = "", videoUrl = "" } = {}) {
+  const kind = String(mediaKind || "").trim().toLowerCase();
+  const mime = String(mimeType || "").trim().toLowerCase();
+  if (kind === "video" || kind.startsWith("video/") || kind.startsWith("video")) return true;
+  if (mime.startsWith("video/")) return true;
+  if (videoUrl && String(mediaUrl || "").trim() === String(videoUrl).trim()) return true;
+  return pinterestLooksLikeVideoUrl(mediaUrl);
+}
+
+function pinterestPinMediaSource({ mediaUrl = "", videoId = "", coverImageUrl = "", mediaKind = "", mimeType = "", videoUrl = "" } = {}) {
+  const normalizedVideoId = String(videoId || "").trim();
+  const normalizedCover = String(coverImageUrl || "").trim();
+  const normalizedMediaUrl = String(mediaUrl || "").trim();
+  if (normalizedVideoId) {
+    if (!normalizedCover) {
+      return {
+        ok: false,
+        error: "Pinterest video Pins require cover_image_url together with source_type video_id.",
+        requiredFields: ["media_id", "cover_image_url"]
+      };
+    }
+    return {
+      ok: true,
+      media_source: {
+        source_type: "video_id",
+        media_id: normalizedVideoId,
+        cover_image_url: normalizedCover
+      }
+    };
+  }
+  if (normalizedMediaUrl && pinterestMediaLooksLikeVideo({ mediaUrl: normalizedMediaUrl, mediaKind, mimeType, videoUrl })) {
+    return {
+      ok: false,
+      error: "Pinterest API v5 does not accept source_type video_url. Register the video with POST /v5/media, wait until status is succeeded, then create the Pin with source_type video_id and cover_image_url.",
+      requiredFlow: [
+        "POST /v5/media with media_type video",
+        "Upload the video bytes to the returned upload_url",
+        "Poll GET /v5/media/{media_id} until status is succeeded",
+        "POST /v5/pins with media_source.source_type video_id and cover_image_url"
+      ]
+    };
+  }
+  if (normalizedMediaUrl) {
+    return { ok: true, media_source: { source_type: "image_url", url: normalizedMediaUrl } };
+  }
+  return { ok: true, media_source: null };
 }
 
 function shopifyJsonObject(value) {
@@ -15306,8 +15469,20 @@ async function noteCanvaRefreshFailure(model, account, error, user = null) {
   account.needsReconnect = true;
   account.refreshError = message;
   try {
+    await reloadCanvaAccountCredentials(model, account, user);
+    if (account.needsReconnect && account.refreshError === message && account.status !== "connected") return;
+    account.needsReconnect = true;
+    account.refreshError = message;
     await markProviderReconnectNeeded(model, account, "Canva", message, user);
-  } catch {
+  } catch (saveError) {
+    if (/workspace_revision_conflict/.test(String(saveError?.code || saveError?.message || ""))) {
+      const context = requestModelContext.getStore();
+      if (context) context.persistenceError = null;
+      await reloadCanvaAccountCredentials(model, account, user).catch(() => {});
+      account.needsReconnect = true;
+      account.refreshError = account.refreshError || message;
+      return;
+    }
     account.status = "not connected";
     account.connectedAt = null;
     account.lastTokenError = message;
@@ -15335,7 +15510,82 @@ function restoreCanvaAccountSnapshot(account, previous) {
   else delete account.tokenValid;
 }
 
+const canvaRefreshInFlight = new Map();
+
+function canvaRefreshLockKey(account = {}, user = null) {
+  const owner = String(user?.id || account.ownerUserId || "local");
+  const accountId = String(account.providerAccountId || account.id || "canva");
+  return `${owner}:${accountId}`;
+}
+
+function applyCanvaAccountCredentials(target, source) {
+  if (!target || !source) return target;
+  target.credential = source.credential;
+  target.credentialUpdatedAt = source.credentialUpdatedAt;
+  target.refreshCredential = source.refreshCredential;
+  target.tokenType = source.tokenType;
+  target.tokenExpiresAt = source.tokenExpiresAt;
+  target.scopes = source.scopes;
+  target.status = source.status;
+  target.connectedAt = source.connectedAt;
+  target.connectionEvidence = source.connectionEvidence;
+  if (source.needsReconnect) target.needsReconnect = source.needsReconnect;
+  else delete target.needsReconnect;
+  if (source.lastTokenError) target.lastTokenError = source.lastTokenError;
+  else delete target.lastTokenError;
+  if (source.refreshError) target.refreshError = source.refreshError;
+  else delete target.refreshError;
+  if (source.tokenValid === false) target.tokenValid = false;
+  else delete target.tokenValid;
+  return target;
+}
+
+async function reloadCanvaAccountCredentials(model, account, user = null) {
+  const sharedModel = await getModel();
+  const latestModel = user ? await modelForSession({ user }, sharedModel) : sharedModel;
+  const latest = usableProviderAccount(latestModel, "canva", { user })
+    || (latestModel.connectedAccounts || []).find(item =>
+      item.platform === "canva"
+      && String(item.providerAccountId || "") === String(account.providerAccountId || "")
+    );
+  if (latest) applyCanvaAccountCredentials(account, latest);
+  const modelAccount = usableProviderAccount(model, "canva", { user });
+  if (modelAccount && modelAccount !== account) applyCanvaAccountCredentials(modelAccount, account);
+  return account;
+}
+
 async function refreshCanvaAccount(model, account, user = null) {
+  if (!account) throw new Error("No Canva account is stored.");
+  const lockKey = canvaRefreshLockKey(account, user);
+  const inflight = canvaRefreshInFlight.get(lockKey);
+  if (inflight) {
+    const refreshed = await inflight;
+    applyCanvaAccountCredentials(account, refreshed);
+    const modelAccount = usableProviderAccount(model, "canva", { user });
+    if (modelAccount && modelAccount !== account) applyCanvaAccountCredentials(modelAccount, refreshed);
+    return account;
+  }
+  let resolvePending;
+  let rejectPending;
+  const pending = new Promise((resolve, reject) => {
+    resolvePending = resolve;
+    rejectPending = reject;
+  });
+  pending.catch(() => {});
+  canvaRefreshInFlight.set(lockKey, pending);
+  try {
+    const refreshed = await refreshCanvaAccountUnlocked(model, account, user);
+    resolvePending(refreshed);
+    return refreshed;
+  } catch (error) {
+    rejectPending(error);
+    throw error;
+  } finally {
+    if (canvaRefreshInFlight.get(lockKey) === pending) canvaRefreshInFlight.delete(lockKey);
+  }
+}
+
+async function refreshCanvaAccountUnlocked(model, account, user = null) {
   if (!account) throw new Error("No Canva account is stored.");
   const refreshToken = refreshTokenForCanvaAccount(account);
   if (!refreshToken) throw new Error("Canva refresh token is missing. Reconnect Canva OAuth.");
@@ -17660,6 +17910,78 @@ async function publishInstagramMediaContainer(account, creationId, preferMe = fa
     const publish = await instagramLoginMeGraph(account, "/media_publish", { creation_id: creationId }, { method: "POST" });
     return { ...publish, socialCuesEndpoint: "me:/media_publish", fallbackReason: error.message };
   }
+}
+
+const INSTAGRAM_MEDIA_FIELDS = "id,caption,media_type,media_product_type,media_url,permalink,thumbnail_url,timestamp,username";
+const INSTAGRAM_TOTAL_VALUE_METRICS = new Set([
+  "profile_views",
+  "profile_links_taps",
+  "accounts_engaged",
+  "total_interactions",
+  "likes",
+  "comments",
+  "shares",
+  "saves",
+  "replies",
+  "reposts",
+  "views",
+  "follows_and_unfollows"
+]);
+
+function instagramInsightMetricList(metric = "") {
+  return String(metric || "")
+    .split(",")
+    .map(item => item.trim())
+    .filter(Boolean);
+}
+
+function instagramInsightsQueryPlan(metric = "reach,profile_views", period = "day", metricType = "") {
+  const metrics = instagramInsightMetricList(metric);
+  const requestedType = String(metricType || "").trim();
+  const totalValueMetrics = metrics.filter(name => INSTAGRAM_TOTAL_VALUE_METRICS.has(name) || requestedType === "total_value");
+  const timeSeriesMetrics = metrics.filter(name => !totalValueMetrics.includes(name));
+  const queries = [];
+  if (timeSeriesMetrics.length) {
+    const query = { metric: timeSeriesMetrics.join(","), period };
+    if (requestedType && requestedType !== "total_value") query.metric_type = requestedType;
+    queries.push(query);
+  }
+  if (totalValueMetrics.length) {
+    queries.push({ metric: totalValueMetrics.join(","), period, metric_type: "total_value" });
+  }
+  return queries;
+}
+
+async function fetchInstagramAccountInsights(account, options = {}) {
+  const queries = instagramInsightsQueryPlan(options.metric, options.period, options.metricType);
+  const insights = [];
+  for (const query of queries) {
+    const body = await instagramAccountGraph(account, "/insights", query);
+    insights.push(...(Array.isArray(body?.data) ? body.data : []));
+  }
+  return { insights, queries };
+}
+
+function normalizeInstagramMediaItem(item = {}) {
+  const mediaUrl = String(item.media_url || "").trim();
+  const thumbnailUrl = String(item.thumbnail_url || "").trim();
+  const permalink = String(item.permalink || "").trim();
+  return {
+    ...item,
+    media_url: mediaUrl || null,
+    thumbnail_url: thumbnailUrl || null,
+    permalink: permalink || null,
+    previewUrl: mediaUrl || thumbnailUrl || permalink || null,
+    mediaUrlAvailable: Boolean(mediaUrl)
+  };
+}
+
+async function readInstagramMediaItem(account, mediaId) {
+  if (!mediaId) return null;
+  const fetched = await (account?.oauthProvider === "instagram"
+    ? instagramGraph(`/${mediaId}`, { fields: INSTAGRAM_MEDIA_FIELDS }, await maybeRefreshInstagramAccountToken(account))
+    : metaGraph(`/${mediaId}`, { fields: INSTAGRAM_MEDIA_FIELDS }, tokenForMetaAccount(account)));
+  return normalizeInstagramMediaItem(fetched || { id: mediaId });
 }
 
 async function waitForInstagramContainer(account, containerId, options = {}) {
@@ -21946,12 +22268,26 @@ async function attemptQueuedVariantPublish(model, item, options = {}) {
         || await publishableVariantMediaUrl(model, item.variant, "video", options.user || null)
         || item.variant.imageUrl || item.variant.videoUrl || "";
       const destinationLink = item.variant.destinationUrl || item.campaign.destinationUrl || brandHomeUrl;
+      const mediaSource = pinterestPinMediaSource({
+        mediaUrl,
+        videoId: item.variant.pinterestMediaId || item.variant.videoId || "",
+        coverImageUrl: item.variant.coverImageUrl || item.variant.pinterestCoverImageUrl || item.variant.imageUrl || "",
+        mediaKind: item.variant.media?.type || item.variant.media?.kind || item.variant.mediaKind || item.variant.kind || "",
+        mimeType: item.variant.media?.contentType || item.variant.media?.mimeType || item.variant.contentType || item.variant.mimeType || "",
+        videoUrl: item.variant.videoUrl || ""
+      });
+      if (!mediaSource.ok) {
+        return publishBlocked("pinterest", item, mediaSource.error, {
+          requiredFlow: mediaSource.requiredFlow,
+          requiredFields: mediaSource.requiredFields
+        });
+      }
       const pinDraft = {
         board_id: item.variant.pinterestBoardId || null,
         title,
         description,
         link: destinationLink,
-        media_source: mediaUrl ? { source_type: mediaUrl.match(/\.(mp4|mov|m4v)(\?|$)/i) ? "video_url" : "image_url", url: mediaUrl } : null
+        media_source: mediaSource.media_source
       };
       if (!live) return { ok: true, provider: "pinterest", dryRun: true, account: publicAccount(account), wouldCreatePin: pinDraft, ...base };
       return publishBlocked("pinterest", item, "Live Pinterest Pin creation is intentionally held for a dedicated explicit-approval board and media workflow.", { wouldCreatePin: pinDraft });
@@ -22762,6 +23098,8 @@ async function route(req, res) {
       } catch (error) {
         refreshError = error.message;
         account = usableProviderAccount(model, "canva", { user: session.user });
+        const context = requestModelContext.getStore();
+        if (context) context.persistenceError = null;
       }
     }
     refreshError = refreshError || account?.refreshError || null;
@@ -23510,7 +23848,7 @@ async function route(req, res) {
   if (url.pathname === "/api/meta/deauthorize" && req.method === "GET") {
     return json(res, 200, {
       ok: true,
-      configured: Boolean(metaAppSecret),
+      configured: Boolean(metaAppSecret || instagramAppSecret),
       callback: metaDeauthorizeUri(req),
       method: "POST",
       expects: "signed_request"
@@ -23528,8 +23866,11 @@ async function route(req, res) {
     }
 
     let payload;
+    let signedRequestSource = "meta";
     try {
-      payload = parseMetaSignedRequest(signedRequest);
+      const verified = parseMetaSignedRequestDetails(signedRequest);
+      payload = verified.payload;
+      signedRequestSource = verified.source;
     } catch (error) {
       return json(res, 400, { ok: false, error: error.message });
     }
@@ -23541,32 +23882,23 @@ async function route(req, res) {
     model.metaDeauthorizationRequests.push({
       id: uid("meta-deauth"),
       userId: metaUserId,
+      source: signedRequestSource,
       issuedAt: payload.issued_at || null,
       receivedAt: new Date().toISOString()
     });
-    if (Array.isArray(model.connectedAccounts)) {
-      for (const account of model.connectedAccounts) {
-        if (accountMatchesMetaSignedRequest(model, account, metaUserId)) {
-          account.status = "deauthorized";
-          account.connectedAt = null;
-          account.scopes = [];
-          account.tokenDeletedAt = new Date().toISOString();
-          for (const key of ["credential", "refreshCredential", "token", "accessToken", "refreshToken", "oauthCode", "tokenType", "tokenExpiresAt"]) {
-            delete account[key];
-          }
-        }
-      }
-    }
+    await persistMetaSignedRequestDisconnect(model, metaUserId, signedRequestSource, "deauthorize");
     model.integrations = model.integrations || {};
     model.integrations.meta = "Meta deauthorization callback received";
-    await saveModel(model);
+    const context = requestModelContext.getStore();
+    if (context?.localActor) await saveModelForUser(model, context.localActor);
+    else await saveModel(model);
     return json(res, 200, { ok: true });
   }
 
   if (url.pathname === "/api/meta/data-deletion" && req.method === "GET") {
     return json(res, 200, {
       ok: true,
-      configured: Boolean(metaAppSecret),
+      configured: Boolean(metaAppSecret || instagramAppSecret),
       callback: metaDataDeletionUri(req),
       method: "POST",
       expects: "signed_request"
@@ -23584,8 +23916,11 @@ async function route(req, res) {
     }
 
     let payload;
+    let signedRequestSource = "meta";
     try {
-      payload = parseMetaSignedRequest(signedRequest);
+      const verified = parseMetaSignedRequestDetails(signedRequest);
+      payload = verified.payload;
+      signedRequestSource = verified.source;
     } catch (error) {
       return json(res, 400, { ok: false, error: error.message });
     }
@@ -23598,34 +23933,17 @@ async function route(req, res) {
     model.metaDeletionRequests.push({
       confirmationCode,
       userId: metaUserId,
+      source: signedRequestSource,
       issuedAt: payload.issued_at || null,
       receivedAt: new Date().toISOString()
     });
 
-    if (Array.isArray(model.connectedAccounts)) {
-      for (const account of model.connectedAccounts) {
-        if (accountMatchesMetaSignedRequest(model, account, metaUserId)) {
-          account.status = "deleted by user request";
-          account.connectedAt = null;
-          delete account.oauthProvider;
-          delete account.oauthCode;
-          delete account.accessToken;
-          delete account.refreshToken;
-          delete account.token;
-          delete account.credential;
-          delete account.refreshCredential;
-          delete account.tokenType;
-          delete account.tokenExpiresAt;
-          delete account.providerAccountId;
-          delete account.parentFacebookPageId;
-          account.scopes = [];
-          account.tokenDeletedAt = new Date().toISOString();
-        }
-      }
-    }
+    await persistMetaSignedRequestDisconnect(model, metaUserId, signedRequestSource, "delete");
     model.integrations = model.integrations || {};
     model.integrations.meta = "User data deletion callback received";
-    await saveModel(model);
+    const context = requestModelContext.getStore();
+    if (context?.localActor) await saveModelForUser(model, context.localActor);
+    else await saveModel(model);
 
     return json(res, 200, {
       url: metaDataDeletionStatusUri(confirmationCode),
@@ -31139,8 +31457,48 @@ async function route(req, res) {
     const ig = selectedProviderAccount(model, "instagram", session?.user || null);
     const metric = url.searchParams.get("metric") || "reach,profile_views";
     const period = url.searchParams.get("period") || "day";
-    const body = await instagramAccountGraph(ig, "/insights", { metric, period });
-    return json(res, 200, { ok: true, account: publicMetaAccount(ig), insights: body.data || [] });
+    const metricType = url.searchParams.get("metric_type") || "";
+    try {
+      const result = await fetchInstagramAccountInsights(ig, { metric, period, metricType });
+      return json(res, 200, {
+        ok: true,
+        account: publicMetaAccount(ig),
+        insights: result.insights,
+        queries: result.queries
+      });
+    } catch (error) {
+      return json(res, 400, {
+        ok: false,
+        provider: "instagram",
+        error: error.message,
+        metric,
+        period,
+        validMetricHint: "Query time-series metrics such as reach with period=day, and request profile_views with metric_type=total_value."
+      });
+    }
+  }
+
+  if (url.pathname === "/api/meta/instagram/media" && req.method === "GET") {
+    const sharedModel = await getModel();
+    const session = await entitledSessionFromRequest(sharedModel, req);
+    if (runtimeMode === "vercel" && !session) return appAccessRequiredResponse(res);
+    const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    const gate = metaGate(model, "instagram_basic_profile", { platform: "instagram" });
+    if (!gate.ready) return respondGate(res, gate);
+    const ig = selectedProviderAccount(model, "instagram", session?.user || null);
+    try {
+      const body = await instagramAccountGraph(ig, "/media", {
+        fields: INSTAGRAM_MEDIA_FIELDS,
+        limit: String(Math.max(1, Math.min(Number(url.searchParams.get("limit") || 12), 25)))
+      });
+      return json(res, 200, {
+        ok: true,
+        account: publicMetaAccount(ig),
+        media: (body.data || []).map(normalizeInstagramMediaItem)
+      });
+    } catch (error) {
+      return json(res, 400, { ok: false, provider: "instagram", error: error.message });
+    }
   }
 
   if (url.pathname === "/api/meta/publish/facebook/readiness" && req.method === "GET") {
@@ -31219,7 +31577,8 @@ async function route(req, res) {
     const container = await createInstagramMediaContainer(ig, containerPayload);
     const containerStatus = await waitForInstagramContainer(ig, container.id, { maxAttempts: videoUrl ? 20 : 8, delayMs: videoUrl ? 5000 : 2500 });
     const publish = await publishInstagramMediaContainer(ig, container.id, container.socialCuesEndpoint === "me:/media");
-    return json(res, 200, { ok: true, dryRun: false, account: publicMetaAccount(ig), container, containerStatus, publish });
+    const media = publish?.id ? await readInstagramMediaItem(ig, publish.id).catch(() => normalizeInstagramMediaItem({ id: publish.id })) : null;
+    return json(res, 200, { ok: true, dryRun: false, account: publicMetaAccount(ig), container, containerStatus, publish, media });
   }
 
   if (url.pathname === "/api/meta/ads/report" && req.method === "GET") {

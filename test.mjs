@@ -1362,7 +1362,7 @@ async function runMetaOAuthStartScenario() {
     const testingScopes = (testingUrl.searchParams.get("scope") || "").split(",").filter(Boolean);
     for (const [label, redirect] of [["normal", normalUrl], ["testing", testingUrl]]) {
       if (redirect.hostname !== "www.facebook.com"
-        || redirect.pathname !== "/v23.0/dialog/oauth"
+        || redirect.pathname !== "/v26.0/dialog/oauth"
         || redirect.searchParams.get("client_id") !== SYNTHETIC_META_START_APP_ID
         || redirect.searchParams.get("redirect_uri") !== "https://socialcuesapp.com/api/oauth/meta/callback"
         || redirect.searchParams.get("auth_type") !== "rerequest"
@@ -8562,8 +8562,11 @@ try {
 
   const threadsStatus = await request("/api/oauth/threads/status");
   if (!threadsStatus.ok || !threadsStatus.redirectUri.includes("/api/oauth/threads/callback")) throw new Error("threads status failed");
-  for (const scope of ["threads_content_publish", "threads_manage_insights", "threads_manage_mentions", "threads_manage_replies", "threads_read_replies", "threads_keyword_search", "threads_profile_discovery", "threads_location_tagging", "threads_share_to_instagram"]) {
+  for (const scope of ["threads_basic", "threads_content_publish", "threads_manage_insights", "threads_manage_replies", "threads_read_replies", "threads_keyword_search"]) {
     if (!threadsStatus.scopes.includes(scope)) throw new Error(`threads status missing ${scope}`);
+  }
+  for (const scope of ["threads_manage_mentions", "threads_profile_discovery", "threads_location_tagging", "threads_share_to_instagram"]) {
+    if (threadsStatus.scopes.includes(scope)) throw new Error(`threads default OAuth should not request unused scope ${scope}`);
   }
   if (!threadsStatus.blockedRedirectFix?.exactValue?.endsWith("/api/oauth/threads/callback") || threadsStatus.blockedRedirectFix.errorCode !== 1349168) throw new Error("threads redirect whitelist guidance missing");
   if (!serverSource.includes("Threads /me returned no provider account id") || !serverSource.includes("Threads workspace could not be recovered")) throw new Error("threads callback must fail closed without provider identity or workspace owner");
@@ -8593,6 +8596,7 @@ try {
 
   const pinterestStatus = await request("/api/oauth/pinterest/status");
   if (!pinterestStatus.ok || !pinterestStatus.redirectUri.includes("/api/oauth/pinterest/callback") || !pinterestStatus.scopes.includes("pins:write")) throw new Error("pinterest status failed");
+  if (pinterestStatus.scopes.includes("ads:read")) throw new Error("pinterest default OAuth should not request ads:read");
   if (!pinterestStatus.configured || pinterestStatus.missingEnv?.includes("PINTEREST_APP_ID") || pinterestStatus.missingEnv?.includes("PINTEREST_APP_SECRET")) throw new Error("pinterest alias credentials were not recognized");
   if (pinterestStatus.accessTier !== "trial" || pinterestStatus.reviewStatus !== "oauth-ready") throw new Error("pinterest readiness should report the verified Trial tier and credential-backed OAuth state");
   if (!Array.isArray(pinterestStatus.capabilityLanes) || !pinterestStatus.capabilityLanes.some(lane => lane.id === "approved_pin_drafts")) throw new Error("pinterest status missing trial content capability lanes");
@@ -8600,7 +8604,10 @@ try {
   if (/trial-access-pending|wait for review to release app secret/i.test(`${serverSource}\n${appHtml}`)) throw new Error("pinterest UI and readiness must not repeat stale portal guidance after Trial access and the secret control were verified");
 
   const canvaStatus = await request("/api/oauth/canva/status");
-  if (!canvaStatus.ok || !canvaStatus.redirectUri.includes("/api/oauth/canva/callback") || !canvaStatus.scopes.includes("design:meta:read") || !canvaStatus.scopes.includes("profile:read") || !canvaStatus.scopes.includes("design:content:write")) throw new Error("canva status failed");
+  if (!canvaStatus.ok || !canvaStatus.redirectUri.includes("/api/oauth/canva/callback") || !canvaStatus.scopes.includes("design:meta:read") || !canvaStatus.scopes.includes("profile:read") || !canvaStatus.scopes.includes("design:content:read")) throw new Error("canva status failed");
+  for (const scope of ["asset:write", "design:content:write", "folder:write", "comment:read", "comment:write"]) {
+    if (canvaStatus.scopes.includes(scope)) throw new Error(`canva default OAuth should not request unused scope ${scope}`);
+  }
   if (!Array.isArray(canvaStatus.capabilityLanes) || !canvaStatus.capabilityLanes.some(lane => lane.id === "folder_organization") || !canvaStatus.capabilityLanes.some(lane => lane.id === "brand_templates") || !canvaStatus.capabilityLanes.some(lane => lane.id === "user_profile")) throw new Error("canva status missing expanded creative capability lanes");
   if (!canvaStatus.configured || canvaStatus.missingEnv?.includes("CANVA_CLIENT_ID") || canvaStatus.missingEnv?.includes("CANVA_CLIENT_SECRET")) throw new Error("canva alias credentials were not recognized");
   if (!canvaStatus.portalReadiness?.connectApi?.mfaRequired || !canvaStatus.portalReadiness?.appsSdkShell?.reviewBlockers?.some(item => item.includes("Translation JSON"))) throw new Error("canva status should expose portal-observed MFA and Apps SDK review blockers");
@@ -8624,6 +8631,7 @@ try {
   const etsyStatus = await request("/api/oauth/etsy/status");
   if (!etsyStatus.ok || !etsyStatus.redirectUri.includes("/api/oauth/etsy/callback") || !etsyStatus.scopes.includes("listings_r")) throw new Error("etsy status failed");
   if (!etsyStatus.scopes.includes("transactions_r") || !Array.isArray(etsyStatus.capabilityLanes) || !etsyStatus.capabilityLanes.some(lane => lane.id === "sales_receipts")) throw new Error("etsy status missing receipt/sales capability lane");
+  if (etsyStatus.scopes.includes("listings_w") || etsyStatus.scopes.includes("email_r")) throw new Error("etsy default OAuth should stay on read-only shop, listing, and transaction scopes");
   if (!etsyStatus.configured || etsyStatus.missingEnv?.includes("ETSY_CLIENT_ID") || etsyStatus.missingEnv?.includes("ETSY_CLIENT_SECRET")) throw new Error("etsy alias credentials were not recognized");
   if (!Object.prototype.hasOwnProperty.call(etsyStatus, "apiCredentialReady") || !Array.isArray(etsyStatus.missingApiEnv)) throw new Error("etsy status should separate OAuth readiness from shared-secret API readiness");
   if (!etsyStatus.blockedRedirectFix?.exactValue?.endsWith("/api/oauth/etsy/callback") || !String(etsyStatus.blockedRedirectFix?.symptom || "").includes("requested redirect URL")) throw new Error("etsy redirect-not-permitted guidance missing");
@@ -8636,6 +8644,7 @@ try {
 
   const twitchStatus = await request("/api/oauth/twitch/status");
   if (!twitchStatus.ok || !twitchStatus.redirectUri.includes("/api/oauth/twitch/callback") || !twitchStatus.scopes.includes("user:read:email") || !twitchStatus.developerReviewStatus) throw new Error("twitch status failed");
+  if (!twitchStatus.scopes.includes("moderator:read:followers") || twitchStatus.scopes.includes("analytics:read:games")) throw new Error("twitch default OAuth should request follower reads and omit game-studio analytics");
 
   const tiktokStatus = await request("/api/oauth/tiktok/status");
   if (!tiktokStatus.ok || !tiktokStatus.redirectUri.includes("/api/oauth/tiktok/callback") || !tiktokStatus.scopes.includes("user.info.basic")) throw new Error("tiktok status failed");

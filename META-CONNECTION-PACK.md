@@ -14,7 +14,7 @@ BRAND_HOME_URL=https://socialcuesapp.com
 SUPPORT_EMAIL=mr.barton@socialcuesapp.com
 META_APP_ID=
 META_APP_SECRET=
-META_API_VERSION=v23.0
+META_API_VERSION=v26.0
 ```
 
 Keep `META_APP_SECRET` only in `.env` or hosting secrets. Do not paste it into chat or browser code.

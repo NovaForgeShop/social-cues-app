@@ -171,6 +171,15 @@ test("Pinterest redirect URI is canonical, state is owner-bound, and the confide
   assert.equal(serverSource.includes('"/api/oauth/pinterest/debug'), false);
   assert.equal(serverSource.includes('"/api/oauth/pinterest/diagnostic'), false);
   assert.equal(serverSource.includes('"/api/pinterest/debug'), false);
+  const scopes = block(serverSource, "const pinterestScopes = [", "const canvaScopes = [");
+  assert.match(scopes, /"pins:write"/);
+  assert.doesNotMatch(scopes, /"ads:read"/);
+  assert.match(serverSource, /function pinterestPinMediaSource/);
+  assert.doesNotMatch(serverSource, /source_type: mediaUrl\.match/);
+  assert.match(serverSource, /Pinterest API v5 does not accept source_type video_url/);
+  assert.match(serverSource, /source_type: "video_id"/);
+  assert.match(serverSource, /function pinterestMediaLooksLikeVideo/);
+  assert.match(serverSource, /mediaKind: item\.variant\.media\?\.type/);
 });
 
 test("Pinterest OAuth fails closed until the app id and secret are configured", async () => {
@@ -514,6 +523,7 @@ globalThis.fetch = async (input, init = {}) => {
       assert.equal(location.searchParams.get("response_type"), "code");
       assert.match(location.searchParams.get("scope") || "", /pins:write/);
       assert.match(location.searchParams.get("scope") || "", /user_accounts:read/);
+      assert.doesNotMatch(location.searchParams.get("scope") || "", /ads:read/);
       assert.equal(location.searchParams.has("code_challenge"), false);
       assert.equal(location.searchParams.has("code_verifier"), false);
       assert.equal(location.href.includes(APP_SECRET), false);
