@@ -20279,12 +20279,32 @@ async function refreshShopifyAccountOnce(model, account, user, shop) {
   clearProviderTokenErrors(account);
   try {
     if (await shopifyRefreshPersistenceFailed()) throw new Error("Shopify token refresh could not be saved.");
-    await saveModelForUser(model, user);
+    await persistShopifyIntegrationState(model, user);
   } catch (error) {
     restoreShopifyAccountSnapshot(account, previous);
     throw error;
   }
   return account;
+}
+
+async function persistShopifyIntegrationState(model, user = null, sharedModel = null) {
+  const registry = sharedModel || await getModel();
+  if (localWorkspacePersistence) {
+    await saveModelForUser(model, user);
+    return;
+  }
+  if (supabaseEnabled && user?.id) {
+    const workspaceModel = isRegistryOnlyModel(model)
+      ? await workspaceModelForRegistryWrite(registry, user)
+      : model;
+    await mirrorWorkspaceModel(workspaceModel, user);
+    // Persist the shared registry. A user-scoped workspace model must never
+    // replace app_state, or promo claims, HeyGen OAuth state, and billing drop.
+    await saveModel(isRegistryOnlyModel(registry) ? registry : serverRegistryModel(registry));
+    return;
+  }
+  if (user?.id) await saveModelForUser(model, user);
+  else await saveModel(registry);
 }
 
 async function maybeRefreshShopifyAccount(model, account, user = null) {
@@ -20368,7 +20388,7 @@ async function disconnectShopifyShop(shop = "", reason = "Shopify app uninstalle
     }
     workspaceModel.integrations = workspaceModel.integrations || {};
     workspaceModel.integrations.shopify = reason;
-    await saveModelForUser(workspaceModel, user);
+    await persistShopifyIntegrationState(workspaceModel, user, sharedModel);
     await clearShopifyProviderTokensForUser(user, normalizedShop).catch(() => null);
     disconnected += matches.length;
   }
@@ -20378,7 +20398,11 @@ async function disconnectShopifyShop(shop = "", reason = "Shopify app uninstalle
       clearShopifyAccountConnection(account, reason);
       disconnected += 1;
     }
-    if (disconnected && !isRegistryOnlyModel(sharedModel)) await saveModel(sharedModel);
+    if (disconnected && !localWorkspacePersistence) await saveModel(sharedModel);
+  } else if (disconnected && supabaseEnabled) {
+    // Workspace token rows were mirrored above. Re-save the shared registry so
+    // uninstall cleanup cannot replace app_state with a user workspace model.
+    await saveModel(sharedModel);
   }
   return { disconnected };
 }

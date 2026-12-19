@@ -242,9 +242,29 @@ globalThis.fetch = async (input, init = {}) => {
     assert.equal(decryptCredential(connected.credential), ACCESS_TOKEN);
 
     const before = await readDocument();
-    const billingBefore = JSON.stringify(before.shared?.billing || before.billing || null);
-    const promoBefore = JSON.stringify(before.shared?.authPromoClaims || before.authPromoClaims || null);
+    before.shared = before.shared || {};
+    before.shared.authPromoClaims = [{ id: "promo-shopify-webhook-keep", code: "SHOPWEBHOOK", email: "webhook@example.com" }];
+    before.shared.heygenOAuthStates = Array.isArray(before.shared.heygenOAuthStates) ? before.shared.heygenOAuthStates : [];
+    before.shared.heygenOAuthStates.push({
+      provider: "heygen",
+      stateHash: "shopify-webhook-heygen-keep",
+      actorId: "other-user",
+      expiresAt: Date.now() + 10 * 60 * 1000
+    });
+    before.shared.billing = before.shared.billing || {};
+    before.shared.billing.paidEmails = [{ email: "shopify-webhook-paid@example.com", active: true }];
+    before.shared.billing.webhookEvents = [{ id: "wh-shopify-webhook-keep" }];
+    before.shared.billing.stripeEvents = [{ id: "st-shopify-webhook-keep" }];
+    await writeFile(path.join(dataDir, "model.json"), JSON.stringify(before));
+    const heygenBefore = "shopify-webhook-heygen-keep";
     const usersBefore = JSON.stringify((before.shared?.authUsers || before.authUsers || []).map(user => user.id));
+    function assertSharedRegistryKept(document) {
+      assert.equal((document.shared?.authPromoClaims || []).some(item => item.id === "promo-shopify-webhook-keep" && item.code === "SHOPWEBHOOK"), true);
+      assert.equal((document.shared?.heygenOAuthStates || []).some(item => item.stateHash === heygenBefore), true);
+      assert.equal((document.shared?.billing?.paidEmails || []).some(item => item.email === "shopify-webhook-paid@example.com" && item.active === true), true);
+      assert.equal((document.shared?.billing?.webhookEvents || []).some(item => item.id === "wh-shopify-webhook-keep"), true);
+      assert.equal((document.shared?.billing?.stripeEvents || []).some(item => item.id === "st-shopify-webhook-keep"), true);
+    }
 
     const dataRequest = await postWebhook({
       topic: "customers/data_request",
@@ -291,8 +311,7 @@ globalThis.fetch = async (input, init = {}) => {
     assert.equal(remaining.some(account => account.credential && decryptCredential(account.credential) === ACCESS_TOKEN), false);
     assert.equal(remaining.some(account => account.status === "connected" && account.providerAccountId === SHOP), false);
     const afterUninstall = await readDocument();
-    assert.equal(JSON.stringify(afterUninstall.shared?.billing || afterUninstall.billing || null), billingBefore);
-    assert.equal(JSON.stringify(afterUninstall.shared?.authPromoClaims || afterUninstall.authPromoClaims || null), promoBefore);
+    assertSharedRegistryKept(afterUninstall);
     assert.equal(JSON.stringify((afterUninstall.shared?.authUsers || afterUninstall.authUsers || []).map(user => user.id)), usersBefore);
     assert.equal(JSON.stringify(afterUninstall).includes(ACCESS_TOKEN), false);
     assert.equal(JSON.stringify(afterUninstall).includes(CLIENT_SECRET), false);
@@ -312,7 +331,7 @@ globalThis.fetch = async (input, init = {}) => {
     const afterRedact = shopifyAccounts(await readDocument());
     assert.equal(afterRedact.some(account => account.credential && decryptCredential(account.credential) === ACCESS_TOKEN), false);
     const afterRedactDoc = await readDocument();
-    assert.equal(JSON.stringify(afterRedactDoc.shared?.billing || afterRedactDoc.billing || null), billingBefore);
+    assertSharedRegistryKept(afterRedactDoc);
     assert.equal(child.exitCode, null, output.text);
     void disconnected;
   } finally {

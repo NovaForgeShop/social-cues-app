@@ -190,6 +190,8 @@ test("Shopify redirect URI is canonical, shop domain is strict, and callback sta
   assert.match(serverSource, /shopifyRefreshInFlight/);
   assert.match(serverSource, /grant_type: "refresh_token"/);
   assert.match(serverSource, /shopify: refreshShopifyAccount/);
+  assert.match(serverSource, /async function persistShopifyIntegrationState/);
+  assert.match(serverSource, /A user-scoped workspace model must never/);
   assert.equal(serverSource.includes('"/api/oauth/shopify/debug'), false);
   assert.equal(serverSource.includes('"/api/oauth/shopify/diagnostic'), false);
   assert.equal(serverSource.includes('"/api/shopify/debug'), false);
@@ -808,6 +810,21 @@ globalThis.fetch = async (input, init = {}) => {
     assert.match(await soonCallback.text(), /Shopify connected and token stored/);
     const soonAccount = await storedShopifyAccount();
     assert.equal(decryptCredential(soonAccount.credential), "synthetic-shopify-access-soon");
+    const beforeRefresh = await readDocument();
+    beforeRefresh.shared = beforeRefresh.shared || {};
+    beforeRefresh.shared.authPromoClaims = [{ id: "promo-shopify-refresh-keep", code: "SHOPREFRESH", email: "refresh@example.com" }];
+    beforeRefresh.shared.heygenOAuthStates = Array.isArray(beforeRefresh.shared.heygenOAuthStates) ? beforeRefresh.shared.heygenOAuthStates : [];
+    beforeRefresh.shared.heygenOAuthStates.push({
+      provider: "heygen",
+      stateHash: "shopify-refresh-heygen-keep",
+      actorId: "other-user",
+      expiresAt: Date.now() + 10 * 60 * 1000
+    });
+    beforeRefresh.shared.billing = beforeRefresh.shared.billing || {};
+    beforeRefresh.shared.billing.paidEmails = [{ email: "shopify-refresh-paid@example.com", active: true }];
+    beforeRefresh.shared.billing.webhookEvents = [{ id: "wh-shopify-refresh-keep" }];
+    beforeRefresh.shared.billing.stripeEvents = [{ id: "st-shopify-refresh-keep" }];
+    await writeFile(path.join(dataDir, "model.json"), JSON.stringify(beforeRefresh));
     const refreshCallsBefore = (await readCalls()).filter(call => call.grantType === "refresh_token").length;
     const [firstRefreshRead, secondRefreshRead] = await Promise.all([
       fetch(`${base}/api/shopify/store-context`, { headers: authHeaders }),
@@ -821,6 +838,12 @@ globalThis.fetch = async (input, init = {}) => {
     const rotatedAccount = await storedShopifyAccount();
     assert.equal(decryptCredential(rotatedAccount.credential), "synthetic-shopify-access-rotated");
     assert.equal(decryptCredential(rotatedAccount.refreshCredential), "synthetic-shopify-refresh-rotated");
+    const afterRefresh = await readDocument();
+    assert.equal(afterRefresh.shared.authPromoClaims.some(item => item.id === "promo-shopify-refresh-keep" && item.code === "SHOPREFRESH"), true);
+    assert.equal(afterRefresh.shared.heygenOAuthStates.some(item => item.stateHash === "shopify-refresh-heygen-keep"), true);
+    assert.equal(afterRefresh.shared.billing.paidEmails.some(item => item.email === "shopify-refresh-paid@example.com" && item.active === true), true);
+    assert.equal(afterRefresh.shared.billing.webhookEvents.some(item => item.id === "wh-shopify-refresh-keep"), true);
+    assert.equal(afterRefresh.shared.billing.stripeEvents.some(item => item.id === "st-shopify-refresh-keep"), true);
     const secondRotate = await fetch(`${base}/api/shopify/store-context`, { headers: authHeaders });
     assert.equal(secondRotate.status, 200);
     assert.equal((await readCalls()).filter(call => call.grantType === "refresh_token").length, refreshCalls.length);

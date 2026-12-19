@@ -7,6 +7,7 @@ import {
 const defaultTimeoutMs = 20_000;
 const defaultMaxResponseBytes = 512 * 1024;
 const mcpProtocolVersion = "2025-06-18";
+export const HEYGEN_MCP_TOOL_LIST_LIMIT = 250;
 
 export class HeyGenMcpError extends Error {
   constructor(code, message, status = 400) {
@@ -321,9 +322,24 @@ export function createHeyGenMcpClient({
   async function listTools({ refresh = false } = {}) {
     await initialize();
     if (advertisedTools && !refresh) return advertisedTools;
-    const result = await send("tools/list", {});
-    if (!Array.isArray(result?.tools)) throw mcpError("mcp_tools_invalid", "HeyGen MCP did not advertise a tool list.", 502);
-    advertisedTools = result.tools.slice(0, 100).map(tool => ({
+    const collected = [];
+    const seen = new Set();
+    let cursor = "";
+    for (let page = 0; page < 10 && collected.length < HEYGEN_MCP_TOOL_LIST_LIMIT; page += 1) {
+      const result = await send("tools/list", cursor ? { cursor } : {});
+      if (!Array.isArray(result?.tools)) throw mcpError("mcp_tools_invalid", "HeyGen MCP did not advertise a tool list.", 502);
+      for (const tool of result.tools) {
+        const name = cleanText(tool?.name, 160);
+        if (!name || seen.has(name)) continue;
+        seen.add(name);
+        collected.push(tool);
+        if (collected.length >= HEYGEN_MCP_TOOL_LIST_LIMIT) break;
+      }
+      const nextCursor = cleanText(result.nextCursor || result.next_cursor, 200);
+      if (!nextCursor || nextCursor === cursor) break;
+      cursor = nextCursor;
+    }
+    advertisedTools = collected.slice(0, HEYGEN_MCP_TOOL_LIST_LIMIT).map(tool => ({
       name: cleanText(tool?.name, 160),
       description: cleanText(tool?.description, 1000),
       inputSchema: tool?.inputSchema && typeof tool.inputSchema === "object" ? tool.inputSchema : null

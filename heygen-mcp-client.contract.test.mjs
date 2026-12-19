@@ -3,11 +3,12 @@ import test from "node:test";
 
 import {
   createHeyGenMcpClient,
+  HEYGEN_MCP_TOOL_LIST_LIMIT,
   normalizeHeyGenIdentity,
   normalizeHeyGenToolResult,
   sanitizeHeyGenMcpError
 } from "./heygen-mcp-client.mjs";
-import { HEYGEN_MCP_ENDPOINT } from "./heygen-integration.mjs";
+import { classifyHeyGenTools, HEYGEN_MCP_ENDPOINT } from "./heygen-integration.mjs";
 
 const tools = [
   { name: "get_current_user", inputSchema: { type: "object", properties: {} } },
@@ -89,6 +90,31 @@ test("MCP surfaces plan_upgrade_required without invoking an unadvertised fallba
   );
   assert.equal(fixture.calls.some(item => item.payload.params?.name === "create_video_from_cinematic_avatar"), true);
   assert.equal(fixture.calls.some(item => item.payload.params?.name === "create_video_from_avatar"), false);
+});
+
+test("MCP keeps tools beyond the old 100-item cap, including filler-word removal", async () => {
+  const catalog = Array.from({ length: 101 }, (_, index) => ({
+    name: `catalog_tool_${index + 1}`,
+    inputSchema: { type: "object", properties: {} }
+  }));
+  catalog.push({
+    name: "create_filler_word_removal",
+    inputSchema: { type: "object", properties: { video_id: { type: "string" } }, required: ["video_id"] }
+  });
+  const fetchImpl = async (_url, init = {}) => {
+    const payload = JSON.parse(init.body);
+    if (payload.method === "initialize") return rpcResponse(payload.id, { protocolVersion: "2025-06-18", capabilities: {} });
+    if (payload.method === "notifications/initialized") return new Response("", { status: 202 });
+    if (payload.method === "tools/list") return rpcResponse(payload.id, { tools: catalog });
+    throw new Error(`Unexpected MCP fixture method ${payload.method}`);
+  };
+  const client = createHeyGenMcpClient({ accessToken: "fixture-access-token", fetchImpl });
+  const listed = await client.listTools();
+  assert.equal(listed.length > 100, true);
+  assert.equal(listed.length, 102);
+  assert.equal(HEYGEN_MCP_TOOL_LIST_LIMIT >= 250, true);
+  assert.equal(listed.some(tool => tool.name === "create_filler_word_removal"), true);
+  assert.equal(classifyHeyGenTools(listed).some(item => item.id === "remove_fillers" && item.toolName === "create_filler_word_removal"), true);
 });
 
 test("MCP refuses unadvertised tools, arbitrary URLs, nested values, and missing schema fields", async () => {
