@@ -362,7 +362,7 @@ globalThis.fetch = async (input, init = {}) => {
       return jsonResponse({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2025-06-18", capabilities: {} } });
     }
     if (message.method === "tools/list") {
-      return jsonResponse({ jsonrpc: "2.0", id: message.id, result: { tools: [{ name: "get_current_user" }, { name: "video_agent" }] } });
+      return jsonResponse({ jsonrpc: "2.0", id: message.id, result: { tools: [{ name: "get_current_user" }, { name: "create_video_agent" }] } });
     }
     if (message.method === "tools/call") {
       return jsonResponse({

@@ -78,6 +78,42 @@ test("only explicitly mapped MCP tools become Social Cues capabilities", () => {
   assert.equal(HEYGEN_MEDIA_ACTIONS.includes("prompt_to_video"), true);
 });
 
+test("live HeyGen Remote MCP tool names classify onto Social Cues capability lanes", () => {
+  const liveTools = [
+    { name: "get_current_user" },
+    { name: "create_video_agent" },
+    { name: "send_video_agent_message" },
+    { name: "get_video_agent_session" },
+    { name: "create_video_from_avatar" },
+    { name: "generate_from_template" },
+    { name: "list_voices" },
+    { name: "create_lipsync" },
+    { name: "create_video_translation" },
+    { name: "create_filler_word_removal" },
+    { name: "list_brand_kits" },
+    { name: "list_brand_glossaries" },
+    { name: "get_video" },
+    { name: "untrusted_browser" }
+  ];
+  const capabilities = classifyHeyGenTools(liveTools);
+  assert.deepEqual(capabilities.map(item => [item.id, item.toolName]), [
+    ["current_user", "get_current_user"],
+    ["prompt_to_video", "create_video_agent"],
+    ["revise_video", "send_video_agent_message"],
+    ["session_resources", "get_video_agent_session"],
+    ["create_variant", "send_video_agent_message"],
+    ["avatar_video", "create_video_from_avatar"],
+    ["template_video", "generate_from_template"],
+    ["list_voices", "list_voices"],
+    ["replace_audio", "create_lipsync"],
+    ["translate_video", "create_video_translation"],
+    ["remove_fillers", "create_filler_word_removal"],
+    ["brand_resources", "list_brand_kits"],
+    ["job_status", "get_video"]
+  ]);
+  assert.equal(capabilities.some(item => item.toolName === "untrusted_browser"), false);
+});
+
 test("readiness distinguishes OAuth, credits, tools, and durable persistence", () => {
   const configuration = resolveHeyGenConfiguration(approvedEnv);
   const disconnected = heyGenReadiness({ configuration, account: null, durableRepositoryReady: true });

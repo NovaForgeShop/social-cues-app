@@ -160,7 +160,7 @@ export function createHeyGenApplication({
         profile: {
           plan: identity.plan || "",
           credits: identity.credits,
-          advertisedTools: advertisedTools.slice(0, 100).map(tool => ({ name: clean(tool.name, 160) })),
+          advertisedTools: advertisedTools.slice(0, 250).map(tool => ({ name: clean(tool.name, 160) })),
           capabilities: capabilities.map(item => ({ id: item.id, label: item.label, toolName: item.toolName })),
           oauthMetadata: safeMetadata(consumed.metadata),
           billingRelationship: "customer-owned-heygen-plan"
@@ -238,7 +238,7 @@ export function createHeyGenApplication({
           ...(sourceAccount.profile || {}),
           plan: identity.plan || "",
           credits: identity.credits,
-          advertisedTools: advertisedTools.slice(0, 100).map(tool => ({ name: clean(tool.name, 160) })),
+          advertisedTools: advertisedTools.slice(0, 250).map(tool => ({ name: clean(tool.name, 160) })),
           capabilities: capabilities.map(item => ({ id: item.id, label: item.label, toolName: item.toolName }))
         },
         connectionEvidence: "HeyGen access refreshed and current-user identity reverified."

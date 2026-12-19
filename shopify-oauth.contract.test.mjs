@@ -175,7 +175,7 @@ test("Shopify redirect URI is canonical, shop domain is strict, and callback sta
   assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("Shopify connection stopped"));
   assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("The Shopify HMAC did not validate"));
   assert.ok(callback.indexOf("await saveModel(sharedModel)") < callback.indexOf("Shopify callback incomplete"));
-  const exchange = block(serverSource, "async function exchangeShopifyCode(", "function twitchOAuthSetupPage(");
+  const exchange = block(serverSource, "async function exchangeShopifyCode(", "const shopifyRefreshInFlight");
   assert.match(exchange, /readShopifyJson/);
   assert.match(exchange, /strictShopifyShopDomain/);
   assert.match(exchange, /Shopify token exchange returned no access token/);
@@ -183,7 +183,15 @@ test("Shopify redirect URI is canonical, shop domain is strict, and callback sta
   assert.match(exchange, /Shopify token exchange returned an unusable response/);
   assert.match(exchange, /shopifyShopIdentity/);
   assert.match(exchange, /shopifyAccessTokenExpiresAt/);
+  assert.match(exchange, /expiring: 1/);
+  assert.match(exchange, /refresh_token_expires_in/);
   assert.doesNotMatch(exchange, /response\.json\(/);
+  assert.match(serverSource, /async function refreshShopifyAccount/);
+  assert.match(serverSource, /shopifyRefreshInFlight/);
+  assert.match(serverSource, /grant_type: "refresh_token"/);
+  assert.match(serverSource, /shopify: refreshShopifyAccount/);
+  assert.match(serverSource, /async function persistShopifyIntegrationState/);
+  assert.match(serverSource, /A user-scoped workspace model must never/);
   assert.equal(serverSource.includes('"/api/oauth/shopify/debug'), false);
   assert.equal(serverSource.includes('"/api/oauth/shopify/diagnostic'), false);
   assert.equal(serverSource.includes('"/api/shopify/debug'), false);
@@ -338,7 +346,10 @@ globalThis.fetch = async (input, init = {}) => {
       code: typeof parsed.code === "string" ? parsed.code : "",
       clientIdMatches: parsed.client_id === ${JSON.stringify(CLIENT_ID)},
       clientSecretMatches: parsed.client_secret === ${JSON.stringify(CLIENT_SECRET)},
-      accessTokenPresent: Boolean(accessToken)
+      accessTokenPresent: Boolean(accessToken),
+      expiring: parsed.expiring ?? null,
+      grantType: typeof parsed.grant_type === "string" ? parsed.grant_type : "",
+      refreshTokenPresent: typeof parsed.refresh_token === "string" && parsed.refresh_token.length > 0
     });
     if (target.pathname === "/admin/oauth/authorize") {
       throw new Error("Shopify authorize host must not be called by the server");
@@ -356,7 +367,21 @@ globalThis.fetch = async (input, init = {}) => {
       if (code === "sh-shop-html") return jsonResponse(tokenBody("synthetic-shopify-access-shop-html"));
       if (code === "sh-shop-null") return jsonResponse(tokenBody("synthetic-shopify-access-shop-null"));
       if (code === "sh-shop-mismatch") return jsonResponse(tokenBody("synthetic-shopify-access-shop-mismatch"));
-      if (code === "sh-expiring") return jsonResponse(tokenBody(${JSON.stringify(EXPIRING_TOKEN)}, { expires_in: ${ONE_HOUR}, refresh_token: ${JSON.stringify(REFRESH_TOKEN)} }));
+      if (parsed.grant_type === "refresh_token") {
+        const refreshToken = typeof parsed.refresh_token === "string" ? parsed.refresh_token : "";
+        if (refreshToken === "synthetic-shopify-refresh-fail") return jsonResponse({ error: "temporarily_unavailable" }, 503);
+        if (refreshToken === "synthetic-shopify-refresh-soon" || refreshToken === "synthetic-shopify-refresh-rotated") {
+          return jsonResponse(tokenBody("synthetic-shopify-access-rotated", {
+            expires_in: ${ONE_HOUR},
+            refresh_token: "synthetic-shopify-refresh-rotated",
+            refresh_token_expires_in: 7776000
+          }));
+        }
+        return jsonResponse({ error: "invalid_request", error_description: "This request requires an active refresh_token" }, 401);
+      }
+      if (code === "sh-soon") return jsonResponse(tokenBody("synthetic-shopify-access-soon", { expires_in: 90, refresh_token: "synthetic-shopify-refresh-soon", refresh_token_expires_in: 7776000 }));
+      if (code === "sh-refresh-fail") return jsonResponse(tokenBody("synthetic-shopify-access-refresh-fail", { expires_in: 90, refresh_token: "synthetic-shopify-refresh-fail", refresh_token_expires_in: 7776000 }));
+      if (code === "sh-expiring") return jsonResponse(tokenBody(${JSON.stringify(EXPIRING_TOKEN)}, { expires_in: ${ONE_HOUR}, refresh_token: ${JSON.stringify(REFRESH_TOKEN)}, refresh_token_expires_in: 7776000 }));
       if (code === "sh-ok") return jsonResponse(tokenBody(${JSON.stringify(ACCESS_TOKEN)}));
       return jsonResponse({ error_description: "unknown synthetic code" }, 400);
     }
@@ -567,6 +592,7 @@ globalThis.fetch = async (input, init = {}) => {
       `POST ${SHOP} /admin/api/2026-07/graphql.json`
     ]);
     assert.equal(okCalls[0].code, "sh-ok");
+    assert.equal(okCalls[0].expiring, 1);
     assert.equal(okCalls[0].clientIdMatches, true);
     assert.equal(okCalls[0].clientSecretMatches, true);
     assert.equal(okCalls[1].accessTokenPresent, true);
@@ -770,12 +796,81 @@ globalThis.fetch = async (input, init = {}) => {
     assert.equal(decryptCredential(expiringAccount.refreshCredential), REFRESH_TOKEN);
     assert.equal(expiringAccount.status, "connected");
     assert.ok(secondsUntil(expiringAccount.tokenExpiresAt) > ONE_HOUR - 120 && secondsUntil(expiringAccount.tokenExpiresAt) < ONE_HOUR + 30, expiringAccount.tokenExpiresAt);
+    assert.ok(secondsUntil(expiringAccount.refreshTokenExpiresAt) > 7776000 - 180 && secondsUntil(expiringAccount.refreshTokenExpiresAt) < 7776000 + 30, expiringAccount.refreshTokenExpiresAt);
     const expiringStatus = await fetch(`${base}/api/oauth/shopify/status`, { headers: authHeaders });
     const expiringStatusBody = await expiringStatus.json();
     assert.equal(expiringStatusBody.connected, true);
     assert.equal(JSON.stringify(expiringStatusBody).includes(EXPIRING_TOKEN), false);
     assert.equal(JSON.stringify(expiringStatusBody).includes(REFRESH_TOKEN), false);
     assert.equal(JSON.stringify(await readDocument()).includes(CLIENT_SECRET), false);
+
+    const soonState = await startShopify();
+    const soonCallback = await finishShopify("sh-soon", soonState);
+    assert.equal(soonCallback.status, 200);
+    assert.match(await soonCallback.text(), /Shopify connected and token stored/);
+    const soonAccount = await storedShopifyAccount();
+    assert.equal(decryptCredential(soonAccount.credential), "synthetic-shopify-access-soon");
+    const beforeRefresh = await readDocument();
+    beforeRefresh.shared = beforeRefresh.shared || {};
+    beforeRefresh.shared.authPromoClaims = [{ id: "promo-shopify-refresh-keep", code: "SHOPREFRESH", email: "refresh@example.com" }];
+    beforeRefresh.shared.heygenOAuthStates = Array.isArray(beforeRefresh.shared.heygenOAuthStates) ? beforeRefresh.shared.heygenOAuthStates : [];
+    beforeRefresh.shared.heygenOAuthStates.push({
+      provider: "heygen",
+      stateHash: "shopify-refresh-heygen-keep",
+      actorId: "other-user",
+      expiresAt: Date.now() + 10 * 60 * 1000
+    });
+    beforeRefresh.shared.billing = beforeRefresh.shared.billing || {};
+    beforeRefresh.shared.billing.paidEmails = [{ email: "shopify-refresh-paid@example.com", active: true }];
+    beforeRefresh.shared.billing.webhookEvents = [{ id: "wh-shopify-refresh-keep" }];
+    beforeRefresh.shared.billing.stripeEvents = [{ id: "st-shopify-refresh-keep" }];
+    await writeFile(path.join(dataDir, "model.json"), JSON.stringify(beforeRefresh));
+    const refreshCallsBefore = (await readCalls()).filter(call => call.grantType === "refresh_token").length;
+    const [firstRefreshRead, secondRefreshRead] = await Promise.all([
+      fetch(`${base}/api/shopify/store-context`, { headers: authHeaders }),
+      fetch(`${base}/api/shopify/store-context`, { headers: authHeaders })
+    ]);
+    assert.equal(firstRefreshRead.status, 200, await firstRefreshRead.text());
+    assert.equal(secondRefreshRead.status, 200);
+    const refreshCalls = (await readCalls()).filter(call => call.grantType === "refresh_token");
+    assert.equal(refreshCalls.length, refreshCallsBefore + 1);
+    assert.equal(refreshCalls.at(-1).refreshTokenPresent, true);
+    const rotatedAccount = await storedShopifyAccount();
+    assert.equal(decryptCredential(rotatedAccount.credential), "synthetic-shopify-access-rotated");
+    assert.equal(decryptCredential(rotatedAccount.refreshCredential), "synthetic-shopify-refresh-rotated");
+    const afterRefresh = await readDocument();
+    assert.equal(afterRefresh.shared.authPromoClaims.some(item => item.id === "promo-shopify-refresh-keep" && item.code === "SHOPREFRESH"), true);
+    assert.equal(afterRefresh.shared.heygenOAuthStates.some(item => item.stateHash === "shopify-refresh-heygen-keep"), true);
+    assert.equal(afterRefresh.shared.billing.paidEmails.some(item => item.email === "shopify-refresh-paid@example.com" && item.active === true), true);
+    assert.equal(afterRefresh.shared.billing.webhookEvents.some(item => item.id === "wh-shopify-refresh-keep"), true);
+    assert.equal(afterRefresh.shared.billing.stripeEvents.some(item => item.id === "st-shopify-refresh-keep"), true);
+    const secondRotate = await fetch(`${base}/api/shopify/store-context`, { headers: authHeaders });
+    assert.equal(secondRotate.status, 200);
+    assert.equal((await readCalls()).filter(call => call.grantType === "refresh_token").length, refreshCalls.length);
+
+    const failState = await startShopify();
+    const failCallback = await finishShopify("sh-refresh-fail", failState);
+    assert.equal(failCallback.status, 200);
+    const failAccountBefore = await storedShopifyAccount();
+    assert.equal(decryptCredential(failAccountBefore.credential), "synthetic-shopify-access-refresh-fail");
+    const failRead = await fetch(`${base}/api/shopify/store-context`, { headers: authHeaders });
+    assert.equal(failRead.status, 200, await failRead.text());
+    const failAccountAfter = await storedShopifyAccount();
+    assert.equal(decryptCredential(failAccountAfter.credential), "synthetic-shopify-access-refresh-fail");
+    assert.equal(decryptCredential(failAccountAfter.refreshCredential), "synthetic-shopify-refresh-fail");
+    assert.equal(failAccountAfter.status, "connected");
+
+    const legacyState = await startShopify();
+    const legacyCallback = await finishShopify("sh-ok", legacyState);
+    assert.equal(legacyCallback.status, 200);
+    const refreshBeforeLegacy = (await readCalls()).filter(call => call.grantType === "refresh_token").length;
+    const legacyRead = await fetch(`${base}/api/shopify/store-context`, { headers: authHeaders });
+    assert.equal(legacyRead.status, 200);
+    assert.equal((await readCalls()).filter(call => call.grantType === "refresh_token").length, refreshBeforeLegacy);
+    const legacyAccount = await storedShopifyAccount();
+    assert.equal(decryptCredential(legacyAccount.credential), ACCESS_TOKEN);
+    assert.equal(legacyAccount.refreshCredential, null);
+
     assert.equal((await readCalls()).some(call => call.blocked), false);
     assert.equal(child.exitCode, null, output.text);
   } finally {
