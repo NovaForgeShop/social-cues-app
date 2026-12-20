@@ -6447,6 +6447,7 @@ try {
   const customerOAuthStartRoutes = [
     "/api/oauth/short-video/start", "/api/oauth/instagram/start", "/api/oauth/threads/start",
     "/api/oauth/youtube/start", "/api/oauth/meta/start", "/api/oauth/x/start",
+    "/api/oauth/bluesky/start", "/api/oauth/mastodon/start",
     "/api/oauth/pinterest/start", "/api/oauth/canva/start", "/api/oauth/shopify/start",
     "/api/oauth/etsy/start", "/api/oauth/linkedin/start", "/api/oauth/patreon/start", "/api/oauth/twitch/start",
     "/api/oauth/discord/start"
@@ -8174,7 +8175,7 @@ try {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ campaign: { ...model.campaigns[0], destinationUrl: "https://socialcuesapp.com", destinationCta: "learn_more" }, contentLanguage: "es", locale: "es" })
   });
-  const expectedPlatforms = ["tiktok", "instagram", "threads", "youtube", "facebook", "x", "google_growth", "google_business", "pinterest", "canva", "shopify", "etsy", "linkedin", "patreon", "twitch", "discord", "comment_to_dm", "reddit"];
+  const expectedPlatforms = ["tiktok", "instagram", "threads", "youtube", "facebook", "x", "bluesky", "mastodon", "google_growth", "google_business", "pinterest", "canva", "shopify", "etsy", "linkedin", "patreon", "twitch", "discord", "comment_to_dm", "reddit"];
   if (!generated.ok || generated.variants.length !== expectedPlatforms.length) throw new Error("generation failed");
   const generatedPlatforms = new Set(generated.variants.map(item => item.platform));
   if (expectedPlatforms.some(platform => !generatedPlatforms.has(platform))) throw new Error("generation missed an active platform");
