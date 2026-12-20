@@ -216,12 +216,33 @@ export function findMatchingCommentToDmRule(rules = [], comment = {}) {
   return (Array.isArray(rules) ? rules : []).find(rule => ruleMatchesComment(rule, comment)) || null;
 }
 
-export function buildPrivateReplyRequest(comment = {}, messageText = "") {
+export function commentToDmGraphHostForAccount(account = {}, comment = {}) {
+  if (account?.oauthProvider === "instagram") return "instagram";
+  if (account?.oauthProvider === "meta") return "facebook";
+  return comment.platform === "instagram" ? "instagram" : "facebook";
+}
+
+export function commentToDmActorId(account = {}, comment = {}) {
+  if (account?.oauthProvider === "instagram") {
+    return String(
+      account.profile?.instagramProfessionalId
+      || account.profile?.userId
+      || account.profile?.user_id
+      || account.instagramUserId
+      || comment.targetAccountId
+      || account.providerAccountId
+      || "me"
+    );
+  }
+  return String(comment.targetAccountId || account.providerAccountId || account.instagramUserId || "");
+}
+
+export function buildPrivateReplyRequest(comment = {}, messageText = "", account = {}) {
   const platform = comment.platform === "facebook" ? "facebook" : "instagram";
-  const actorId = String(comment.targetAccountId || "");
+  const actorId = commentToDmActorId(account, comment) || String(comment.targetAccountId || "");
   return {
     platform,
-    host: platform === "instagram" ? "instagram" : "facebook",
+    host: commentToDmGraphHostForAccount(account, comment),
     pathname: `/${actorId}/messages`,
     method: "POST",
     body: {
@@ -231,10 +252,10 @@ export function buildPrivateReplyRequest(comment = {}, messageText = "") {
   };
 }
 
-export function buildPublicCommentReplyRequest(comment = {}, messageText = "") {
+export function buildPublicCommentReplyRequest(comment = {}, messageText = "", account = {}) {
   return {
     platform: comment.platform === "facebook" ? "facebook" : "instagram",
-    host: comment.platform === "facebook" ? "facebook" : "instagram",
+    host: commentToDmGraphHostForAccount(account, comment),
     pathname: `/${comment.commentId}/replies`,
     method: "POST",
     body: { message: String(messageText || "").slice(0, 500) }

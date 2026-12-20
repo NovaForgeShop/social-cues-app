@@ -54,6 +54,8 @@ import {
   buildPrivateReplyRequest,
   buildPublicCommentReplyRequest,
   commentAlreadyProcessed,
+  commentToDmActorId,
+  commentToDmGraphHostForAccount,
   commentToDmReadinessPayload,
   commentWithinPrivateReplyWindow,
   emptyCommentToDmRuntime,
@@ -13984,8 +13986,23 @@ async function exchangeInstagramCode(code, redirectUri = instagramRedirectUri())
     expiresAt,
     scopes: instagramGrantedScopes(shortLived.permissions || longToken.permissions),
     user: profile,
-    rawUserId: profileId
+    rawUserId: profileId,
+    professionalId: String(profile?.user_id || "").trim()
   };
+}
+
+function stampInstagramLoginProfessionalIds(account = {}, profile = {}) {
+  if (!account || typeof account !== "object") return account;
+  const appScopedId = String(profile.id || account.profile?.appScopedId || account.providerAccountId || "").trim();
+  const professionalId = String(profile.user_id || profile.userId || account.profile?.instagramProfessionalId || account.profile?.userId || "").trim();
+  account.profile = {
+    ...(account.profile || {}),
+    ...(appScopedId ? { appScopedId, id: appScopedId } : {}),
+    ...(professionalId ? { userId: professionalId, user_id: professionalId, instagramProfessionalId: professionalId } : {})
+  };
+  if (professionalId) account.instagramUserId = professionalId;
+  else if (!account.instagramUserId) account.instagramUserId = account.providerAccountId || appScopedId;
+  return account;
 }
 
 async function exchangeXCode(code, verifier, requestedScopes = xScopes) {
@@ -18597,6 +18614,14 @@ async function refreshInstagramAccount(model, account, user = null) {
   account.connectionEvidence = "Instagram long-lived token refreshed before expiry.";
   clearProviderTokenErrors(account);
   try {
+    const profile = await instagramGraph("/me", {
+      fields: "id,user_id,username,account_type,media_count"
+    }, refreshed.accessToken);
+    stampInstagramLoginProfessionalIds(account, profile || {});
+  } catch {
+    stampInstagramLoginProfessionalIds(account, account.profile || {});
+  }
+  try {
     await saveModelForUser(model, user);
   } catch (error) {
     account.credential = previous.credential;
@@ -19664,7 +19689,7 @@ async function connectInstagramLogin(model, code, redirectUri = instagramRedirec
     connectedAt: now,
     oauthProvider: "instagram",
     providerAccountId,
-    instagramUserId: providerAccountId,
+    instagramUserId: String(token.professionalId || user.user_id || providerAccountId),
     accountType: user.account_type || "",
     mediaCount: user.media_count ?? null,
     scopes: token.scopes || [...metaInstagramScopes],
@@ -19674,6 +19699,7 @@ async function connectInstagramLogin(model, code, redirectUri = instagramRedirec
     tokenExpiresAt: token.expiresAt,
     connectionEvidence: "Instagram Login returned a long-lived token-backed professional account."
   });
+  stampInstagramLoginProfessionalIds(account, user);
   clearProviderTokenErrors(account);
   model.integrations = model.integrations || {};
   model.integrations.instagram = "Connected via Instagram Login";
@@ -21742,12 +21768,29 @@ function redditDevvitTokenPath() {
   return home ? path.join(home, ".devvit", "token") : "";
 }
 
+function commentToDmStoredAccountIds(account = {}) {
+  const profile = account?.profile && typeof account.profile === "object" ? account.profile : {};
+  return [...new Set([
+    account.providerAccountId,
+    account.instagramUserId,
+    account.instagramBusinessAccountId,
+    account.pageId,
+    profile.userId,
+    profile.user_id,
+    profile.instagramProfessionalId,
+    profile.instagramBusinessAccountId,
+    profile.appScopedId,
+    profile.id
+  ].map(value => String(value || "").trim()).filter(Boolean))];
+}
+
 function commentToDmAccountMatches(account = {}, event = {}) {
   if (!account || account.disabled) return false;
   const platform = String(account.platform || "");
   if (event.platform === "instagram" && platform !== "instagram") return false;
   if (event.platform === "facebook" && !["facebook", "meta"].includes(platform)) return false;
-  return String(account.providerAccountId || "") === String(event.targetAccountId || "");
+  const targetAccountId = String(event.targetAccountId || "");
+  return Boolean(targetAccountId) && commentToDmStoredAccountIds(account).includes(targetAccountId);
 }
 
 function commentToDmAccessToken(account = {}) {
@@ -21756,7 +21799,7 @@ function commentToDmAccessToken(account = {}) {
 
 async function postCommentToDmGraph(request = {}, accessToken = "") {
   if (!accessToken) throw new Error("A connected Meta or Instagram token is required before sending a Private Reply.");
-  const instagram = request.host === "instagram" || request.platform === "instagram";
+  const instagram = request.host === "instagram";
   const base = instagram ? instagramGraphApiBaseUrl : metaGraphApiBaseUrl;
   const version = instagram ? instagramApiVersion : metaApiVersion;
   const url = new URL(`${base}/${version}${request.pathname}`);
@@ -21791,8 +21834,18 @@ async function commentToDmOwnersForEvent(sharedModel = {}, event = {}) {
   }
   if (supabaseEnabled && event.targetAccountId) {
     const platform = event.platform === "facebook" ? "facebook" : "instagram";
-    const rows = await optionalSupabaseRequest(`/connected_accounts?platform=eq.${encodeURIComponent(platform)}&provider_account_id=eq.${encodeURIComponent(event.targetAccountId)}&select=id,workspace_id,user_id,provider_account_id&limit=50`);
+    const rows = await optionalSupabaseRequest(`/connected_accounts?platform=eq.${encodeURIComponent(platform)}&select=id,workspace_id,user_id,provider_account_id,public_profile&limit=200`);
     for (const row of Array.isArray(rows) ? rows : []) {
+      const publicProfile = row.public_profile && typeof row.public_profile === "object" ? row.public_profile : {};
+      const candidate = {
+        platform,
+        providerAccountId: row.provider_account_id,
+        instagramUserId: publicProfile.instagramUserId,
+        instagramBusinessAccountId: publicProfile.instagramBusinessAccountId,
+        pageId: publicProfile.pageId,
+        profile: publicProfile.profile || publicProfile
+      };
+      if (!commentToDmAccountMatches(candidate, event) && String(row.provider_account_id || "") !== String(event.targetAccountId || "")) continue;
       const user = (sharedModel.authUsers || []).find(item =>
         [row.user_id, row.workspace_id].some(value => value && [item.id, item.supabaseUserId, item.workspaceId].map(String).includes(String(value)))
       );
@@ -21844,11 +21897,11 @@ async function applyCommentToDmWebhookEvent(payload = {}) {
       const account = (workspaceModel.connectedAccounts || []).find(item => commentToDmAccountMatches(item, comment) && (!item.ownerUserId || ownedByUser(item, user.id)));
       const accessToken = commentToDmAccessToken(account || {});
       const message = renderCommentToDmTemplate(rule.dmTemplate, comment);
-      const privateReply = buildPrivateReplyRequest(comment, message);
+      const privateReply = buildPrivateReplyRequest(comment, message, account || {});
       try {
         const provider = await postCommentToDmGraph(privateReply, accessToken);
         if (rule.publicReply) {
-          await postCommentToDmGraph(buildPublicCommentReplyRequest(comment, renderCommentToDmTemplate(rule.publicReply, comment)), accessToken).catch(() => null);
+          await postCommentToDmGraph(buildPublicCommentReplyRequest(comment, renderCommentToDmTemplate(rule.publicReply, comment), account || {}), accessToken).catch(() => null);
         }
         workspaceModel.commentToDmRuntime = recordCommentToDmDispatch(runtime, comment.commentId);
         await saveModelForUser(workspaceModel, owner);
@@ -29064,8 +29117,12 @@ async function route(req, res) {
       const event = preview.comment;
       const account = (model.connectedAccounts || []).find(item => commentToDmAccountMatches(item, event) && ownedByUser(item, session.user.id));
       const accessToken = commentToDmAccessToken(account || {});
-      const provider = await postCommentToDmGraph(preview.privateReply, accessToken);
-      if (preview.publicReply) await postCommentToDmGraph(preview.publicReply, accessToken).catch(() => null);
+      const privateReply = buildPrivateReplyRequest(event, preview.privateReply?.body?.message?.text || "", account || {});
+      const publicReply = preview.publicReply
+        ? buildPublicCommentReplyRequest(event, preview.publicReply?.body?.message || "", account || {})
+        : null;
+      const provider = await postCommentToDmGraph(privateReply, accessToken);
+      if (publicReply) await postCommentToDmGraph(publicReply, accessToken).catch(() => null);
       model.commentToDmRuntime = recordCommentToDmDispatch(runtime, preview.comment.commentId);
       await saveModelForUser(model, session.user);
       refreshSessionCookieIfNeeded(res, session);

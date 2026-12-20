@@ -24,6 +24,8 @@ const ENCRYPTION_KEY = "comment-to-dm-test-encryption-key";
 const SESSION_SECRET = "comment-to-dm-test-session-secret";
 const SIGNING_SECRET = "comment-to-dm-webhook-signing-secret";
 const IG_USER_ID = "17841400000000001";
+const IG_APP_SCOPED_ID = "17840000000000099";
+const IG_PAGE_LINKED_ID = "17841400000000077";
 const PAGE_ID = "109876543210987";
 const ACCESS_TOKEN = "synthetic-comment-to-dm-access-token";
 
@@ -117,7 +119,7 @@ function startGraphMock() {
   });
 }
 
-async function startApp({ dataDir, graphBase }) {
+async function startApp({ dataDir, graphBase, facebookGraphBase = graphBase, instagramGraphBase = graphBase }) {
   const port = await availablePort();
   const guardPath = path.join(dataDir, "external-request-guard.mjs");
   await writeFile(guardPath, `
@@ -151,8 +153,8 @@ globalThis.fetch = async (input, init = {}) => {
       META_APP_SECRET: SIGNING_SECRET,
       INSTAGRAM_APP_ID: "comment-to-dm-ig-app",
       INSTAGRAM_APP_SECRET: SIGNING_SECRET,
-      META_GRAPH_API_BASE_URL: graphBase,
-      INSTAGRAM_GRAPH_API_BASE_URL: graphBase
+      META_GRAPH_API_BASE_URL: facebookGraphBase,
+      INSTAGRAM_GRAPH_API_BASE_URL: instagramGraphBase
     }),
     stdio: ["ignore", "pipe", "pipe", "ipc"]
   });
@@ -266,8 +268,9 @@ test("keyword matching, Private Reply payload, 7-day window, and signature helpe
 
 test("Comment-to-DM rules, signed webhooks, dedupe, rate guards, and legacy ManyChat records stay workspace-safe", async () => {
   const dataDir = await mkdtemp(path.join(tmpdir(), "comment-to-dm-"));
-  const graph = await startGraphMock();
-  let app = await startApp({ dataDir, graphBase: graph.base });
+  const facebookGraph = await startGraphMock();
+  const instagramGraph = await startGraphMock();
+  let app = await startApp({ dataDir, facebookGraphBase: facebookGraph.base, instagramGraphBase: instagramGraph.base });
   try {
     const unsigned = await fetch(`${app.base}/api/meta/webhook`, {
       method: "POST",
@@ -288,7 +291,7 @@ test("Comment-to-DM rules, signed webhooks, dedupe, rate guards, and legacy Many
     const modelPath = path.join(dataDir, "model.json");
     const document = JSON.parse(await readFile(modelPath, "utf8"));
     await writeFile(modelPath, `${JSON.stringify(injectConnectedAccounts(document, session))}\n`);
-    app = await startApp({ dataDir, graphBase: graph.base });
+    app = await startApp({ dataDir, facebookGraphBase: facebookGraph.base, instagramGraphBase: instagramGraph.base });
 
     const login = await fetch(`${app.base}/api/auth/login`, {
       method: "POST",
@@ -335,7 +338,7 @@ test("Comment-to-DM rules, signed webhooks, dedupe, rate guards, and legacy Many
     assert.equal(preview.status, 200, JSON.stringify(previewBody));
     assert.equal(previewBody.dryRun, true);
     assert.equal(previewBody.preview.privateReply.body.recipient.comment_id, "preview-comment");
-    assert.equal(graph.calls.length, 0);
+    assert.equal(facebookGraph.calls.length + instagramGraph.calls.length, 0);
 
     const commentPayload = {
       object: "instagram",
@@ -361,11 +364,12 @@ test("Comment-to-DM rules, signed webhooks, dedupe, rate guards, and legacy Many
     });
     const webhookBody = await webhook.json();
     assert.equal(webhook.status, 200, JSON.stringify(webhookBody));
-    assert.equal(graph.calls.length >= 1, true);
-    const privateReply = graph.calls.find(call => String(call.url).includes(`/${IG_USER_ID}/messages`));
-    assert.ok(privateReply, JSON.stringify(graph.calls));
+    assert.equal(instagramGraph.calls.length >= 1, true);
+    assert.equal(facebookGraph.calls.length, 0);
+    const privateReply = instagramGraph.calls.find(call => String(call.url).includes("/messages"));
+    assert.ok(privateReply, JSON.stringify(instagramGraph.calls));
     assert.equal(privateReply.body.recipient.comment_id, "ig-comment-1");
-    const callsAfterFirst = graph.calls.length;
+    const callsAfterFirst = instagramGraph.calls.length;
 
     const replayRaw = JSON.stringify({
       ...commentPayload,
@@ -383,7 +387,7 @@ test("Comment-to-DM rules, signed webhooks, dedupe, rate guards, and legacy Many
       body: replayRaw
     });
     assert.equal(replay.status, 200);
-    assert.equal(graph.calls.length, callsAfterFirst);
+    assert.equal(instagramGraph.calls.length, callsAfterFirst);
 
     const stalePayload = {
       object: "instagram",
@@ -408,7 +412,7 @@ test("Comment-to-DM rules, signed webhooks, dedupe, rate guards, and legacy Many
     });
     const staleBody = await stale.json();
     assert.equal(stale.status, 200, JSON.stringify(staleBody));
-    assert.equal(graph.calls.length, callsAfterFirst);
+    assert.equal(instagramGraph.calls.length, callsAfterFirst);
     assert.equal((staleBody.commentToDm?.dispatches || []).some(item => item.skipped === "outside-7-day-window"), true);
 
     const model = await (await fetch(`${app.base}/api/model`, { headers: auth })).json();
@@ -472,12 +476,180 @@ test("Comment-to-DM rules, signed webhooks, dedupe, rate guards, and legacy Many
       body: facebookRaw
     });
     assert.equal(facebookWebhook.status, 200, await facebookWebhook.text());
-    const pageReply = graph.calls.find(call => String(call.url).includes(`/${PAGE_ID}/messages`));
-    assert.ok(pageReply, JSON.stringify(graph.calls));
+    const pageReply = facebookGraph.calls.find(call => String(call.url).includes(`/${PAGE_ID}/messages`));
+    assert.ok(pageReply, JSON.stringify(facebookGraph.calls));
     assert.equal(pageReply.body.recipient.comment_id, "fb-comment-1");
+    assert.equal(instagramGraph.calls.some(call => String(call.url).includes(`/${PAGE_ID}/messages`)), false);
   } finally {
     await stopChild(app.child);
-    await graph.close();
+    await facebookGraph.close();
+    await instagramGraph.close();
     await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+async function bootWorkspaceWithAccounts(accountsForUser) {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "comment-to-dm-route-"));
+  const facebookGraph = await startGraphMock();
+  const instagramGraph = await startGraphMock();
+  let app = await startApp({ dataDir, facebookGraphBase: facebookGraph.base, instagramGraphBase: instagramGraph.base });
+  const session = await signup(app.base, `barton.cory.m+comment-dm-route-${Date.now()}@gmail.com`);
+  await stopChild(app.child);
+  const modelPath = path.join(dataDir, "model.json");
+  const document = JSON.parse(await readFile(modelPath, "utf8"));
+  const workspaceId = session.workspace.id;
+  document.workspaces[workspaceId].content.connectedAccounts = accountsForUser(session);
+  await writeFile(modelPath, `${JSON.stringify(document)}\n`);
+  app = await startApp({ dataDir, facebookGraphBase: facebookGraph.base, instagramGraphBase: instagramGraph.base });
+  const login = await fetch(`${app.base}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: session.user.email, password: "comment-to-dm-password-1" })
+  });
+  const loginBody = await login.json();
+  assert.equal(login.status, 200, JSON.stringify(loginBody));
+  return {
+    app,
+    facebookGraph,
+    instagramGraph,
+    auth: { Authorization: `Bearer ${loginBody.session.token}` },
+    async close() {
+      await stopChild(app.child);
+      await facebookGraph.close();
+      await instagramGraph.close();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  };
+}
+
+test("Instagram Login webhook entry.id matches stored professional user_id and replies on graph.instagram.com", async () => {
+  const ctx = await bootWorkspaceWithAccounts(session => ([{
+    id: `acct-instagram-${IG_APP_SCOPED_ID}`,
+    platform: "instagram",
+    oauthProvider: "instagram",
+    providerAccountId: IG_APP_SCOPED_ID,
+    instagramUserId: IG_USER_ID,
+    profile: {
+      appScopedId: IG_APP_SCOPED_ID,
+      id: IG_APP_SCOPED_ID,
+      userId: IG_USER_ID,
+      user_id: IG_USER_ID,
+      instagramProfessionalId: IG_USER_ID
+    },
+    name: "Scoped Instagram",
+    status: "connected",
+    connectedAt: new Date().toISOString(),
+    credential: encryptCredential(ACCESS_TOKEN),
+    scopes: ["instagram_business_manage_comments", "instagram_business_manage_messages"],
+    ownerUserId: session.user.id,
+    workspaceId: session.workspace.id
+  }]));
+  try {
+    const created = await fetch(`${ctx.app.base}/api/comment-to-dm/rules`, {
+      method: "POST",
+      headers: { ...ctx.auth, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Professional ID rule",
+        keywords: ["guide"],
+        matchMode: "contains",
+        dmTemplate: "Here is the guide.",
+        status: "active",
+        targetPlatform: "instagram",
+        targetAccountId: IG_USER_ID
+      })
+    });
+    assert.equal(created.status, 200, await created.text());
+    const payload = {
+      object: "instagram",
+      entry: [{
+        id: IG_USER_ID,
+        changes: [{
+          field: "comments",
+          value: {
+            id: "ig-professional-comment-1",
+            text: "guide please",
+            from: { id: "commenter-pro", username: "lee" },
+            created_time: new Date().toISOString()
+          }
+        }]
+      }]
+    };
+    const raw = JSON.stringify(payload);
+    const webhook = await fetch(`${ctx.app.base}/api/meta/webhook`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Hub-Signature-256": signBody(raw) },
+      body: raw
+    });
+    const body = await webhook.json();
+    assert.equal(webhook.status, 200, JSON.stringify(body));
+    assert.equal((body.commentToDm?.dispatches || []).some(item => item.sent === true), true, JSON.stringify(body));
+    assert.equal(ctx.instagramGraph.calls.length >= 1, true, JSON.stringify(ctx.instagramGraph.calls));
+    assert.equal(ctx.facebookGraph.calls.length, 0, JSON.stringify(ctx.facebookGraph.calls));
+    assert.equal(ctx.instagramGraph.calls[0].body.recipient.comment_id, "ig-professional-comment-1");
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("Page-linked Instagram Private Reply and public comment reply both use graph.facebook.com", async () => {
+  const ctx = await bootWorkspaceWithAccounts(session => ([{
+    id: `acct-instagram-${IG_PAGE_LINKED_ID}`,
+    platform: "instagram",
+    oauthProvider: "meta",
+    providerAccountId: IG_PAGE_LINKED_ID,
+    instagramUserId: IG_PAGE_LINKED_ID,
+    pageId: PAGE_ID,
+    name: "Page-linked Instagram",
+    status: "connected",
+    connectedAt: new Date().toISOString(),
+    credential: encryptCredential(ACCESS_TOKEN),
+    scopes: ["pages_messaging", "instagram_manage_messages"],
+    ownerUserId: session.user.id,
+    workspaceId: session.workspace.id
+  }]));
+  try {
+    const created = await fetch(`${ctx.app.base}/api/comment-to-dm/rules`, {
+      method: "POST",
+      headers: { ...ctx.auth, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Page linked IG rule",
+        keywords: ["guide"],
+        matchMode: "contains",
+        dmTemplate: "Sent from the Page token.",
+        publicReply: "Check your DMs.",
+        status: "active",
+        targetPlatform: "instagram",
+        targetAccountId: IG_PAGE_LINKED_ID
+      })
+    });
+    assert.equal(created.status, 200, await created.text());
+    const payload = {
+      object: "instagram",
+      entry: [{
+        id: IG_PAGE_LINKED_ID,
+        changes: [{
+          field: "comments",
+          value: {
+            id: "ig-page-comment-1",
+            text: "guide please",
+            from: { id: "commenter-page", username: "pat" },
+            created_time: new Date().toISOString()
+          }
+        }]
+      }]
+    };
+    const raw = JSON.stringify(payload);
+    const webhook = await fetch(`${ctx.app.base}/api/meta/webhook`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Hub-Signature-256": signBody(raw) },
+      body: raw
+    });
+    const body = await webhook.json();
+    assert.equal(webhook.status, 200, JSON.stringify(body));
+    assert.equal(ctx.facebookGraph.calls.some(call => String(call.url).includes("/messages") && call.body?.recipient?.comment_id === "ig-page-comment-1"), true, JSON.stringify(ctx.facebookGraph.calls));
+    assert.equal(ctx.facebookGraph.calls.some(call => String(call.url).includes("/ig-page-comment-1/replies")), true, JSON.stringify(ctx.facebookGraph.calls));
+    assert.equal(ctx.instagramGraph.calls.length, 0, JSON.stringify(ctx.instagramGraph.calls));
+  } finally {
+    await ctx.close();
   }
 });
