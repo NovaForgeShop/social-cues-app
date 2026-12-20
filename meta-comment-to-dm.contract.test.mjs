@@ -95,7 +95,7 @@ function signBody(raw, secret = SIGNING_SECRET) {
   return `sha256=${crypto.createHmac("sha256", secret).update(raw).digest("hex")}`;
 }
 
-function startGraphMock() {
+function startGraphMock({ meShape = "flat" } = {}) {
   const calls = [];
   const server = createServer(async (req, res) => {
     const chunks = [];
@@ -106,7 +106,8 @@ function startGraphMock() {
     calls.push({ method: req.method, url: req.url, body, authorization: req.headers.authorization || "" });
     res.writeHead(200, { "Content-Type": "application/json" });
     if (req.method === "GET" && String(req.url || "").includes("/me")) {
-      res.end(JSON.stringify({ id: IG_APP_SCOPED_ID, user_id: IG_USER_ID, username: "legacyig" }));
+      const profile = { id: IG_APP_SCOPED_ID, user_id: IG_USER_ID, username: "legacyig" };
+      res.end(JSON.stringify(meShape === "data" ? { data: [profile] } : profile));
       return;
     }
     res.end(JSON.stringify({ message_id: `mid-${calls.length}`, recipient_id: "commenter" }));
@@ -492,10 +493,10 @@ test("Comment-to-DM rules, signed webhooks, dedupe, rate guards, and legacy Many
   }
 });
 
-async function bootWorkspaceWithAccounts(accountsForUser) {
+async function bootWorkspaceWithAccounts(accountsForUser, { meShape = "flat" } = {}) {
   const dataDir = await mkdtemp(path.join(tmpdir(), "comment-to-dm-route-"));
   const facebookGraph = await startGraphMock();
-  const instagramGraph = await startGraphMock();
+  const instagramGraph = await startGraphMock({ meShape });
   let app = await startApp({ dataDir, facebookGraphBase: facebookGraph.base, instagramGraphBase: instagramGraph.base });
   const session = await signup(app.base, `barton.cory.m+comment-dm-route-${Date.now()}@gmail.com`);
   await stopChild(app.child);
@@ -754,3 +755,68 @@ test("legacy Instagram Login account with only app-scoped id resolves user_id vi
     await ctx.close();
   }
 });
+
+test("legacy Instagram Login backfill accepts a data-wrapped /me user_id payload", async () => {
+  const ctx = await bootWorkspaceWithAccounts(session => ([{
+    id: `acct-instagram-${IG_APP_SCOPED_ID}`,
+    platform: "instagram",
+    oauthProvider: "instagram",
+    providerAccountId: IG_APP_SCOPED_ID,
+    name: "Legacy Instagram Login",
+    status: "connected",
+    connectedAt: new Date().toISOString(),
+    credential: encryptCredential(ACCESS_TOKEN),
+    scopes: ["instagram_business_manage_comments", "instagram_business_manage_messages"],
+    ownerUserId: session.user.id,
+    workspaceId: session.workspace.id
+  }]), { meShape: "data" });
+  try {
+    const created = await fetch(`${ctx.app.base}/api/comment-to-dm/rules`, {
+      method: "POST",
+      headers: { ...ctx.auth, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Wrapped Instagram rule",
+        keywords: ["guide"],
+        matchMode: "contains",
+        dmTemplate: "Here is the guide.",
+        status: "active",
+        targetPlatform: "instagram",
+        targetAccountId: IG_USER_ID
+      })
+    });
+    assert.equal(created.status, 200, await created.text());
+    const payload = {
+      object: "instagram",
+      entry: [{
+        id: IG_USER_ID,
+        changes: [{
+          field: "comments",
+          value: {
+            id: "ig-wrapped-comment-1",
+            text: "guide please",
+            from: { id: "commenter-wrapped", username: "sam" },
+            created_time: new Date().toISOString()
+          }
+        }]
+      }]
+    };
+    const raw = JSON.stringify(payload);
+    const webhook = await fetch(`${ctx.app.base}/api/meta/webhook`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Hub-Signature-256": signBody(raw) },
+      body: raw
+    });
+    const body = await webhook.json();
+    assert.equal(webhook.status, 200, JSON.stringify(body));
+    assert.equal((body.commentToDm?.dispatches || []).some(item => item.sent === true), true, JSON.stringify(body));
+    const meCalls = ctx.instagramGraph.calls.filter(call => call.method === "GET" && String(call.url).includes("/me"));
+    assert.equal(meCalls.length, 1, JSON.stringify(ctx.instagramGraph.calls));
+    const model = await (await fetch(`${ctx.app.base}/api/model`, { headers: ctx.auth })).json();
+    const account = (model.connectedAccounts || []).find(item => item.providerAccountId === IG_APP_SCOPED_ID);
+    assert.equal(account.instagramUserId, IG_USER_ID);
+    assert.equal(account.profile?.userId || account.profile?.user_id || account.profile?.instagramProfessionalId, IG_USER_ID);
+  } finally {
+    await ctx.close();
+  }
+});
+

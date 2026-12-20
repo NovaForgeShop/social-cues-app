@@ -49,9 +49,9 @@ test("hosted OAuth callback commits through the repository without model credent
   assert.doesNotMatch(callback, /if \(durable\) \{[\s\S]*?saveModelForUser/u);
 
   const eventRecorder = bounded(server, "function recordOAuthEvent", "function recordOAuthCallbackIngress");
-  assert.match(eventRecorder, /provider === "heygen" \? "" : input\.state/u);
-  assert.match(eventRecorder, /stateFingerprint: provider === "heygen" \? null/u);
-  assert.match(eventRecorder, /stateHash: provider === "heygen" \? null/u);
+  assert.match(eventRecorder, /provider === "heygen" \|\| provider === "opusclip" \? "" : input\.state/u);
+  assert.match(eventRecorder, /stateFingerprint: provider === "heygen" \|\| provider === "opusclip" \? null/u);
+  assert.match(eventRecorder, /stateHash: provider === "heygen" \|\| provider === "opusclip" \? null/u);
 });
 
 test("all hosted HeyGen account and media routes select the durable boundary", () => {

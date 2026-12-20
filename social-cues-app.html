@@ -1814,7 +1814,7 @@
           <div class="row">
             <div>
               <h2>Campaign voiceover</h2>
-              <p id="elevenlabsVoiceoverStatus">Connect ElevenLabs in Accounts to load this workspace's voices and allowance.</p>
+              <p id="elevenlabsVoiceoverStatus">Platform-funded voiceovers load this workspace's voices and monthly character allowance. Advanced: Use your own ElevenLabs API key is optional.</p>
             </div>
             <button class="secondary" id="loadElevenlabsCatalog">Load voices</button>
           </div>
@@ -3019,7 +3019,7 @@
       { id: "etsy", account: "Etsy seller account that owns the shop", prepare: "Authorize the member account that owns the intended Etsy shop. Listing management needs listing scopes, while orders and receipts require transaction access.", actsAs: "The selected Etsy shop", linkage: "The Etsy member signs in; the shop ID is the commerce asset Social Cues uses." },
       { id: "canva", account: "Canva account that owns the brand designs and folders", prepare: "Authorize the account or team containing the intended brand assets, templates, folders, and exports. Select the correct Canva team when the user belongs to more than one.", actsAs: "The authorized Canva user or team asset library", linkage: "Canva Connect account access is separate from the Social Cues Canva developer application." },
       { id: "comment_to_dm", account: "Facebook Page or Instagram professional account already connected by Meta or Instagram Login", prepare: "Connect the Page or Instagram account that should send Private Replies. No ManyChat API key is required.", actsAs: "The selected Facebook Page or Instagram professional account", linkage: "Comment-to-DM uses the existing Meta / Instagram OAuth tokens stored for this workspace." },
-      { id: "elevenlabs", account: "Customer-owned ElevenLabs workspace with a restricted API key", prepare: "Create a dedicated key with only the required voice and Text to Speech scopes plus a credit quota. Do not enter or share the ElevenLabs account password.", actsAs: "The customer's ElevenLabs workspace and selected voice", linkage: "The restricted key controls capability and spend; Social Cues never needs the customer password." },
+      { id: "elevenlabs", account: "Platform-funded Social Cues voiceovers; no customer ElevenLabs key is required", prepare: "Open Campaign Studio and generate an approval-gated voiceover. Advanced: Use your own ElevenLabs API key only if this workspace wants a separate customer-owned restricted API key.", actsAs: "The Social Cues platform voice workspace, or the customer's ElevenLabs workspace when an optional own key is connected", linkage: "Monthly character metering stays server-owned. Social Cues never needs an ElevenLabs password." },
       { id: "heygen", account: "Customer-owned HeyGen account connected by OAuth", prepare: "Use the HeyGen account and plan that should supply this workspace's video capabilities and credits, then authorize from Social Cues.", actsAs: "The authenticated HeyGen account returned by the MCP current-user capability", linkage: "HeyGen bills the customer for their own plan and credits; Social Cues stores OAuth tokens server-side and never asks the customer for a HeyGen key." },
       { id: "opusclip", account: "Customer-owned OpusClip account connected by OAuth", prepare: "Use the OpusClip account and plan that should supply this workspace's clipping credits, then authorize from Social Cues.", actsAs: "The authenticated OpusClip organization returned by the MCP whoami capability", linkage: "OpusClip bills the customer for their own plan and credits; Social Cues stores OAuth tokens server-side and never asks the customer for an OpusClip key." }
     ];
@@ -3131,7 +3131,7 @@
         twitch: "Developer app setup pending",
         pinterest: "Developer app pending",
         canva: "MFA / developer integration pending",
-        elevenlabs: "Customer restricted API key pending",
+        elevenlabs: "Platform voiceovers awaiting server key",
         heygen: "Domain approval and MCP OAuth registration pending",
         opusclip: "Remote MCP OAuth discovery pending",
         mediaEditor: "Needed",
@@ -3630,7 +3630,7 @@
         id: "elevenlabs",
         name: "ElevenLabs",
         accent: "#f2c94c",
-        description: "Customer-owned campaign voiceovers with account allowance visibility, voice/model selection, approval, and workspace metering.",
+        description: "Platform-funded campaign voiceovers with monthly workspace metering, voice/model selection, approval, and an optional own-key fallback.",
         checks: [
           { label: "Readiness", route: "/api/elevenlabs/readiness" },
           { label: "Account allowance", route: "/api/elevenlabs/account" },
@@ -3774,9 +3774,9 @@
         { id: "patreon-posts", name: "Patreon creator posts", provider: "Patreon", route: "/api/patreon/posts", readinessRoute: "/api/patreon/readiness", connectPlatform: "patreon", detail: "Creator posts available to the selected Patreon campaign." },
         { id: "comment-to-dm-readiness", name: "Comment-to-DM readiness", provider: "Comment to DM", route: "/api/comment-to-dm/readiness", readinessRoute: "/api/comment-to-dm/readiness", connectPlatform: "instagram", detail: "Native Meta / Instagram Private Replies using existing OAuth connections." },
         { id: "comment-to-dm-rules", name: "Comment-to-DM rules", provider: "Comment to DM", route: "/api/comment-to-dm/rules", readinessRoute: "/api/comment-to-dm/readiness", connectPlatform: "instagram", detail: "Workspace keyword rules, match mode, DM template, and active/paused status." },
-        { id: "elevenlabs-account", name: "ElevenLabs account", provider: "ElevenLabs", route: "/api/elevenlabs/account", readinessRoute: "/api/elevenlabs/readiness", connectPlatform: "elevenlabs", detail: "Customer-owned ElevenLabs account status and spend isolation." },
+        { id: "elevenlabs-account", name: "ElevenLabs account", provider: "ElevenLabs", route: "/api/elevenlabs/account", readinessRoute: "/api/elevenlabs/readiness", connectPlatform: "elevenlabs", detail: "Platform-funded voiceover status, or the optional customer-owned ElevenLabs key allowance." },
         { id: "elevenlabs-catalog", name: "ElevenLabs voice catalog", provider: "ElevenLabs", route: "/api/elevenlabs/catalog", readinessRoute: "/api/elevenlabs/readiness", connectPlatform: "elevenlabs", detail: "Voices and models available for campaign voiceover planning." },
-        { id: "elevenlabs-usage", name: "ElevenLabs usage meter", provider: "ElevenLabs", route: "/api/elevenlabs/usage", readinessRoute: "/api/elevenlabs/readiness", connectPlatform: "elevenlabs", detail: "The connected workspace's allowance and durable request meter without generating audio." },
+        { id: "elevenlabs-usage", name: "ElevenLabs usage meter", provider: "ElevenLabs", route: "/api/elevenlabs/usage", readinessRoute: "/api/elevenlabs/readiness", connectPlatform: "elevenlabs", detail: "The workspace monthly character meter without generating audio." },
         { id: "heygen-account", name: "HeyGen account", provider: "HeyGen", route: "/api/heygen/account", readinessRoute: "/api/heygen/readiness", connectPlatform: "heygen", detail: "OAuth-connected current-user identity and customer-owned credit state for this workspace." },
         { id: "heygen-jobs", name: "HeyGen jobs", provider: "HeyGen", route: "/api/heygen/jobs", readinessRoute: "/api/heygen/readiness", connectPlatform: "heygen", detail: "Workspace-isolated MCP generation and revision jobs." },
         { id: "heygen-versions", name: "HeyGen video versions", provider: "HeyGen", route: "/api/heygen/versions", readinessRoute: "/api/heygen/readiness", connectPlatform: "heygen", detail: "Immutable generated-video versions and lineage for this workspace." },
@@ -3983,7 +3983,7 @@
       next.integrations.twitch = next.integrations.twitch || "Developer app setup pending";
       next.integrations.pinterest = next.integrations.pinterest || "Developer app pending";
       next.integrations.canva = next.integrations.canva || "MFA / developer integration pending";
-      next.integrations.elevenlabs = next.integrations.elevenlabs || "Customer restricted API key pending";
+      next.integrations.elevenlabs = next.integrations.elevenlabs || "Platform voiceovers awaiting server key";
       if (next.integrations.publishingPath === "Buffer first") next.integrations.publishingPath = "Social Cues Queue first";
       if (next.integrations.publishingPath === "Manual export first") next.integrations.publishingPath = "Reminder/export first";
       next.actions = next.actions.map(action => {
@@ -8747,13 +8747,16 @@
       if (!status || !loadButton || !generateButton || !voiceSelect || !modelSelect) return;
       const readiness = metaState.elevenlabsStatus || {};
       const account = readiness.account || authoritativeProviderAccount("elevenlabs", mergedConnectedAccounts());
-      const connected = Boolean(account && isRealConnectedAccount(account));
-      const subscription = readiness.subscription || account?.profile?.subscription || {};
+      const byokConnected = Boolean(account && isRealConnectedAccount(account));
+      const platformReady = Boolean(readiness.platformFundedReady || readiness.ready);
+      const connected = byokConnected || platformReady;
+      const usage = readiness.usage || {};
+      const subscription = byokConnected ? (readiness.subscription || account?.profile?.subscription || {}) : usage;
       const remaining = Number(subscription.charactersRemaining || 0);
       const limit = Number(subscription.characterLimit || 0);
       status.textContent = connected
-        ? `${account.displayName || "ElevenLabs"}${subscription.tier ? ` - ${subscription.tier} plan` : ""}${limit ? ` - ${remaining.toLocaleString()} of ${limit.toLocaleString()} characters remain` : ""}.`
-        : "Connect a restricted ElevenLabs API key in Accounts to load voices and allowance.";
+        ? `${byokConnected ? (account.displayName || "ElevenLabs") : "Platform-funded ElevenLabs"}${subscription.tier ? ` - ${subscription.tier} plan` : ""}${limit ? ` - ${remaining.toLocaleString()} of ${limit.toLocaleString()} characters remain` : ""}.`
+        : (readiness.nextAction || "Platform voiceovers are awaiting the server ElevenLabs key. Advanced: Use your own ElevenLabs API key is optional.");
       loadButton.disabled = !connected;
       voiceSelect.disabled = !connected || !elevenlabsCatalog.voices.length;
       modelSelect.disabled = !connected || !elevenlabsCatalog.models.length;
@@ -8852,7 +8855,7 @@
         canva: model.integrations?.canva || "MFA / developer integration pending",
         comment_to_dm: model.integrations?.comment_to_dm || "Native Meta / Instagram Comment-to-DM",
         manychat: model.integrations?.manychat || "Replaced by native Comment-to-DM",
-        elevenlabs: model.integrations?.elevenlabs || "Customer restricted API key pending",
+        elevenlabs: model.integrations?.elevenlabs || "Platform voiceovers awaiting server key",
         mediaEditor: $("#mediaEditorStatusInput").value,
         publishingPath: $("#publishingPathInput").value
       };
@@ -14850,14 +14853,17 @@
         const manychatConnectForm = "";
         const manychatProfileForm = "";
         const manychatSetupHint = platform.id === "comment_to_dm" ? `<div class="notice"><strong>Uses existing Meta / Instagram Login.</strong> Connect Facebook or Instagram in Accounts, then add keyword rules in Responses. No ManyChat API key is required.</div>` : "";
-        const elevenlabsConnectForm = platform.id === "elevenlabs" && !known ? `
-          <form class="manychat-connect-form" data-elevenlabs-connect>
-            <label>
-              <span>Restricted API key</span>
-              <input name="apiKey" type="password" autocomplete="off" spellcheck="false" required minlength="16" placeholder="Paste key from ElevenAPI > API Keys">
-            </label>
-            <button type="submit">Connect</button>
-          </form>
+        const elevenlabsConnectForm = platform.id === "elevenlabs" ? `
+          <details class="manychat-connect-form">
+            <summary>Advanced: Use your own ElevenLabs API key</summary>
+            <form data-elevenlabs-connect>
+              <label>
+                <span>Restricted API key</span>
+                <input name="apiKey" type="password" autocomplete="off" spellcheck="false" required minlength="16" placeholder="Optional own-key fallback from ElevenAPI > API Keys">
+              </label>
+              <button type="submit">Connect own key</button>
+            </form>
+          </details>
         ` : "";
         return `<article class="variant account-card" data-account-lane="${escapeHtml(platform.id)}" style="--accent:${escapeHtml(platform.accent)}">
           <div class="variant-head">
@@ -16051,24 +16057,30 @@
       if (platform.id === "elevenlabs") {
         const elevenlabsStatus = metaState.elevenlabsStatus || {};
         const elevenlabsAccount = elevenlabsStatus.account || account;
-        const connected = Boolean(elevenlabsAccount && isRealConnectedAccount(elevenlabsAccount));
-        const subscription = elevenlabsStatus.subscription || elevenlabsAccount?.profile?.subscription || {};
+        const byokConnected = Boolean(elevenlabsAccount && isRealConnectedAccount(elevenlabsAccount));
+        const platformReady = Boolean(elevenlabsStatus.platformFundedReady || elevenlabsStatus.ready);
+        const connected = byokConnected || platformReady;
+        const usage = elevenlabsStatus.usage || {};
+        const subscription = byokConnected ? (elevenlabsStatus.subscription || elevenlabsAccount?.profile?.subscription || {}) : usage;
         const remaining = Number(subscription.charactersRemaining || 0);
         const limit = Number(subscription.characterLimit || 0);
         return {
-          label: connected ? "connected" : "connect account",
+          label: connected ? (byokConnected ? "own key connected" : "platform-funded") : "awaiting server key",
           pill: connected ? "published" : "draft",
           detail: connected
-            ? `${elevenlabsAccount.displayName || "ElevenLabs"} is connected with an encrypted restricted key${limit ? `; ${remaining.toLocaleString()} of ${limit.toLocaleString()} characters remain` : ""}.`
-            : "Connect a restricted customer API key with Text to Speech access, Voices read access, and a credit quota.",
+            ? (byokConnected
+              ? `${elevenlabsAccount.displayName || "ElevenLabs"} is connected with an encrypted restricted key${limit ? `; ${remaining.toLocaleString()} of ${limit.toLocaleString()} characters remain` : ""}.`
+              : `Platform-funded voiceovers are ready${limit ? `; ${remaining.toLocaleString()} of ${limit.toLocaleString()} monthly characters remain` : ""}. Advanced: Use your own ElevenLabs API key is optional.`)
+            : (elevenlabsStatus.nextAction || "Platform voiceovers are awaiting the server ElevenLabs key. Advanced: Use your own ElevenLabs API key is optional."),
           tags: [
-            connected ? "workspace-isolated" : "restricted API key",
-            subscription.tier ? `${subscription.tier} plan` : "customer-owned account",
-            limit ? `${remaining.toLocaleString()} characters left` : "usage sync after connect",
+            connected ? "workspace-isolated" : "awaiting server key",
+            byokConnected ? "optional own key" : "platform-funded",
+            subscription.tier ? `${subscription.tier} plan` : "monthly UTC meter",
+            limit ? `${remaining.toLocaleString()} characters left` : "usage sync after first generation",
             "approval-gated generation"
           ].filter(Boolean),
           statusRoute: connected ? "/api/elevenlabs/account" : "/api/elevenlabs/readiness",
-          manualConnect: !connected
+          manualConnect: false
         };
       }
 
