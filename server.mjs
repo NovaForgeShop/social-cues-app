@@ -21797,6 +21797,23 @@ function commentToDmAccessToken(account = {}) {
   return decryptedToken(account.credential || account.token);
 }
 
+function instagramLoginStoredProfessionalId(account = {}) {
+  const profile = account?.profile && typeof account.profile === "object" ? account.profile : {};
+  return String(profile.userId || profile.user_id || profile.instagramProfessionalId || "").trim();
+}
+
+function instagramLoginMissingProfessionalId(account = {}) {
+  if (!account || account.disabled) return false;
+  if (String(account.platform || "") !== "instagram") return false;
+  if (String(account.oauthProvider || "") !== "instagram") return false;
+  if (!commentToDmAccessToken(account)) return false;
+  if (instagramLoginStoredProfessionalId(account)) return false;
+  const instagramUserId = String(account.instagramUserId || "").trim();
+  const providerAccountId = String(account.providerAccountId || "").trim();
+  if (instagramUserId && instagramUserId !== providerAccountId) return false;
+  return true;
+}
+
 async function postCommentToDmGraph(request = {}, accessToken = "") {
   if (!accessToken) throw new Error("A connected Meta or Instagram token is required before sending a Private Reply.");
   const instagram = request.host === "instagram";
@@ -21855,6 +21872,49 @@ async function commentToDmOwnersForEvent(sharedModel = {}, event = {}) {
   return users;
 }
 
+async function resolveLegacyInstagramLoginProfessionalIds(sharedModel = {}) {
+  const users = [];
+  const seen = new Set();
+  const addUser = user => {
+    if (!user?.id || seen.has(String(user.id))) return;
+    seen.add(String(user.id));
+    users.push({ ...user, workspaceId: workspaceIdForUser(user) });
+  };
+  for (const user of sharedModel.authUsers || []) addUser(user);
+  for (const account of sharedModel.connectedAccounts || []) {
+    addUser(authUserById(sharedModel, account.ownerUserId) || (account.ownerUserId ? { id: account.ownerUserId, workspaceId: account.workspaceId || account.ownerUserId } : null));
+  }
+
+  let persisted = false;
+  for (const user of users) {
+    const workspaceModel = await workspaceModelForCommentToDm(sharedModel, user);
+    normalizeLegacyManychatWorkspace(workspaceModel);
+    ensureUserWorkspace(workspaceModel, user);
+    let changed = false;
+    for (const account of workspaceModel.connectedAccounts || []) {
+      if (!instagramLoginMissingProfessionalId(account)) continue;
+      if (account.ownerUserId && !ownedByUser(account, user.id)) continue;
+      try {
+        const profile = await instagramGraph("/me", { fields: "user_id" }, commentToDmAccessToken(account));
+        const professionalId = String(profile?.user_id || "").trim();
+        if (!professionalId) continue;
+        stampInstagramLoginProfessionalIds(account, {
+          ...(account.profile || {}),
+          id: profile.id || account.profile?.id || account.providerAccountId,
+          user_id: professionalId
+        });
+        changed = true;
+      } catch {
+        // Keep the legacy app-scoped ID until a later webhook or token refresh can resolve it.
+      }
+    }
+    if (!changed) continue;
+    await saveModelForUser(workspaceModel, user);
+    persisted = true;
+  }
+  return persisted;
+}
+
 async function workspaceModelForCommentToDm(sharedModel = {}, user = {}) {
   if (!user?.id) return sharedModel;
   if (supabaseEnabled) return workspaceModelForRegistryWrite(sharedModel, user);
@@ -21864,10 +21924,19 @@ async function workspaceModelForCommentToDm(sharedModel = {}, user = {}) {
 
 async function applyCommentToDmWebhookEvent(payload = {}) {
   const comments = extractCommentEvents(payload);
-  const sharedModel = await getModel();
+  let sharedModel = await getModel();
   const dispatches = [];
   for (const comment of comments) {
-    const owners = await commentToDmOwnersForEvent(sharedModel, comment);
+    let owners = await commentToDmOwnersForEvent(sharedModel, comment);
+    if (!owners.length && comment.platform === "instagram") {
+      const resolved = await resolveLegacyInstagramLoginProfessionalIds(sharedModel);
+      if (resolved) {
+        const context = requestModelContext.getStore();
+        if (context) context.modelPromise = null;
+        sharedModel = await getModel();
+        owners = await commentToDmOwnersForEvent(sharedModel, comment);
+      }
+    }
     for (const user of owners) {
       const owner = { ...user, workspaceId: workspaceIdForUser(user) };
       const workspaceModel = await workspaceModelForCommentToDm(sharedModel, owner);

@@ -105,6 +105,10 @@ function startGraphMock() {
     try { body = raw ? JSON.parse(raw) : {}; } catch { body = { raw }; }
     calls.push({ method: req.method, url: req.url, body, authorization: req.headers.authorization || "" });
     res.writeHead(200, { "Content-Type": "application/json" });
+    if (req.method === "GET" && String(req.url || "").includes("/me")) {
+      res.end(JSON.stringify({ id: IG_APP_SCOPED_ID, user_id: IG_USER_ID, username: "legacyig" }));
+      return;
+    }
     res.end(JSON.stringify({ message_id: `mid-${calls.length}`, recipient_id: "commenter" }));
   });
   return new Promise(resolve => {
@@ -649,6 +653,103 @@ test("Page-linked Instagram Private Reply and public comment reply both use grap
     assert.equal(ctx.facebookGraph.calls.some(call => String(call.url).includes("/messages") && call.body?.recipient?.comment_id === "ig-page-comment-1"), true, JSON.stringify(ctx.facebookGraph.calls));
     assert.equal(ctx.facebookGraph.calls.some(call => String(call.url).includes("/ig-page-comment-1/replies")), true, JSON.stringify(ctx.facebookGraph.calls));
     assert.equal(ctx.instagramGraph.calls.length, 0, JSON.stringify(ctx.instagramGraph.calls));
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("legacy Instagram Login account with only app-scoped id resolves user_id via /me, persists it, and replies on graph.instagram.com", async () => {
+  const ctx = await bootWorkspaceWithAccounts(session => ([{
+    id: `acct-instagram-${IG_APP_SCOPED_ID}`,
+    platform: "instagram",
+    oauthProvider: "instagram",
+    providerAccountId: IG_APP_SCOPED_ID,
+    name: "Legacy Instagram Login",
+    status: "connected",
+    connectedAt: new Date().toISOString(),
+    credential: encryptCredential(ACCESS_TOKEN),
+    scopes: ["instagram_business_manage_comments", "instagram_business_manage_messages"],
+    ownerUserId: session.user.id,
+    workspaceId: session.workspace.id
+  }]));
+  try {
+    const created = await fetch(`${ctx.app.base}/api/comment-to-dm/rules`, {
+      method: "POST",
+      headers: { ...ctx.auth, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Legacy Instagram rule",
+        keywords: ["guide"],
+        matchMode: "contains",
+        dmTemplate: "Here is the guide.",
+        status: "active",
+        targetPlatform: "instagram",
+        targetAccountId: IG_USER_ID
+      })
+    });
+    assert.equal(created.status, 200, await created.text());
+    const payload = {
+      object: "instagram",
+      entry: [{
+        id: IG_USER_ID,
+        changes: [{
+          field: "comments",
+          value: {
+            id: "ig-legacy-comment-1",
+            text: "guide please",
+            from: { id: "commenter-legacy", username: "sam" },
+            created_time: new Date().toISOString()
+          }
+        }]
+      }]
+    };
+    const raw = JSON.stringify(payload);
+    const webhook = await fetch(`${ctx.app.base}/api/meta/webhook`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Hub-Signature-256": signBody(raw) },
+      body: raw
+    });
+    const body = await webhook.json();
+    assert.equal(webhook.status, 200, JSON.stringify(body));
+    assert.equal((body.commentToDm?.dispatches || []).some(item => item.sent === true), true, JSON.stringify(body));
+    const meCalls = ctx.instagramGraph.calls.filter(call => call.method === "GET" && String(call.url).includes("/me"));
+    assert.equal(meCalls.length, 1, JSON.stringify(ctx.instagramGraph.calls));
+    assert.match(String(meCalls[0].url), /fields=user_id/);
+    const privateReply = ctx.instagramGraph.calls.find(call => String(call.url).includes("/messages"));
+    assert.ok(privateReply, JSON.stringify(ctx.instagramGraph.calls));
+    assert.equal(privateReply.body.recipient.comment_id, "ig-legacy-comment-1");
+    assert.equal(ctx.facebookGraph.calls.length, 0, JSON.stringify(ctx.facebookGraph.calls));
+
+    const model = await (await fetch(`${ctx.app.base}/api/model`, { headers: ctx.auth })).json();
+    const account = (model.connectedAccounts || []).find(item => item.providerAccountId === IG_APP_SCOPED_ID);
+    assert.ok(account, JSON.stringify(model.connectedAccounts));
+    assert.equal(account.instagramUserId, IG_USER_ID);
+    assert.equal(account.profile?.userId || account.profile?.user_id || account.profile?.instagramProfessionalId, IG_USER_ID);
+
+    const followUp = {
+      object: "instagram",
+      entry: [{
+        id: IG_USER_ID,
+        changes: [{
+          field: "comments",
+          value: {
+            id: "ig-legacy-comment-2",
+            text: "guide please",
+            from: { id: "commenter-legacy-2", username: "sam" },
+            created_time: new Date().toISOString()
+          }
+        }]
+      }]
+    };
+    const followRaw = JSON.stringify(followUp);
+    const followWebhook = await fetch(`${ctx.app.base}/api/meta/webhook`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Hub-Signature-256": signBody(followRaw) },
+      body: followRaw
+    });
+    const followBody = await followWebhook.json();
+    assert.equal(followWebhook.status, 200, JSON.stringify(followBody));
+    assert.equal((followBody.commentToDm?.dispatches || []).some(item => item.sent === true), true, JSON.stringify(followBody));
+    assert.equal(ctx.instagramGraph.calls.filter(call => call.method === "GET" && String(call.url).includes("/me")).length, 1, JSON.stringify(ctx.instagramGraph.calls));
   } finally {
     await ctx.close();
   }

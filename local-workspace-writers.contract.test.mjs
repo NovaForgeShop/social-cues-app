@@ -67,7 +67,7 @@ test("all current save call sites have an explicit writer category and an inspec
     if (core.has(scope)) category = "guarded-local-core / unchanged-hosted-fallback";
     else if (/^process\w+WorkerJob$/.test(scope)) category = "worker-content: captured revision or reject";
     else if (/^apply\w+WebhookEvent$/.test(scope)) category = "webhook: tracked owner context or reject";
-    else if (/^(refresh|verify|usable|repaired|markProvider|requireThreads|syncGoogleBusiness|persistMeta|persistShopify|disconnectShopify|issueHeyGen|issueOpusClip|heygenWorkflowActor|attemptQueuedVariantPublish)/.test(scope)) category = "provider-state: guarded shared/content delta or reject";
+    else if (/^(refresh|verify|usable|repaired|markProvider|requireThreads|syncGoogleBusiness|persistMeta|persistShopify|disconnectShopify|issueHeyGen|issueOpusClip|heygenWorkflowActor|attemptQueuedVariantPublish|resolveLegacyInstagramLoginProfessionalIds)/.test(scope)) category = "provider-state: guarded shared/content delta or reject";
     else if (scope === "route" && /\/api\/(auth|devices|workspace)|deviceRevokeMatch|\/app\"/.test(route)) category = "identity/registry: fresh shared delta; signup creates owned content";
     else if (scope === "route" && /\/api\/(oauth|meta|provider|discord|manychat|comment-to-dm|elevenlabs|tiktok|short-video|youtube|x\/|threads|accounts|heygen|opusclip|patreon)|commentToDmRuleMatch/.test(route.replaceAll("\\/", "/"))) category = "provider-route: guarded shared/content delta or reject";
     else if (scope === "route" && /\/api\/(model|media|e2e|generate|intelligence|publish|proof|actions|automation|ads|campaigns|analyze|comment-to-dm)/.test(route)) category = "workspace-content: captured revision or client envelope";
