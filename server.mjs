@@ -6881,8 +6881,8 @@ const workspaceScopedCollectionKeys = ["campaigns", "quickPosts", "actions", "pr
 const serverRetainedWorkspaceCollectionKeys = new Set(["mediaAssets", "mediaRenderJobs", "publishQueue", "analyticsSnapshots", "providerStateSnapshots"]);
 const serverOwnedCommentToDmRuntimeKey = "commentToDmRuntime";
 const serverOwnedElevenlabsTtsUsageKey = ELEVENLABS_TTS_USAGE_KEY;
-const sharedRegistryKeys = ["authUsers", "authPromoClaims", "deviceSessions", "oauthStates", "oauthConsumedStates", "heygenOAuthStates", "heygenOAuthClient", "opusclipOAuthStates", "opusclipOAuthClient", "blueskyOAuthStates", "mastodonOAuthStates", "mastodonOAuthClients", "oauthEvents", "metaDeletionRequests", "billing", "integrations"];
-const remoteMcpOAuthRegistryKeys = Object.freeze(["heygenOAuthStates", "heygenOAuthClient", "opusclipOAuthStates", "opusclipOAuthClient", "blueskyOAuthStates", "mastodonOAuthStates", "mastodonOAuthClients"]);
+const sharedRegistryKeys = ["authUsers", "authPromoClaims", "deviceSessions", "oauthStates", "oauthConsumedStates", "heygenOAuthStates", "heygenOAuthClient", "opusclipOAuthStates", "opusclipOAuthClient", "blueskyOAuthStates", "blueskyDpopKeys", "mastodonOAuthStates", "mastodonOAuthClients", "oauthEvents", "metaDeletionRequests", "billing", "integrations"];
+const remoteMcpOAuthRegistryKeys = Object.freeze(["heygenOAuthStates", "heygenOAuthClient", "opusclipOAuthStates", "opusclipOAuthClient", "blueskyOAuthStates", "blueskyDpopKeys", "mastodonOAuthStates", "mastodonOAuthClients"]);
 
 function copyRemoteMcpOAuthRegistryKeys(target = {}, source = {}) {
   for (const key of remoteMcpOAuthRegistryKeys) {
@@ -7145,6 +7145,7 @@ function safeWorkspaceSnapshot(model, user = {}) {
   delete safe.opusclipOAuthStates;
   delete safe.opusclipOAuthClient;
   delete safe.blueskyOAuthStates;
+  delete safe.blueskyDpopKeys;
   delete safe.mastodonOAuthStates;
   delete safe.mastodonOAuthClients;
   delete safe.oauthEvents;
@@ -7971,6 +7972,7 @@ async function supabaseGetWorkspaceModel(user = {}, sharedModel = null) {
       quarantinedAt: new Date().toISOString()
     };
     await rehydrateProviderTokenAccounts(clean, user);
+    rehydrateBlueskyDpopKeys(clean, user);
     const devices = await normalizedDeviceSessionsForUser(supabaseUserIdForUser(user));
     replaceUserDeviceSessions(clean, user.id, devices);
     await mirrorWorkspaceModel(clean, user);
@@ -7980,6 +7982,7 @@ async function supabaseGetWorkspaceModel(user = {}, sharedModel = null) {
   const model = mergeWorkspaceRuntimeFields(snapshot, sharedModel || {}, user);
   try {
     await rehydrateProviderTokenAccounts(model, user);
+    rehydrateBlueskyDpopKeys(model, user);
   } catch (error) {
     lastPersistence = { driver: "supabase", ok: false, message: `provider token rehydrate failed: ${error.message}` };
     console.warn(JSON.stringify({
@@ -11003,13 +11006,62 @@ function tokenForBlueskyAccount(account) {
   return decryptedToken(account?.credential);
 }
 
-function dpopKeyForBlueskyAccount(account) {
-  return decryptedJson(account?.dpopPrivateJwk);
+function blueskyDpopRegistry(model = {}) {
+  if (!model.blueskyDpopKeys || typeof model.blueskyDpopKeys !== "object" || Array.isArray(model.blueskyDpopKeys)) {
+    model.blueskyDpopKeys = {};
+  }
+  return model.blueskyDpopKeys;
+}
+
+function blueskyDpopRegistryId(user = {}, account = {}) {
+  const workspaceId = account.workspaceId || workspaceIdForUser(user) || "";
+  const providerAccountId = String(account.providerAccountId || "");
+  return workspaceId && providerAccountId ? `${workspaceId}:${providerAccountId}` : "";
+}
+
+function storeBlueskyDpopKey(model, user, account) {
+  const id = blueskyDpopRegistryId(user, account);
+  if (!id || !account?.dpopPrivateJwk) return;
+  blueskyDpopRegistry(model)[id] = cloneJson(account.dpopPrivateJwk);
+}
+
+function clearBlueskyDpopKey(model, user, account = {}) {
+  const registry = blueskyDpopRegistry(model);
+  const id = blueskyDpopRegistryId(user, account);
+  if (id) delete registry[id];
+  const providerAccountId = String(account.providerAccountId || "");
+  if (providerAccountId) {
+    for (const key of Object.keys(registry)) {
+      if (key.endsWith(`:${providerAccountId}`)) delete registry[key];
+    }
+  }
+}
+
+function rehydrateBlueskyDpopKeys(model = {}, user = {}) {
+  const registry = model.blueskyDpopKeys && typeof model.blueskyDpopKeys === "object" ? model.blueskyDpopKeys : {};
+  for (const account of model.connectedAccounts || []) {
+    if (account?.platform !== "bluesky" || account.dpopPrivateJwk || !account.providerAccountId) continue;
+    const id = blueskyDpopRegistryId(user, account);
+    const stored = (id && registry[id])
+      || Object.entries(registry).find(([key]) => key.endsWith(`:${account.providerAccountId}`))?.[1];
+    if (stored) account.dpopPrivateJwk = cloneJson(stored);
+  }
+  return model;
+}
+
+function dpopKeyForBlueskyAccount(account, model = null) {
+  const direct = decryptedJson(account?.dpopPrivateJwk);
+  if (direct) return direct;
+  if (!model || !account?.providerAccountId) return null;
+  const registry = model.blueskyDpopKeys && typeof model.blueskyDpopKeys === "object" ? model.blueskyDpopKeys : {};
+  const stored = registry[blueskyDpopRegistryId({}, account)]
+    || Object.entries(registry).find(([key]) => key.endsWith(`:${account.providerAccountId}`))?.[1];
+  return decryptedJson(stored);
 }
 
 async function refreshBlueskyAccount(model, account, user = null) {
   const refreshToken = decryptedToken(account?.refreshCredential);
-  const privateJwk = dpopKeyForBlueskyAccount(account);
+  const privateJwk = dpopKeyForBlueskyAccount(account, model);
   if (!refreshToken || !privateJwk || !account?.tokenEndpoint) throw new Error("Bluesky refresh material is missing.");
   const token = await refreshBlueskyAccessToken({
     tokenEndpoint: account.tokenEndpoint,
@@ -18774,6 +18826,7 @@ function publicModel(model, session = null) {
   delete safe.opusclipOAuthStates;
   delete safe.opusclipOAuthClient;
   delete safe.blueskyOAuthStates;
+  delete safe.blueskyDpopKeys;
   delete safe.mastodonOAuthStates;
   delete safe.mastodonOAuthClients;
   delete safe.oauthEvents;
@@ -23747,7 +23800,7 @@ async function attemptQueuedVariantPublish(model, item, options = {}) {
         pdsUrl: account.pdsUrl,
         did: account.providerAccountId,
         accessToken: tokenForBlueskyAccount(account),
-        privateJwk: dpopKeyForBlueskyAccount(account),
+        privateJwk: dpopKeyForBlueskyAccount(account, model),
         text: textValue,
         fetchImpl: (...args) => fetch(...args)
       });
@@ -26435,9 +26488,9 @@ async function route(req, res) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
       return html(res, 400, `<h1>Bluesky OAuth state rejected</h1><p>Bluesky pending OAuth state is missing. Start the connection again.</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
-    if (iss && pending.issuer && iss.replace(/\/$/, "") !== String(pending.issuer).replace(/\/$/, "")) {
+    if (!iss || !pending.issuer || iss.replace(/\/$/, "") !== String(pending.issuer).replace(/\/$/, "")) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
-      return html(res, 400, `<h1>Bluesky issuer rejected</h1><p>The Bluesky callback issuer did not match the discovered authorization server.</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, `<h1>Bluesky issuer rejected</h1><p>The Bluesky callback issuer is missing or did not match the discovered authorization server.</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     if (!owner?.id) {
@@ -26489,6 +26542,8 @@ async function route(req, res) {
       account.credential = encryptedToken(token.access_token);
       if (token.refresh_token) account.refreshCredential = encryptedToken(token.refresh_token);
       account.dpopPrivateJwk = encryptedJson(privateJwk);
+      storeBlueskyDpopKey(sharedModel, owner, account);
+      storeBlueskyDpopKey(model, owner, account);
       account.pdsUrl = pending.pdsUrl;
       account.authServerIssuer = pending.issuer;
       account.tokenEndpoint = pending.tokenEndpoint;
@@ -35038,7 +35093,7 @@ async function route(req, res) {
           pdsUrl: account.pdsUrl,
           did: account.providerAccountId,
           accessToken: tokenForBlueskyAccount(account),
-          privateJwk: dpopKeyForBlueskyAccount(account),
+          privateJwk: dpopKeyForBlueskyAccount(account, model),
           text: textValue,
           fetchImpl: (...args) => fetch(...args)
         });
@@ -35074,12 +35129,17 @@ async function route(req, res) {
     const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
     const matches = (model.connectedAccounts || []).filter(item => item.platform === platform && (!session?.user || ownedByUser(item, session.user.id)));
     for (const item of matches) {
+      if (platform === "bluesky") {
+        clearBlueskyDpopKey(model, session.user, item);
+        clearBlueskyDpopKey(sharedModel, session.user, item);
+      }
       item.status = "not connected";
       item.connectedAt = null;
       item.connected = false;
       item.connectionEvidence = "disconnected by user";
       for (const key of ["credential", "refreshCredential", "providerAccountId", "dpopPrivateJwk", "pdsUrl", "authServerIssuer", "tokenEndpoint", "instanceOrigin", "scopes", "profile"]) delete item[key];
     }
+    if (platform === "bluesky" && !localWorkspacePersistence) await saveModel(sharedModel);
     await saveModelForUser(model, session.user);
     return json(res, 200, { ok: true, account: matches[0] ? publicAccount(matches[0]) : null });
   }
@@ -35618,6 +35678,10 @@ async function route(req, res) {
       const matches = model.connectedAccounts.filter(item => item.platform === platform && (!session?.user || ownedByUser(item, session.user.id) || !hasOwnerMarker(item)));
       const clearKeys = ["credential", "refreshCredential", "token", "accessToken", "refreshToken", "oauthCode", "providerAccountId", "tokenType", "tokenExpiresAt", "refreshTokenExpiresAt", "profile", "scopes", "tokenStored", "connected", "needsReconnect", "lastTokenError", "refreshError", "tiktokPublishReceipts", "publicPostId", "postId", "providerPostId", "publishedUrl", "dpopPrivateJwk", "pdsUrl", "authServerIssuer", "tokenEndpoint", "instanceOrigin"];
       for (const item of matches.length ? matches : [account]) {
+        if (platform === "bluesky") {
+          clearBlueskyDpopKey(model, session?.user || {}, item);
+          clearBlueskyDpopKey(sharedModel, session?.user || {}, item);
+        }
         item.status = "not connected";
         item.connectedAt = null;
         item.connected = false;
@@ -35629,6 +35693,7 @@ async function route(req, res) {
           delete item[key];
         }
       }
+      if (platform === "bluesky" && !localWorkspacePersistence) await saveModel(sharedModel);
       const cleanup = input.disabled ? clearProviderWorkspaceCache(model, session?.user || null, platform) : null;
       const normalizedCleanup = input.disabled && session?.user ? await clearNormalizedProviderRowsForPlatform(session.user, platform) : null;
       await saveModelForUser(model, session?.user || null);

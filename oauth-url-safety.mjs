@@ -27,6 +27,29 @@ function ipv4InCidr(ip, cidr, bits) {
   return (ipv4ToInt(ip) & mask) === (ipv4ToInt(cidr) & mask);
 }
 
+function expandIpv6(address = "") {
+  let ip = String(address || "").trim().toLowerCase();
+  const dotted = ip.match(/^(.*:)(\d+\.\d+\.\d+\.\d+)$/);
+  if (dotted) {
+    const octets = dotted[2].split(".").map(Number);
+    ip = `${dotted[1]}${((octets[0] << 8) | octets[1]).toString(16)}:${((octets[2] << 8) | octets[3]).toString(16)}`;
+  }
+  const halves = ip.split("::");
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(":") : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  if (head.some(part => !part) || tail.some(part => !part)) return null;
+  const fill = 8 - head.length - tail.length;
+  if (fill < 0 || (halves.length === 1 && fill !== 0)) return null;
+  return [...head, ...Array(Math.max(0, fill)).fill("0"), ...tail].map(part => part.padStart(4, "0"));
+}
+
+function ipv4FromHextets(high, low) {
+  const hi = Number.parseInt(high, 16);
+  const lo = Number.parseInt(low, 16);
+  return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+}
+
 export function isPrivateOrReservedIp(address = "") {
   const ip = String(address || "").trim().toLowerCase();
   if (!ip) return true;
@@ -48,12 +71,21 @@ export function isPrivateOrReservedIp(address = "") {
       || ip === "255.255.255.255";
   }
   if (net.isIP(ip) === 6) {
-    if (ip === "::" || ip === "::1") return true;
-    if (ip.startsWith("fc") || ip.startsWith("fd")) return true;
-    if (ip.startsWith("fe80:")) return true;
-    if (ip.startsWith("ff")) return true;
-    const mapped = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-    if (mapped) return isPrivateOrReservedIp(mapped[1]);
+    const groups = expandIpv6(ip);
+    if (!groups) return true;
+    if (groups.every(part => part === "0000")) return true;
+    if (groups.slice(0, 7).every(part => part === "0000") && groups[7] === "0001") return true;
+    const first = Number.parseInt(groups[0], 16);
+    if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
+    if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((first & 0xffc0) === 0xfec0) return true; // fec0::/10 deprecated site-local
+    if ((first & 0xff00) === 0xff00) return true; // multicast
+    if (groups[0] === "0064" && groups[1] === "ff9b" && groups.slice(2, 6).every(part => part === "0000")) {
+      return true; // NAT64 well-known prefix
+    }
+    const mapped = groups.slice(0, 5).every(part => part === "0000") && groups[5] === "ffff";
+    const compatible = groups.slice(0, 6).every(part => part === "0000");
+    if (mapped || compatible) return isPrivateOrReservedIp(ipv4FromHextets(groups[6], groups[7]));
     return false;
   }
   return true;
