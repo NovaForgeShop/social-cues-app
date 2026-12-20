@@ -4,7 +4,7 @@ import { openWorkspaceContentStore, WorkspaceContentPersistenceError } from "./w
 import { validateLocalOwnershipState } from "./local-workspace-ownership.mjs";
 
 export const localContentCollections = ["campaigns", "quickPosts", "actions", "proof", "mediaAssets", "mediaRenderJobs", "publishQueue", "analyticsSnapshots", "providerStateSnapshots", "activity", "connectedAccounts"];
-const fields = ["onboarding", "profile", "security", "settings", "baseline", "handoff", "brandKit", "functionChecks", "activeProviderAccounts", "workspaceModel", "activeCampaignId"];
+const fields = ["onboarding", "profile", "security", "settings", "baseline", "handoff", "brandKit", "functionChecks", "activeProviderAccounts", "workspaceModel", "activeCampaignId", "commentToDmRules", "commentToDmRuntime"];
 const clone = value => JSON.parse(JSON.stringify(value));
 const revision = entry => ({ epoch: entry.epoch, revision: entry.revision });
 const fail = (code, status = 409) => { throw new WorkspaceContentPersistenceError(code, status); };

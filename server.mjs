@@ -50,6 +50,28 @@ import {
   normalizeVizardConnectionError
 } from "./vizard-connection-service.mjs";
 import {
+  COMMENT_TO_DM_RULE_LIMIT,
+  buildPrivateReplyRequest,
+  buildPublicCommentReplyRequest,
+  commentAlreadyProcessed,
+  commentToDmReadinessPayload,
+  commentWithinPrivateReplyWindow,
+  emptyCommentToDmRuntime,
+  evaluateCommentToDmRateGuard,
+  extractCommentEvents,
+  findMatchingCommentToDmRule,
+  mergeCommentToDmRulesFromClient,
+  normalizeLegacyManychatWorkspace,
+  previewCommentToDmRule,
+  publicCommentToDmRule,
+  publicCommentToDmRuntime,
+  recordCommentToDmDispatch,
+  renderCommentToDmTemplate,
+  retainServerOwnedCommentToDmRuntime,
+  sanitizeCommentToDmRule,
+  verifyMetaHubSignature
+} from "./meta-comment-to-dm.mjs";
+import {
   heyGenReadiness,
   resolveHeyGenConfiguration
 } from "./heygen-integration.mjs";
@@ -170,8 +192,6 @@ const envAliases = {
   DISCORD_BOT_TOKEN: ["DISCORD_TOKEN", "DISCORD_BOT_SECRET", "discord_bot_token"],
   DISCORD_GUILD_ID: ["DISCORD_SERVER_ID", "discord_guild_id"],
   DISCORD_ANNOUNCEMENT_CHANNEL_ID: ["DISCORD_CHANNEL_ID", "DISCORD_DEFAULT_CHANNEL_ID", "discord_announcement_channel_id"],
-  MANYCHAT_ACCOUNT_API_KEY: ["MANYCHAT_API_KEY", "MANYCHAT_PUBLIC_API_KEY", "MANYCHAT_PAGE_API_KEY", "manychat_account_api_key", "manychat_api_key"],
-  MANYCHAT_PROFILE_API_KEY: ["MANYCHAT_PROFILE_PUBLIC_API_KEY", "MANYCHAT_PROFILE_KEY", "manychat_profile_api_key"],
   ELEVENLABS_API_KEY: ["ELEVEN_LABS_API_KEY", "XI_API_KEY", "elevenlabs_api_key"],
   REDDIT_DEVVIT_APP_SLUG: ["DEVVIT_APP_SLUG", "REDDIT_APP_SLUG", "reddit_devvit_app_slug"],
   REDDIT_DEVVIT_PLAYTEST_SUBREDDIT: ["DEVVIT_PLAYTEST_SUBREDDIT", "REDDIT_PLAYTEST_SUBREDDIT", "reddit_devvit_playtest_subreddit"],
@@ -378,12 +398,14 @@ const discordGuildId = envValue("DISCORD_GUILD_ID");
 const discordAnnouncementChannelId = envValue("DISCORD_ANNOUNCEMENT_CHANNEL_ID");
 const discordVerificationServerThreshold = 100;
 const discordBotPermissionBits = "126032";
-const manychatApiBaseUrl = (process.env.MANYCHAT_API_BASE_URL || "https://api.manychat.com").replace(/\/$/, "");
-const manychatAccountApiKey = envValue("MANYCHAT_ACCOUNT_API_KEY");
-const manychatProfileApiKey = envValue("MANYCHAT_PROFILE_API_KEY");
-const manychatDailyRequestLimit = Math.max(100, Number(process.env.MANYCHAT_DAILY_REQUEST_LIMIT || 1000));
-const manychatDailySendLimit = Math.max(1, Number(process.env.MANYCHAT_DAILY_SEND_LIMIT || 50));
-const manychatSubscriberHourlySendLimit = Math.max(1, Math.min(100, Number(process.env.MANYCHAT_SUBSCRIBER_HOURLY_SEND_LIMIT || 5)));
+const metaGraphApiBaseUrl = (process.env.META_GRAPH_API_BASE_URL || "https://graph.facebook.com").replace(/\/$/, "");
+const instagramGraphApiBaseUrl = (process.env.INSTAGRAM_GRAPH_API_BASE_URL || "https://graph.instagram.com").replace(/\/$/, "");
+const manychatApiBaseUrl = "";
+const manychatAccountApiKey = "";
+const manychatProfileApiKey = "";
+const manychatDailyRequestLimit = 1000;
+const manychatDailySendLimit = 50;
+const manychatSubscriberHourlySendLimit = 5;
 const elevenlabsApiBaseUrl = (process.env.ELEVENLABS_API_BASE_URL || "https://api.elevenlabs.io").replace(/\/$/, "");
 const elevenlabsServerApiKey = envValue("ELEVENLABS_API_KEY");
 const elevenlabsDailyRequestLimit = Math.max(1, Number(process.env.ELEVENLABS_DAILY_REQUEST_LIMIT || 100));
@@ -450,7 +472,7 @@ const authRateLimitPolicies = {
   passwordRecovery: { windowMs: 15 * 60 * 1000, max: 3, label: "password reset requests" },
   passwordUpdate: { windowMs: 15 * 60 * 1000, max: 5, label: "password reset completions" },
   clientError: { windowMs: 60 * 1000, max: 20, label: "browser error reports" },
-  manychatConnect: { windowMs: 15 * 60 * 1000, max: 5, label: "Manychat connection attempts" },
+  commentToDmWrite: { windowMs: 15 * 60 * 1000, max: 30, label: "Comment-to-DM rule updates" },
   elevenlabsConnect: { windowMs: 15 * 60 * 1000, max: 5, label: "ElevenLabs connection attempts" }
 };
 
@@ -941,7 +963,7 @@ const platforms = [
   { id: "patreon", name: "Patreon", fit: "Membership, retention, paid-community signal, and creator posts", bestTime: "Member-led", tags: ["members", "tiers", "retention", "creator posts"] },
   { id: "twitch", name: "Twitch", fit: "Livestream moments, clips, creator community, and channel signal", bestTime: "7:00 PM", tags: ["clips", "creator channel", "stream moments", "community"] },
   { id: "discord", name: "Discord", fit: "Community server, launch announcements, support rooms, and member feedback loops", bestTime: "Always on", tags: ["community", "server", "launch-room", "member-feedback"] },
-  { id: "manychat", name: "Manychat", fit: "Conversation automation, subscriber CRM, tags, fields, flows, growth tools, and template distribution", bestTime: "Always on", tags: ["CRM", "DM automation", "subscriber tags", "flows"] },
+  { id: "comment_to_dm", name: "Comment to DM", fit: "Native Meta and Instagram keyword-to-DM Private Replies using existing OAuth connections", bestTime: "Always on", tags: ["DM automation", "comment replies", "Instagram", "Facebook"] },
   { id: "elevenlabs", name: "ElevenLabs", fit: "Voiceovers, transcription, audio cleanup, dubbing, and campaign-ready sound", bestTime: "Creative production", tags: ["voiceover", "speech", "audio", "dubbing"], accountOnly: true },
   { id: "heygen", name: "HeyGen", fit: "OAuth-connected video generation, revisions, avatars, voices, translation, and brand resources", bestTime: "Creative production", tags: ["video agent", "avatars", "translation", "brand kits"], accountOnly: true },
   { id: "reddit", name: "Reddit", fit: "Community-native apps, post/comment signal, mod tools, and paid Reddit Ads when approved", bestTime: "Community-led", tags: ["Devvit", "subreddit", "comments", "Reddit Ads"] }
@@ -1121,13 +1143,13 @@ const providerServiceStack = [
     firstUse: "/api/discord/readiness"
   },
   {
-    id: "manychat",
-    name: "Manychat",
-    purpose: "Customer-owned conversation automation: contact CRM, tags, custom fields, flows, growth tools, sending handoff, and profile-template distribution.",
+    id: "comment_to_dm",
+    name: "Comment to DM",
+    purpose: "Native Meta and Instagram Comment-to-DM Private Replies using the workspace's existing OAuth connections.",
     env: [],
-    optionalEnv: ["MANYCHAT_ACCOUNT_API_KEY", "MANYCHAT_PROFILE_API_KEY"],
+    optionalEnv: ["WEBHOOK_VERIFY_TOKEN", "WEBHOOK_SIGNING_SECRET"],
     configured: () => true,
-    firstUse: "/api/manychat/readiness"
+    firstUse: "/api/comment-to-dm/readiness"
   },
   {
     id: "elevenlabs",
@@ -1251,7 +1273,7 @@ function providerSetupScopes(providerId = "") {
     patreon: patreonScopes,
     twitch: twitchScopes,
     discord: discordScopes,
-    manychat: ["Account Public API key", "Profile Public API key", "External Request webhooks"],
+    comment_to_dm: ["instagram_business_manage_comments", "instagram_business_manage_messages", "pages_messaging", "pages_manage_metadata"],
     elevenlabs: ["Text to Speech: Access", "Voices: Read", "Optional audio capabilities only when implemented"],
     heygen: ["Runtime-discovered MCP scopes", "current-user identity before persistence", "advertised generation tools only"],
     reddit: ["Devvit reddit permission", "community install/playtest", "Ads OAuth and advertiser account"]
@@ -1280,7 +1302,7 @@ function providerSetupFields() {
     "patreon",
     "twitch",
     "discord",
-    "manychat",
+    "comment_to_dm",
     "elevenlabs",
     "heygen",
     "reddit"
@@ -1330,9 +1352,8 @@ function providerSetupFields() {
       id === "reddit" ? { label: "Fresh setup code", value: "Use developers.reddit.com/new to issue a new one-time code, then run npm.cmd create devvit@latest <fresh-code> inside reddit-devvit." } : null,
       id === "reddit" ? { label: "Commercial use gate", value: "Social Cues is monetized, so Reddit developer tools/data use must stay review/permission-gated until Reddit approves the use case." } : null,
       id === "reddit" ? { label: "Ads API split", value: "Reddit Ads API is separate from Devvit and requires advertiser/API approval before reporting or campaign management." } : null,
-      id === "manychat" ? { label: "Account Public API key", value: "Manychat Settings > API. This is the useful customer-account key for tags, fields, flows, subscribers, and sending handoff." } : null,
-      id === "manychat" ? { label: "Profile Public API key", value: "Manychat profile-level key. Current Swagger exposes template single-use install link generation, not the full CRM API." } : null,
-      id === "manychat" ? { label: "Webhook bridge", value: `${publicAppUrl}/api/manychat/webhook can receive Manychat External Request payloads once a shared secret/key strategy is configured.` } : null
+      id === "comment_to_dm" ? { label: "Meta / Instagram OAuth", value: "Connect Facebook Page or Instagram Login in Accounts. Comment-to-DM uses those tokens; no ManyChat API key is required." } : null,
+      id === "comment_to_dm" ? { label: "Webhook bridge", value: `${publicAppUrl}/api/meta/webhook receives signed comments and live_comments events for Private Replies.` } : null
     ].filter(Boolean);
     return {
       id,
@@ -1578,7 +1599,8 @@ function publicIntegrationReadiness(integrations = {}, providerTruth = null, por
     : "Developer credentials pending";
   safe.patreon = patreonClientId && patreonClientSecret ? "Patreon API v2 OAuth ready" : "Developer client setup pending";
   safe.twitch = twitchApplicationCredentials.configured ? "Developer credentials present" : "Developer app setup pending";
-  safe.manychat = manychatAccountApiKey ? "Account Public API key present" : manychatProfileApiKey ? "Profile template API key present" : "Customer API key pending";
+  safe.comment_to_dm = "Native Meta / Instagram Comment-to-DM via existing OAuth";
+  safe.manychat = "Replaced by native Meta / Instagram Comment-to-DM";
   safe.elevenlabs = elevenlabsServerApiKey ? "Server fallback key present" : "Customer restricted API key pending";
   safe.pinterest = pinterestCredentialsReady() ? (safe.pinterest || "OAuth credentials ready") : pinterestAppShellReady() ? "Developer app created; app secret not synced to the runtime" : "Developer app pending";
   safe.canva = canvaClientId && canvaClientSecret ? (safe.canva || "OAuth credentials ready") : canvaAppId ? "Canva app shell created; Connect OAuth pending" : "Developer integration pending";
@@ -1611,7 +1633,8 @@ const providerTruthRoutes = {
   twitch: { connect: "/api/oauth/twitch/start", status: "/api/twitch/readiness" },
   discord: { connect: "/api/oauth/discord/start", status: "/api/discord/readiness" },
   canva: { connect: "/api/oauth/canva/start", status: "/api/canva/readiness" },
-  manychat: { status: "/api/manychat/readiness" },
+  comment_to_dm: { status: "/api/comment-to-dm/readiness" },
+  manychat: { status: "/api/comment-to-dm/readiness" },
   elevenlabs: { status: "/api/elevenlabs/readiness" },
   heygen: { connect: "/api/oauth/heygen/start", status: "/api/heygen/readiness" },
   reddit: { status: "/api/reddit/readiness" }
@@ -1635,7 +1658,8 @@ const providerPortalRoutes = {
   patreon: "https://www.patreon.com/portal/registration/register-clients",
   twitch: "https://dev.twitch.tv/console/apps",
   discord: "https://discord.com/developers/applications",
-  manychat: "https://api.manychat.com/swagger?urls.primaryName=Page%20API",
+  comment_to_dm: "https://developers.facebook.com/docs/instagram-platform/private-replies",
+  manychat: "https://developers.facebook.com/docs/instagram-platform/private-replies",
   elevenlabs: "https://elevenlabs.io/app/api/api-keys",
   reddit: "https://developers.reddit.com/apps"
 };
@@ -1680,7 +1704,7 @@ function providerIdentityEvidence(account = {}) {
     discord: value => /^\d{5,}$/.test(value),
     etsy: value => /^\d{5,}$/.test(value),
     patreon: value => /^[A-Za-z0-9_-]{2,}$/.test(value),
-    manychat: value => /^\d{5,}$/.test(value),
+    manychat: value => /^\d{5,}$/.test(value) || Boolean(value),
     shopify: value => /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/i.test(value)
   };
   const verified = validators[platform] ? validators[platform](providerAccountId) : true;
@@ -1721,7 +1745,7 @@ function bestProviderAccountFromList(accounts = [], platform = "") {
 
 const selectableProviderPlatforms = new Set([
   "facebook", "instagram", "threads", "youtube", "x", "tiktok", "pinterest",
-  "twitch", "discord", "etsy", "shopify", "canva", "manychat", "linkedin", "patreon",
+  "twitch", "discord", "etsy", "shopify", "canva", "linkedin", "patreon",
   "google_business"
 ]);
 
@@ -3940,7 +3964,8 @@ function providerAssetKind(providerId = "") {
     discord: "Discord user/guild",
     google_growth: "Google growth workspace",
     google_business: "Google Business Profile",
-    manychat: "Manychat profile",
+    comment_to_dm: "Meta / Instagram messaging asset",
+    manychat: "Legacy ManyChat profile",
     elevenlabs: "ElevenLabs voice workspace",
     reddit: "Reddit community/app"
   };
@@ -3964,7 +3989,8 @@ function providerEndUserSetupNote(providerId = "", row = {}, account = null) {
     twitch: "Connect the Twitch channel that owns clips, VODs, and live-signal context.",
     x: "Connect the X profile that should appear as the public posting identity.",
     reddit: "Install or authorize the Reddit app/community lane after Devvit and commercial-use approval are ready.",
-    manychat: "Add a customer-owned Manychat API/profile connection before subscriber CRM and flow actions can run.",
+    comment_to_dm: "Connect Facebook Page or Instagram Login before Comment-to-DM Private Replies can run.",
+    manychat: "ManyChat was replaced by native Meta / Instagram Comment-to-DM. Connect Facebook or Instagram instead.",
     elevenlabs: "Create a restricted customer API key with a credit quota, Text to Speech access, and Voices read access; never share the ElevenLabs password."
   };
   return notes[providerId] || `Connect the ${platformDisplayName(providerId)} account or asset that Social Cues should act as.`;
@@ -4048,8 +4074,11 @@ function providerPermissionGapExplainer(providerId = "", row = {}, account = nul
     discord: {
       asset: "Discord OAuth proves the user identity. Server workflows also need the bot installed in the right guild, bot token, guild ID, and channel IDs."
     },
+    comment_to_dm: {
+      permission: "Comment-to-DM Private Replies require Instagram manage comments/messages or Page messaging permissions on the connected Meta / Instagram Login account."
+    },
     manychat: {
-      permission: "Manychat CRM actions require the customer-owned API/profile connection before subscriber tags, flows, and automations can run."
+      permission: "Legacy ManyChat records stay loadable, but new automation uses native Meta / Instagram Comment-to-DM."
     },
     reddit: {
       permission: "Reddit Devvit can be tested in playtest, but public or monetized customer use needs Reddit commercial/API approval."
@@ -5079,16 +5108,14 @@ function developerPortalAudit() {
       nextAction: patreonClientId && patreonClientSecret ? "Connect Patreon from Accounts and select the intended creator campaign." : "Create the prepared API v2 client, then sync PATREON_CLIENT_ID and PATREON_CLIENT_SECRET."
     },
     {
-      id: "manychat",
-      name: "Manychat",
-      status: manychatAccountApiKey ? "server-fallback-configured" : manychatProfileApiKey ? "profile-template-api-only" : "per-user-connection-ready",
+      id: "comment_to_dm",
+      name: "Comment to DM",
+      status: "oauth-native-ready",
       ready: true,
-      callback: "",
-      evidence: "Manychat Page API connection is implemented per customer with encrypted workspace storage and durable rate buckets. Profile API remains a separate template-link lane.",
-      blocker: "The free Profile API key cannot prove customer CRM. A paid Account API key or a scoped Developer App installation key is still required for each connected customer account.",
-      nextAction: manychatAccountApiKey
-        ? "Use the server fallback only for an internal test workspace; customer workspaces should still connect separate keys."
-        : "Connect a paid customer Account API key from Accounts, then create a Manychat developer app for unique scoped installation keys."
+      callback: "/api/meta/webhook",
+      evidence: "Comment-to-DM uses existing Meta and Instagram Login OAuth plus signed comments/live_comments webhooks. No ManyChat API key is required.",
+      blocker: "Meta App Review is still required for instagram_manage_messages, instagram_manage_comments, and pages_messaging before public production use.",
+      nextAction: "Connect Facebook Page or Instagram Login, add a keyword rule, and keep the Meta webhook subscribed."
     },
     {
       id: "heygen",
@@ -5422,20 +5449,18 @@ function platformDepthCapabilities() {
       nextBuild: "Reconnect the signed-in broadcaster, bank channel/videos/live/schedule/follower checks, then turn clips and live events into campaign inputs."
     },
     {
-      provider: "manychat",
-      name: "Manychat",
+      provider: "comment_to_dm",
+      name: "Comment to DM",
       category: "conversation-crm",
-      status: manychatAccountApiKey ? "account-api-ready" : manychatProfileApiKey ? "profile-template-api-only" : "needs-customer-api-key",
-      currentUse: "Readiness and product mapping for customer-owned Manychat automation keys.",
-      deeperUse: "Lead capture handoff, subscriber lookup, tags, custom fields, flow launches, growth tools, template install links, and External Request webhooks feeding Social Cues response queues.",
-      dataSignals: ["page info", "tags", "custom user fields", "growth tools", "flows", "subscriber profile", "subscriber tags", "template install links"],
-      requiredProducts: ["Manychat paid plan with Account Public API", "Profile Public API for Templates when needed", "External Request DevTools for inbound webhooks"],
+      status: "oauth-native-ready",
+      currentUse: "Keyword-to-DM Private Replies on connected Facebook Pages and Instagram professional accounts.",
+      deeperUse: "Signed comments/live_comments webhooks, 7-day Private Replies, optional public comment replies, and workspace keyword rules.",
+      dataSignals: ["comment text", "comment id", "Instagram professional account", "Facebook Page", "Private Reply delivery"],
+      requiredProducts: ["Meta / Instagram Login OAuth", "comments and live_comments webhooks", "Private Replies"],
       requiredEnv: [],
-      optionalApiEnv: ["MANYCHAT_ACCOUNT_API_KEY", "MANYCHAT_PROFILE_API_KEY"],
-      routes: ["/api/manychat/readiness", "/api/manychat/connect", "/api/manychat/account", "/api/manychat/catalog", "/api/manychat/action", "/api/manychat/usage"],
-      nextBuild: manychatAccountApiKey
-        ? "Replace the internal fallback with a Manychat developer app installation flow before customer scale."
-        : "Connect a paid customer Account API key for alpha proof, then publish a Manychat developer app for unique per-installation App Keys."
+      optionalApiEnv: ["WEBHOOK_VERIFY_TOKEN", "WEBHOOK_SIGNING_SECRET"],
+      routes: ["/api/comment-to-dm/readiness", "/api/comment-to-dm/rules", "/api/comment-to-dm/preview", "/api/comment-to-dm/send", "/api/meta/webhook"],
+      nextBuild: "Keep Meta App Review moving for messaging permissions, then expand inbox automation after a commenter replies."
     },
     {
       provider: "elevenlabs",
@@ -5477,7 +5502,7 @@ function platformDepthCapabilities() {
     categories: [...new Set(rows.map(row => row.category))],
     rows,
     priorityBuildOrder: rows
-      .filter(row => row.provider === "discord" || row.provider === "meta" || row.provider === "youtube" || row.provider === "x" || row.provider === "tiktok" || row.provider === "reddit" || row.provider === "manychat" || row.provider === "elevenlabs")
+      .filter(row => row.provider === "discord" || row.provider === "meta" || row.provider === "youtube" || row.provider === "x" || row.provider === "tiktok" || row.provider === "reddit" || row.provider === "comment_to_dm" || row.provider === "elevenlabs")
       .map(row => ({ provider: row.provider, name: row.name, status: row.status, nextBuild: row.nextBuild }))
   };
 }
@@ -6745,6 +6770,7 @@ function workspaceModelIdForUser(user = {}) {
 
 const workspaceScopedCollectionKeys = ["campaigns", "quickPosts", "actions", "proof", "mediaAssets", "mediaRenderJobs", "publishQueue", "analyticsSnapshots", "providerStateSnapshots", "activity"];
 const serverRetainedWorkspaceCollectionKeys = new Set(["mediaAssets", "mediaRenderJobs", "publishQueue", "analyticsSnapshots", "providerStateSnapshots"]);
+const serverOwnedCommentToDmRuntimeKey = "commentToDmRuntime";
 const sharedRegistryKeys = ["authUsers", "authPromoClaims", "deviceSessions", "oauthStates", "oauthConsumedStates", "heygenOAuthStates", "oauthEvents", "metaDeletionRequests", "billing", "integrations"];
 
 function cloneJson(value) {
@@ -7537,7 +7563,8 @@ function providerCacheAliases(platform = "") {
     etsy: ["etsy"],
     twitch: ["twitch"],
     discord: ["discord"],
-    manychat: ["manychat"],
+    comment_to_dm: ["comment_to_dm", "instagram", "facebook", "meta"],
+    manychat: ["manychat", "comment_to_dm"],
     heygen: ["heygen"],
     reddit: ["reddit"]
   };
@@ -8318,7 +8345,9 @@ const anonymousApiGetPaths = new Set([
   "/api/meta/data-deletion",
   "/api/meta/data-deletion/status",
   "/api/meta/deauthorize",
-  "/api/meta/webhook"
+  "/api/meta/webhook",
+  "/api/comment-to-dm/readiness",
+  "/api/manychat/readiness"
 ]);
 
 const anonymousApiPostPaths = new Set([
@@ -11031,7 +11060,7 @@ function cleanOAuthCode(code = "") {
 }
 
 async function metaGraph(pathname, params = {}, accessToken = "", options = {}) {
-  const url = new URL(`https://graph.facebook.com/${metaApiVersion}${pathname}`);
+  const url = new URL(`${metaGraphApiBaseUrl}/${metaApiVersion}${pathname}`);
   for (const [key, value] of Object.entries(params)) {
     if (value !== undefined && value !== null && value !== "") url.searchParams.set(key, value);
   }
@@ -11119,8 +11148,8 @@ function instagramRefreshLeadMs() {
 
 async function instagramGraph(pathname, params = {}, accessToken = "", options = {}) {
   const base = pathname === "/access_token" || pathname === "/refresh_access_token"
-    ? "https://graph.instagram.com"
-    : `https://graph.instagram.com/${instagramApiVersion}`;
+    ? instagramGraphApiBaseUrl
+    : `${instagramGraphApiBaseUrl}/${instagramApiVersion}`;
   const url = new URL(`${base}${pathname}`);
   const method = options.method || "GET";
   const payload = new URLSearchParams();
@@ -17953,6 +17982,9 @@ function publicModel(model, session = null) {
     }));
   }
   delete safe.metaDeauthorizationRequests;
+  normalizeLegacyManychatWorkspace(safe);
+  if (Array.isArray(safe.commentToDmRules)) safe.commentToDmRules = safe.commentToDmRules.map(publicCommentToDmRule);
+  safe.commentToDmRuntime = publicCommentToDmRuntime(model.commentToDmRuntime);
   return safe;
 }
 
@@ -18136,6 +18168,9 @@ function mergePublicModelUpdate(incoming, existing, user = null) {
   if (existing.deviceSessions) merged.deviceSessions = existing.deviceSessions;
   if (user) merged.currentUser = existing.currentUser || publicAppUser(user);
   else if (existing.currentUser && !merged.currentUser) merged.currentUser = existing.currentUser;
+  merged.commentToDmRules = mergeCommentToDmRulesFromClient(incoming.commentToDmRules, existing.commentToDmRules);
+  merged[serverOwnedCommentToDmRuntimeKey] = retainServerOwnedCommentToDmRuntime(incoming.commentToDmRuntime, existing.commentToDmRuntime);
+  normalizeLegacyManychatWorkspace(merged);
   return merged;
 }
 
@@ -21388,6 +21423,134 @@ function redditDevvitTokenPath() {
   return home ? path.join(home, ".devvit", "token") : "";
 }
 
+function commentToDmAccountMatches(account = {}, event = {}) {
+  if (!account || account.disabled) return false;
+  const platform = String(account.platform || "");
+  if (event.platform === "instagram" && platform !== "instagram") return false;
+  if (event.platform === "facebook" && !["facebook", "meta"].includes(platform)) return false;
+  return String(account.providerAccountId || "") === String(event.targetAccountId || "");
+}
+
+function commentToDmAccessToken(account = {}) {
+  return decryptedToken(account.credential || account.token);
+}
+
+async function postCommentToDmGraph(request = {}, accessToken = "") {
+  if (!accessToken) throw new Error("A connected Meta or Instagram token is required before sending a Private Reply.");
+  const instagram = request.host === "instagram" || request.platform === "instagram";
+  const base = instagram ? instagramGraphApiBaseUrl : metaGraphApiBaseUrl;
+  const version = instagram ? instagramApiVersion : metaApiVersion;
+  const url = new URL(`${base}/${version}${request.pathname}`);
+  const response = await fetch(url, {
+    method: request.method || "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${accessToken}`
+    },
+    body: JSON.stringify(request.body || {})
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok || payload.error) {
+    const error = new Error(payload.error?.message || `Meta Private Reply ${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
+  return payload;
+}
+
+async function commentToDmOwnersForEvent(sharedModel = {}, event = {}) {
+  const users = [];
+  const seen = new Set();
+  const addUser = user => {
+    if (!user?.id || seen.has(String(user.id))) return;
+    seen.add(String(user.id));
+    users.push(user);
+  };
+  for (const account of sharedModel.connectedAccounts || []) {
+    if (!commentToDmAccountMatches(account, event)) continue;
+    addUser(authUserById(sharedModel, account.ownerUserId) || (account.ownerUserId ? { id: account.ownerUserId, workspaceId: account.workspaceId || account.ownerUserId } : null));
+  }
+  if (supabaseEnabled && event.targetAccountId) {
+    const platform = event.platform === "facebook" ? "facebook" : "instagram";
+    const rows = await optionalSupabaseRequest(`/connected_accounts?platform=eq.${encodeURIComponent(platform)}&provider_account_id=eq.${encodeURIComponent(event.targetAccountId)}&select=id,workspace_id,user_id,provider_account_id&limit=50`);
+    for (const row of Array.isArray(rows) ? rows : []) {
+      const user = (sharedModel.authUsers || []).find(item =>
+        [row.user_id, row.workspace_id].some(value => value && [item.id, item.supabaseUserId, item.workspaceId].map(String).includes(String(value)))
+      );
+      addUser(user);
+    }
+  }
+  return users;
+}
+
+async function workspaceModelForCommentToDm(sharedModel = {}, user = {}) {
+  if (!user?.id) return sharedModel;
+  if (supabaseEnabled) return workspaceModelForRegistryWrite(sharedModel, user);
+  if (localWorkspacePersistence) return localWorkspacePersistence.view(sharedModel, workspaceIdForUser(user));
+  return sharedModel;
+}
+
+async function applyCommentToDmWebhookEvent(payload = {}) {
+  const comments = extractCommentEvents(payload);
+  const sharedModel = await getModel();
+  const dispatches = [];
+  for (const comment of comments) {
+    const owners = await commentToDmOwnersForEvent(sharedModel, comment);
+    for (const user of owners) {
+      const owner = { ...user, workspaceId: workspaceIdForUser(user) };
+      const workspaceModel = await workspaceModelForCommentToDm(sharedModel, owner);
+      normalizeLegacyManychatWorkspace(workspaceModel);
+      ensureUserWorkspace(workspaceModel, owner);
+      const runtime = workspaceModel.commentToDmRuntime || emptyCommentToDmRuntime();
+      if (commentAlreadyProcessed(runtime, comment.commentId)) {
+        dispatches.push({ commentId: comment.commentId, skipped: "duplicate-comment" });
+        continue;
+      }
+      if (!commentWithinPrivateReplyWindow(comment)) {
+        dispatches.push({ commentId: comment.commentId, skipped: "outside-7-day-window" });
+        continue;
+      }
+      const rule = findMatchingCommentToDmRule(workspaceModel.commentToDmRules, comment);
+      if (!rule) {
+        dispatches.push({ commentId: comment.commentId, skipped: "no-matching-rule" });
+        continue;
+      }
+      const guard = evaluateCommentToDmRateGuard(runtime);
+      if (!guard.ok) {
+        workspaceModel.commentToDmRuntime = { ...runtime, lastError: guard.reason };
+        await saveModelForUser(workspaceModel, owner);
+        dispatches.push({ commentId: comment.commentId, skipped: guard.reason });
+        continue;
+      }
+      const account = (workspaceModel.connectedAccounts || []).find(item => commentToDmAccountMatches(item, comment) && (!item.ownerUserId || ownedByUser(item, user.id)));
+      const accessToken = commentToDmAccessToken(account || {});
+      const message = renderCommentToDmTemplate(rule.dmTemplate, comment);
+      const privateReply = buildPrivateReplyRequest(comment, message);
+      try {
+        const provider = await postCommentToDmGraph(privateReply, accessToken);
+        if (rule.publicReply) {
+          await postCommentToDmGraph(buildPublicCommentReplyRequest(comment, renderCommentToDmTemplate(rule.publicReply, comment)), accessToken).catch(() => null);
+        }
+        workspaceModel.commentToDmRuntime = recordCommentToDmDispatch(runtime, comment.commentId);
+        await saveModelForUser(workspaceModel, owner);
+        dispatches.push({ commentId: comment.commentId, ruleId: rule.id, sent: true, providerMessageId: provider.message_id || provider.id || "" });
+      } catch (error) {
+        workspaceModel.commentToDmRuntime = { ...runtime, lastError: String(error.message || error).slice(0, 300) };
+        await saveModelForUser(workspaceModel, owner);
+        dispatches.push({ commentId: comment.commentId, ruleId: rule.id, sent: false, error: error.message });
+      }
+    }
+  }
+  return { comments: comments.length, dispatches };
+}
+
+function commentToDmWorkspaceReadiness(model = {}) {
+  normalizeLegacyManychatWorkspace(model);
+  const metaReady = realMetaAccounts(model, "facebook").length > 0;
+  const instagramReady = realMetaAccounts(model, "instagram").length > 0;
+  return commentToDmReadinessPayload({ model, metaReady, instagramReady });
+}
+
 function manychatReadinessPayload(account = null, profileAccount = null) {
   const customerConnection = providerAccountConnectionState(account || {});
   const profileConnection = providerAccountConnectionState(profileAccount || {});
@@ -24435,13 +24598,19 @@ async function route(req, res) {
 
   if (url.pathname === "/api/meta/webhook" && req.method === "POST") {
     const raw = await bodyText(req);
-    const signature = String(req.headers["x-hub-signature-256"] || "").replace(/^sha256=/, "");
-    const signingSecret = process.env.WEBHOOK_SIGNING_SECRET || metaAppSecret || "";
-    if (!signingSecret) return json(res, 503, { ok: false, error: "WEBHOOK_SIGNING_SECRET or META_APP_SECRET is required before accepting Meta webhooks." });
-    if (!signature) return json(res, 403, { ok: false, error: "Missing Meta webhook signature." });
-    const expected = crypto.createHmac("sha256", signingSecret).update(raw).digest("hex");
-    if (!timingSafeEqualText(signature, expected)) return json(res, 403, { ok: false, error: "Invalid webhook signature." });
-    const payload = raw ? JSON.parse(raw) : {};
+    const signatureHeader = String(req.headers["x-hub-signature-256"] || "");
+    const signingSecrets = [process.env.WEBHOOK_SIGNING_SECRET, metaAppSecret, instagramAppSecret];
+    if (!signingSecrets.some(Boolean)) return json(res, 503, { ok: false, error: "WEBHOOK_SIGNING_SECRET or META_APP_SECRET is required before accepting Meta webhooks." });
+    const signatureCheck = verifyMetaHubSignature(raw, signatureHeader, signingSecrets);
+    if (!signatureCheck.ok) {
+      return json(res, 401, { ok: false, error: signatureCheck.reason === "missing" ? "Missing Meta webhook signature." : "Invalid webhook signature." });
+    }
+    let payload = {};
+    try {
+      payload = raw ? JSON.parse(raw) : {};
+    } catch {
+      return json(res, 400, { ok: false, error: "Meta webhook body must be JSON." });
+    }
     const durableEvent = {
       id: `meta-${crypto.createHash("sha256").update(raw).digest("hex")}`,
       type: payload.object || "meta-webhook"
@@ -24454,13 +24623,16 @@ async function route(req, res) {
     }
     if (!claim.claimed) return json(res, 200, { ok: true, received: true, duplicate: true });
     try {
-      const model = await getModel();
-      model.metaWebhookEvents = model.metaWebhookEvents || [];
-      model.metaWebhookEvents.unshift({ id: durableEvent.id, receivedAt: new Date().toISOString(), payload });
-      model.metaWebhookEvents = model.metaWebhookEvents.slice(0, 50);
-      await saveModel(model);
+      if (!localWorkspacePersistence) {
+        const model = await getModel();
+        model.metaWebhookEvents = model.metaWebhookEvents || [];
+        model.metaWebhookEvents.unshift({ id: durableEvent.id, receivedAt: new Date().toISOString(), payload });
+        model.metaWebhookEvents = model.metaWebhookEvents.slice(0, 50);
+        await saveModel(model);
+      }
+      const commentToDm = await applyCommentToDmWebhookEvent(payload);
       await completeDurableWebhookEvent("meta", durableEvent);
-      return json(res, 200, { ok: true, received: true });
+      return json(res, 200, { ok: true, received: true, commentToDm });
     } catch (error) {
       await completeDurableWebhookEvent("meta", durableEvent, error.message).catch(() => {});
       return json(res, 500, { ok: false, error: "Meta webhook event could not be synchronized. Meta should retry." });
@@ -28126,317 +28298,165 @@ async function route(req, res) {
     return json(res, 200, await automationStatusPayload(model, session));
   }
 
+  if (url.pathname === "/api/comment-to-dm/readiness" && req.method === "GET") {
+    const sharedModel = await getModel();
+    const session = await sessionFromRequest(sharedModel, req);
+    const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    if (session?.user) ensureUserWorkspace(model, session.user);
+    refreshSessionCookieIfNeeded(res, session);
+    return json(res, 200, commentToDmWorkspaceReadiness(model));
+  }
+
+  if (url.pathname === "/api/comment-to-dm/rules" && req.method === "GET") {
+    const sharedModel = await getModel();
+    const session = await entitledSessionFromRequest(sharedModel, req);
+    if (!session) return appAccessRequiredResponse(res);
+    const model = await modelForSession(session, sharedModel);
+    normalizeLegacyManychatWorkspace(model);
+    refreshSessionCookieIfNeeded(res, session);
+    return json(res, 200, {
+      ok: true,
+      rules: (model.commentToDmRules || []).map(publicCommentToDmRule),
+      runtime: publicCommentToDmRuntime(model.commentToDmRuntime)
+    });
+  }
+
+  if (url.pathname === "/api/comment-to-dm/rules" && req.method === "POST") {
+    const input = await bodyJson(req);
+    const sharedModel = await getModel();
+    const session = await hostedWriteRequiresSession(req, sharedModel);
+    if (!session || !hasActiveAppAccess(session.user)) return appAccessRequiredResponse(res);
+    const writeLimit = await authRateLimitDecision("commentToDmWrite", req, session.user.email || session.user.id);
+    if (!writeLimit.ok) {
+      res.setHeader("Retry-After", String(writeLimit.retryAfterSeconds || 60));
+      return json(res, 429, { ok: false, error: writeLimit.error, retryAfterSeconds: writeLimit.retryAfterSeconds });
+    }
+    const model = await modelForSession(session, sharedModel);
+    ensureUserWorkspace(model, session.user);
+    normalizeLegacyManychatWorkspace(model);
+    try {
+      const existing = (model.commentToDmRules || []).find(rule => rule.id && rule.id === input.id) || null;
+      const rule = sanitizeCommentToDmRule(input, existing);
+      const nextRules = existing
+        ? model.commentToDmRules.map(item => item.id === rule.id ? rule : item)
+        : [...(model.commentToDmRules || []), rule];
+      if (nextRules.length > COMMENT_TO_DM_RULE_LIMIT) {
+        return json(res, 400, { ok: false, error: `A workspace can store up to ${COMMENT_TO_DM_RULE_LIMIT} Comment-to-DM rules.` });
+      }
+      model.commentToDmRules = nextRules;
+      model.integrations = { ...(model.integrations || {}), comment_to_dm: "Native Meta / Instagram Comment-to-DM rules saved" };
+      await saveModelForUser(model, session.user);
+      refreshSessionCookieIfNeeded(res, session);
+      return json(res, 200, { ok: true, rule: publicCommentToDmRule(rule), rules: model.commentToDmRules.map(publicCommentToDmRule) });
+    } catch (error) {
+      return json(res, error.status || 400, { ok: false, error: error.message || "The Comment-to-DM rule could not be saved." });
+    }
+  }
+
+  const commentToDmRuleMatch = url.pathname.match(/^\/api\/comment-to-dm\/rules\/([^/]+)$/);
+  if (commentToDmRuleMatch && ["PATCH", "POST", "DELETE"].includes(req.method)) {
+    const sharedModel = await getModel();
+    const session = await hostedWriteRequiresSession(req, sharedModel);
+    if (!session || !hasActiveAppAccess(session.user)) return appAccessRequiredResponse(res);
+    const model = await modelForSession(session, sharedModel);
+    ensureUserWorkspace(model, session.user);
+    normalizeLegacyManychatWorkspace(model);
+    const ruleId = decodeURIComponent(commentToDmRuleMatch[1]);
+    const existing = (model.commentToDmRules || []).find(rule => rule.id === ruleId);
+    if (!existing) return json(res, 404, { ok: false, error: "That Comment-to-DM rule was not found." });
+    if (req.method === "DELETE") {
+      model.commentToDmRules = model.commentToDmRules.filter(rule => rule.id !== ruleId);
+      await saveModelForUser(model, session.user);
+      refreshSessionCookieIfNeeded(res, session);
+      return json(res, 200, { ok: true, deleted: ruleId, rules: model.commentToDmRules.map(publicCommentToDmRule) });
+    }
+    const input = await bodyJson(req);
+    try {
+      const rule = sanitizeCommentToDmRule({ ...existing, ...input, id: existing.id }, existing);
+      model.commentToDmRules = model.commentToDmRules.map(item => item.id === rule.id ? rule : item);
+      await saveModelForUser(model, session.user);
+      refreshSessionCookieIfNeeded(res, session);
+      return json(res, 200, { ok: true, rule: publicCommentToDmRule(rule), rules: model.commentToDmRules.map(publicCommentToDmRule) });
+    } catch (error) {
+      return json(res, error.status || 400, { ok: false, error: error.message || "The Comment-to-DM rule could not be updated." });
+    }
+  }
+
+  if (url.pathname === "/api/comment-to-dm/preview" && req.method === "POST") {
+    const input = await bodyJson(req);
+    const sharedModel = await getModel();
+    const session = await entitledSessionFromRequest(sharedModel, req);
+    if (!session) return appAccessRequiredResponse(res);
+    const model = await modelForSession(session, sharedModel);
+    normalizeLegacyManychatWorkspace(model);
+    try {
+      const stored = (model.commentToDmRules || []).find(rule => rule.id && rule.id === input.ruleId) || null;
+      const preview = previewCommentToDmRule(stored || input.rule || input, input.comment || input);
+      refreshSessionCookieIfNeeded(res, session);
+      return json(res, 200, { ok: true, dryRun: true, preview, liveSend: false });
+    } catch (error) {
+      return json(res, error.status || 400, { ok: false, error: error.message || "The Comment-to-DM preview could not be built." });
+    }
+  }
+
+  if (url.pathname === "/api/comment-to-dm/send" && req.method === "POST") {
+    const input = await bodyJson(req);
+    const sharedModel = await getModel();
+    const session = await hostedWriteRequiresSession(req, sharedModel);
+    if (!session || !hasActiveAppAccess(session.user)) return appAccessRequiredResponse(res);
+    const model = await modelForSession(session, sharedModel);
+    ensureUserWorkspace(model, session.user);
+    normalizeLegacyManychatWorkspace(model);
+    const stored = (model.commentToDmRules || []).find(rule => rule.id && rule.id === input.ruleId) || null;
+    try {
+      const preview = previewCommentToDmRule(stored || input.rule || input, input.comment || input);
+      if (input.live !== true) {
+        refreshSessionCookieIfNeeded(res, session);
+        return json(res, 200, { ok: true, dryRun: true, preview, liveRequires: "Send { live: true, approved: true } after reviewing the preview." });
+      }
+      if (input.approved !== true) return json(res, 409, { ok: false, error: "Live Comment-to-DM send requires approved:true." });
+      if (!preview.matched || !preview.privateReply) return json(res, 409, { ok: false, error: "The sample comment did not match an active rule inside the 7-day Private Replies window." });
+      const runtime = model.commentToDmRuntime || emptyCommentToDmRuntime();
+      if (commentAlreadyProcessed(runtime, preview.comment.commentId)) {
+        return json(res, 409, { ok: false, error: "This comment already received a Private Reply." });
+      }
+      const guard = evaluateCommentToDmRateGuard(runtime);
+      if (!guard.ok) return json(res, 429, { ok: false, error: "This workspace reached its Comment-to-DM send guard.", reason: guard.reason });
+      const event = preview.comment;
+      const account = (model.connectedAccounts || []).find(item => commentToDmAccountMatches(item, event) && ownedByUser(item, session.user.id));
+      const accessToken = commentToDmAccessToken(account || {});
+      const provider = await postCommentToDmGraph(preview.privateReply, accessToken);
+      if (preview.publicReply) await postCommentToDmGraph(preview.publicReply, accessToken).catch(() => null);
+      model.commentToDmRuntime = recordCommentToDmDispatch(runtime, preview.comment.commentId);
+      await saveModelForUser(model, session.user);
+      refreshSessionCookieIfNeeded(res, session);
+      return json(res, 200, { ok: true, dryRun: false, preview, provider });
+    } catch (error) {
+      return json(res, error.status || 502, { ok: false, error: error.message || "The Private Reply could not be sent." });
+    }
+  }
+
   if (url.pathname === "/api/manychat/readiness" && req.method === "GET") {
     const sharedModel = await getModel();
     const session = await sessionFromRequest(sharedModel, req);
     const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
-    const account = session?.user ? manychatAccountForUser(model, session.user) : null;
-    const profileAccount = session?.user ? manychatProfileAccountForUser(model, session.user) : null;
-    refreshSessionCookieIfNeeded(res, session);
-    return json(res, 200, manychatReadinessPayload(account, profileAccount));
-  }
-
-  if (url.pathname === "/api/manychat/connect" && req.method === "POST") {
-    const input = await bodyJson(req);
-    const sharedModel = await getModel();
-    const session = await hostedWriteRequiresSession(req, sharedModel);
-    if (!session || !hasActiveAppAccess(session.user)) return appAccessRequiredResponse(res);
-    const connectLimit = await authRateLimitDecision("manychatConnect", req, session.user.email || session.user.id);
-    if (!connectLimit.ok) {
-      res.setHeader("Retry-After", String(connectLimit.retryAfterSeconds || 60));
-      return json(res, 429, { ok: false, error: connectLimit.error, retryAfterSeconds: connectLimit.retryAfterSeconds });
-    }
-    const apiKey = String(input.apiKey || input.appKey || "").trim();
-    if (!apiKey || apiKey.length < 16 || apiKey.length > 4096) {
-      return json(res, 400, { ok: false, error: "Enter a valid Manychat Account API key or developer App Key." });
-    }
-    if (looksLikeManychatProfileApiKey(apiKey)) {
-      return json(res, 400, {
-        ok: false,
-        error: "This looks like a Profile Public API key. It cannot read contacts, tags, fields, flows, or account identity. Add a channel in Manychat, create a share-enabled template, then use the Profile Template form with that template's numeric ID. Use Settings > API or an installed developer App Key for the CRM connector."
-      });
-    }
-    const model = await modelForSession(session, sharedModel);
-    ensureUserWorkspace(model, session.user);
-    try {
-      const verified = await manychatApi("/fb/page/getInfo", {}, apiKey);
-      const page = verified?.data || {};
-      if (!page.id || !page.name) throw new Error("Manychat accepted the request but did not return a page identity.");
-      const now = new Date().toISOString();
-      const account = upsertConnectedAccount(model, {
-        id: `acct-manychat-${page.id}`,
-        platform: "manychat",
-        oauthProvider: "manychat",
-        providerAccountId: String(page.id),
-        name: page.name,
-        displayName: page.name,
-        handle: page.username ? `@${String(page.username).replace(/^@/, "")}` : page.name,
-        status: "connected",
-        connectedAt: now,
-        credentialUpdatedAt: now,
-        credential: encryptedToken(apiKey),
-        refreshCredential: null,
-        tokenType: "Bearer API key",
-        scopes: ["account_public_api"],
-        apiAccessModel: input.appKey ? "developer-app-installation-key" : "customer-account-api-key",
-        profile: {
-          category: page.category || "",
-          avatarLink: page.avatar_link || "",
-          isPro: Boolean(page.is_pro),
-          timezone: page.timezone || ""
-        },
-        connectionEvidence: "Manychat /fb/page/getInfo returned a real page identity and the encrypted key was stored for this workspace.",
-        ...accountOwnerPatch(session.user)
-      });
-      model.integrations = { ...(model.integrations || {}), manychat: `${page.name} connected to Manychat` };
-      await saveModelForUser(model, session.user);
-      const persistence = await confirmPersistedProviderAccount(session.user, "manychat", String(page.id), sharedModel, account);
-      const profileAccount = manychatProfileAccountForUser(model, session.user);
-      refreshSessionCookieIfNeeded(res, session);
-      return json(res, persistence.ok || persistence.pending ? 200 : 503, {
-        ok: Boolean(persistence.ok || persistence.pending),
-        provider: "manychat",
-        account: publicAccount(account),
-        persistence,
-        readiness: manychatReadinessPayload(account, profileAccount)
-      });
-    } catch (error) {
-      const profileKeyHint = error.status === 401 || error.status === 403 || /wrong token|invalid token|unauthor/i.test(String(error.message || ""));
-      return json(res, error.status === 401 || error.status === 403 ? 401 : 502, {
-        ok: false,
-        provider: "manychat",
-        error: profileKeyHint
-          ? "This is not a Manychat Account Public API key. If it came from Profile > API Settings, connect it through the Profile Template API form with a share-enabled template ID. Subscriber CRM requires an eligible paid Account API key or a developer App Key."
-          : error.message || "Manychat could not verify this key."
-      });
-    }
-  }
-
-  if (url.pathname === "/api/manychat/profile/connect" && req.method === "POST") {
-    const input = await bodyJson(req);
-    const sharedModel = await getModel();
-    const session = await hostedWriteRequiresSession(req, sharedModel);
-    if (!session || !hasActiveAppAccess(session.user)) return appAccessRequiredResponse(res);
-    const connectLimit = await authRateLimitDecision("manychatConnect", req, session.user.email || session.user.id);
-    if (!connectLimit.ok) {
-      res.setHeader("Retry-After", String(connectLimit.retryAfterSeconds || 60));
-      return json(res, 429, { ok: false, error: connectLimit.error, retryAfterSeconds: connectLimit.retryAfterSeconds });
-    }
-    const apiKey = String(input.apiKey || "").trim();
-    const templateId = Number(input.templateId);
-    if (!apiKey || apiKey.length < 16 || apiKey.length > 4096) return json(res, 400, { ok: false, error: "Enter a valid Manychat Profile Public API key." });
-    if (!Number.isSafeInteger(templateId) || templateId <= 0) return json(res, 400, { ok: false, error: "Enter the numeric ID of a Manychat template with access active and single-use sharing enabled." });
-    const model = await modelForSession(session, sharedModel);
-    ensureUserWorkspace(model, session.user);
-    try {
-      const verified = await manychatApi("/user/template/generateSingleUseLink", { template_id: templateId }, apiKey, { method: "POST" });
-      const installationLink = safeManychatInstallationLink(verified?.data?.installation_link);
-      if (!installationLink) throw new Error("Manychat accepted the profile key but did not return a safe template installation link.");
-      const keyHash = crypto.createHash("sha256").update(apiKey).digest("hex").slice(0, 20);
-      const now = new Date().toISOString();
-      const profileAccount = upsertConnectedAccount(model, {
-        id: `acct-manychat-profile-${keyHash}`,
-        platform: "manychat_profile",
-        oauthProvider: "manychat",
-        providerAccountId: `profile-${keyHash}`,
-        name: "Manychat Templates",
-        displayName: "Manychat Profile Templates",
-        handle: "Profile Public API",
-        accountType: "profile-template",
-        status: "connected",
-        connectedAt: now,
-        credentialUpdatedAt: now,
-        credential: encryptedToken(apiKey),
-        refreshCredential: null,
-        tokenType: "Bearer API key",
-        scopes: ["profile_public_api", "template_install_links"],
-        apiAccessModel: "customer-profile-public-api-key",
-        profile: { templateId, lastInstallationLink: installationLink, lastLinkCreatedAt: now },
-        connectionEvidence: "Manychat Profile API generated a single-use installation link and the encrypted key was stored for this workspace.",
-        ...accountOwnerPatch(session.user)
-      });
-      model.integrations = { ...(model.integrations || {}), manychatProfile: "Manychat Profile Template API connected" };
-      await saveModelForUser(model, session.user);
-      const persistence = await confirmPersistedProviderAccount(session.user, "manychat_profile", profileAccount.providerAccountId, sharedModel, profileAccount);
-      const account = manychatAccountForUser(model, session.user);
-      refreshSessionCookieIfNeeded(res, session);
-      return json(res, persistence.ok || persistence.pending ? 200 : 503, {
-        ok: Boolean(persistence.ok || persistence.pending),
-        provider: "manychat_profile",
-        profileAccount: publicAccount(profileAccount),
-        installationLink,
-        persistence,
-        readiness: manychatReadinessPayload(account, profileAccount)
-      });
-    } catch (error) {
-      const invalidKey = error.status === 401 || error.status === 403 || /wrong token|invalid token|unauthor/i.test(String(error.message || ""));
-      const templateValidationError = error.status === 400 && /validation|template/i.test(String(error.message || ""));
-      return json(res, invalidKey ? 401 : templateValidationError ? 400 : 502, {
-        ok: false,
-        provider: "manychat_profile",
-        error: invalidKey
-          ? "Manychat rejected this Profile API key. Generate or refresh it under Profile > API Settings, then try again with a share-enabled template ID."
-          : templateValidationError
-            ? "Manychat accepted the Profile API credential, but the template is unavailable. Add a channel/account in Manychat, create a template owned by this profile, activate template access, enable single-use sharing, and enter its numeric template ID."
-          : error.message || "Manychat could not verify the Profile Template API key and template ID."
-      });
-    }
-  }
-
-  if (url.pathname === "/api/manychat/template-link" && req.method === "POST") {
-    const input = await bodyJson(req);
-    const sharedModel = await getModel();
-    const session = await hostedWriteRequiresSession(req, sharedModel);
-    if (!session || !hasActiveAppAccess(session.user)) return appAccessRequiredResponse(res);
-    const templateId = Number(input.templateId);
-    if (!Number.isSafeInteger(templateId) || templateId <= 0) return json(res, 400, { ok: false, error: "Enter a valid numeric Manychat template ID." });
-    const model = await modelForSession(session, sharedModel);
-    const profileAccount = manychatProfileAccountForUser(model, session.user);
-    if (!profileAccount || !providerAccountConnectionState(profileAccount).connected) return json(res, 409, { ok: false, error: "Connect the Manychat Profile Template API first." });
-    const apiKey = decryptedToken(profileAccount.credential || profileAccount.token);
-    if (!apiKey) return json(res, 409, { ok: false, error: "The stored Manychat Profile API key is unavailable. Reconnect it." });
-    try {
-      const result = await manychatApi("/user/template/generateSingleUseLink", { template_id: templateId }, apiKey, { method: "POST" });
-      const installationLink = safeManychatInstallationLink(result?.data?.installation_link);
-      if (!installationLink) throw new Error("Manychat did not return a safe template installation link.");
-      profileAccount.profile = { ...(profileAccount.profile || {}), templateId, lastInstallationLink: installationLink, lastLinkCreatedAt: new Date().toISOString() };
-      await saveModelForUser(model, session.user);
-      refreshSessionCookieIfNeeded(res, session);
-      return json(res, 200, { ok: true, provider: "manychat_profile", installationLink, profileAccount: publicAccount(profileAccount) });
-    } catch (error) {
-      return json(res, error.status === 401 || error.status === 403 ? 401 : 502, { ok: false, error: error.message || "Manychat could not generate the template link." });
-    }
-  }
-
-  if (url.pathname === "/api/manychat/account" && req.method === "GET") {
-    const sharedModel = await getModel();
-    const session = await entitledSessionFromRequest(sharedModel, req);
-    if (!session) return appAccessRequiredResponse(res);
-    const model = await modelForSession(session, sharedModel);
-    const account = manychatAccountForUser(model, session.user);
-    if (!account || !providerAccountConnectionState(account).connected) {
-      return json(res, 409, { ok: false, error: "Connect a Manychat Account API key from Accounts first." });
-    }
-    try {
-      const provider = await manychatApiForAccount(session.user, account, "/fb/page/getInfo");
-      account.lastSyncedAt = new Date().toISOString();
-      await saveModelForUser(model, session.user);
-      refreshSessionCookieIfNeeded(res, session);
-      return json(res, 200, { ok: true, provider: "manychat", account: publicAccount(account), page: provider.data || null });
-    } catch (error) {
-      if (error.retryAfterSeconds) res.setHeader("Retry-After", String(error.retryAfterSeconds));
-      return json(res, error.status === 429 ? 429 : 502, { ok: false, error: error.message, retryAfterSeconds: error.retryAfterSeconds || 0 });
-    }
-  }
-
-  if (url.pathname === "/api/manychat/catalog" && req.method === "GET") {
-    const sharedModel = await getModel();
-    const session = await entitledSessionFromRequest(sharedModel, req);
-    if (!session) return appAccessRequiredResponse(res);
-    const model = await modelForSession(session, sharedModel);
-    const account = manychatAccountForUser(model, session.user);
-    if (!account || !providerAccountConnectionState(account).connected) {
-      return json(res, 409, { ok: false, error: "Connect a Manychat Account API key from Accounts first." });
-    }
-    try {
-      const [tags, fields, flows, growthTools] = await Promise.all([
-        manychatApiForAccount(session.user, account, "/fb/page/getTags"),
-        manychatApiForAccount(session.user, account, "/fb/page/getCustomFields"),
-        manychatApiForAccount(session.user, account, "/fb/page/getFlows"),
-        manychatApiForAccount(session.user, account, "/fb/page/getGrowthTools")
-      ]);
-      account.lastSyncedAt = new Date().toISOString();
-      await saveModelForUser(model, session.user);
-      refreshSessionCookieIfNeeded(res, session);
-      return json(res, 200, {
-        ok: true,
-        provider: "manychat",
-        account: publicAccount(account),
-        catalog: {
-          tags: Array.isArray(tags.data) ? tags.data : [],
-          customFields: Array.isArray(fields.data) ? fields.data : [],
-          flows: Array.isArray(flows.data?.flows) ? flows.data.flows : [],
-          folders: Array.isArray(flows.data?.folders) ? flows.data.folders : [],
-          growthTools: Array.isArray(growthTools.data) ? growthTools.data : []
-        }
-      });
-    } catch (error) {
-      if (error.retryAfterSeconds) res.setHeader("Retry-After", String(error.retryAfterSeconds));
-      return json(res, error.status === 429 ? 429 : 502, { ok: false, error: error.message, retryAfterSeconds: error.retryAfterSeconds || 0 });
-    }
-  }
-
-  if (url.pathname === "/api/manychat/usage" && req.method === "GET") {
-    const sharedModel = await getModel();
-    const session = await entitledSessionFromRequest(sharedModel, req);
-    if (!session) return appAccessRequiredResponse(res);
-    const model = await modelForSession(session, sharedModel);
-    const account = manychatAccountForUser(model, session.user);
-    if (!account) return json(res, 200, { ok: true, provider: "manychat", connected: false, buckets: [] });
-    const connectedAccountId = await normalizedManychatAccountId(session.user, account);
-    const rows = connectedAccountId ? await optionalSupabaseRequest(
-      `/provider_api_rate_buckets?workspace_id=eq.${encodeURIComponent(workspaceModelIdForUser(session.user))}&connected_account_id=eq.${encodeURIComponent(connectedAccountId)}&provider=eq.manychat&select=bucket,window_started_at,window_seconds,used,limit_value,updated_at&order=updated_at.desc&limit=100`
-    ) : [];
+    normalizeLegacyManychatWorkspace(model);
     refreshSessionCookieIfNeeded(res, session);
     return json(res, 200, {
-      ok: true,
-      provider: "manychat",
-      connected: providerAccountConnectionState(account).connected,
-      account: publicAccount(account),
-      buckets: Array.isArray(rows) ? rows : [],
-      policy: manychatReadinessPayload(account).isolation
+      ...commentToDmWorkspaceReadiness(model),
+      replaced: "manychat",
+      legacyManychat: true,
+      connectionModel: "ManyChat API keys are no longer required. Use native Meta / Instagram Comment-to-DM."
     });
   }
 
-  if (url.pathname === "/api/manychat/action" && req.method === "POST") {
-    const input = await bodyJson(req);
-    const sharedModel = await getModel();
-    const session = await hostedWriteRequiresSession(req, sharedModel);
-    if (!session || !hasActiveAppAccess(session.user)) return appAccessRequiredResponse(res);
-    const model = await modelForSession(session, sharedModel);
-    const account = manychatAccountForUser(model, session.user);
-    if (!account || !providerAccountConnectionState(account).connected) {
-      return json(res, 409, { ok: false, error: "Connect a Manychat Account API key from Accounts first." });
-    }
-    const subscriberId = Number(input.subscriberId);
-    const rawFieldValue = input.fieldValue;
-    const scalarFieldValue = typeof rawFieldValue === "string"
-      ? rawFieldValue.slice(0, 2000)
-      : ["number", "boolean"].includes(typeof rawFieldValue) ? rawFieldValue : undefined;
-    const actions = {
-      addTagByName: { path: "/fb/subscriber/addTagByName", payload: { subscriber_id: subscriberId, tag_name: String(input.tagName || "").trim().slice(0, 255) } },
-      removeTagByName: { path: "/fb/subscriber/removeTagByName", payload: { subscriber_id: subscriberId, tag_name: String(input.tagName || "").trim().slice(0, 255) } },
-      setCustomFieldByName: { path: "/fb/subscriber/setCustomFieldByName", payload: { subscriber_id: subscriberId, field_name: String(input.fieldName || "").trim().slice(0, 255), field_value: scalarFieldValue } },
-      sendFlow: { path: "/fb/sending/sendFlow", payload: { subscriber_id: subscriberId, flow_ns: String(input.flowNs || "").trim().slice(0, 512) }, send: true }
-    };
-    const action = actions[String(input.action || "")];
-    if (!action) return json(res, 400, { ok: false, error: "Choose a supported Manychat action." });
-    if (!Number.isSafeInteger(subscriberId) || subscriberId <= 0) return json(res, 400, { ok: false, error: "A valid Manychat subscriber id is required." });
-    if (Object.values(action.payload).some(value => value === "" || value === undefined || value === null)) {
-      return json(res, 400, { ok: false, error: "Complete every required field for this Manychat action." });
-    }
-    if (input.live !== true) {
-      return json(res, 200, {
-        ok: true,
-        dryRun: true,
-        provider: "manychat",
-        action: input.action,
-        account: publicAccount(account),
-        wouldSend: action.payload,
-        liveRequires: action.send ? "approved:true and confirm:SEND_MANYCHAT_FLOW" : "approved:true and confirm:APPLY_MANYCHAT_ACTION"
-      });
-    }
-    const expectedConfirmation = action.send ? "SEND_MANYCHAT_FLOW" : "APPLY_MANYCHAT_ACTION";
-    if (input.approved !== true || input.confirm !== expectedConfirmation) {
-      return json(res, 409, { ok: false, error: `Live Manychat action requires approved:true and confirm:${expectedConfirmation}.` });
-    }
-    try {
-      const provider = await manychatApiForAccount(session.user, account, action.path, action.payload, { method: "POST" });
-      return json(res, 200, { ok: true, dryRun: false, provider: "manychat", action: input.action, account: publicAccount(account), result: provider });
-    } catch (error) {
-      if (error.retryAfterSeconds) res.setHeader("Retry-After", String(error.retryAfterSeconds));
-      return json(res, error.status === 429 ? 429 : 502, { ok: false, error: error.message, retryAfterSeconds: error.retryAfterSeconds || 0 });
-    }
+  if (url.pathname.startsWith("/api/manychat/")) {
+    return json(res, 410, {
+      ok: false,
+      replaced: "manychat",
+      successor: "/api/comment-to-dm/readiness",
+      error: "ManyChat was replaced by native Meta / Instagram Comment-to-DM. Connect Facebook or Instagram instead of pasting a ManyChat API key."
+    });
   }
 
   if (url.pathname === "/api/elevenlabs/readiness" && req.method === "GET") {

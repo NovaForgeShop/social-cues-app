@@ -6410,13 +6410,13 @@ try {
   }
   for (const customerSurface of [
     'data-view="library"', 'data-view="commerce"', 'id="buildAudienceBrief"', 'id="runListeningSearch"',
-    'id="loadManychatCrm"', 'id="saveAdDraft"', 'id="workspaceMemberList"', 'id="billingAccountStatus"'
+    'id="loadCommentToDmRules"', 'id="saveAdDraft"', 'id="workspaceMemberList"', 'id="billingAccountStatus"'
   ]) {
     if (!appHtml.includes(customerSurface)) throw new Error(`customer foreground surface missing: ${customerSurface}`);
   }
   for (const customerFunction of [
     "loadCustomerSource", "loadMetaEmbed", "buildAudienceBrief", "runListeningSearch", "recordCommerceSignal",
-    "loadManychatCrm", "submitManychatAction", "previewMetaMarketingMessage", "saveAdDraft", "loadWorkspaceAccess", "loadBillingStatus"
+    "loadCommentToDmRules", "saveCommentToDmRule", "previewCommentToDmRule", "previewMetaMarketingMessage", "saveAdDraft", "loadWorkspaceAccess", "loadBillingStatus"
   ]) {
     if (!appHtml.includes(`function ${customerFunction}`) && !appHtml.includes(`async function ${customerFunction}`)) throw new Error(`customer foreground function missing: ${customerFunction}`);
   }
@@ -6510,14 +6510,14 @@ try {
   if (!serverSource.includes("async function requireWorkspaceManagementAccess") || !serverSource.includes("&user_id=eq.${encodeURIComponent(userId)}") || !serverSource.includes("managementAccess.workspaceId")) throw new Error("workspace management must require the active user's exact owner or admin membership");
   if (!serverSource.includes("merged.workspace = workspaceForUser(workspaceModel, user)")) throw new Error("session hydration must keep the private workspace identity instead of replacing it with the shared registry label");
   if (!appHtml.includes("Account health") || !appHtml.includes('id="accountHealthSummary"') || !appHtml.includes("Refresh insights")) throw new Error("account page should use the customer-facing account health summary");
-  if (!appHtml.includes('data-manychat-connect') || !appHtml.includes('type="password"') || !appHtml.includes('authedFetch("/api/manychat/connect"')) throw new Error("Manychat should connect through an authenticated password-style key control");
-  if (!appHtml.includes('data-manychat-profile-connect') || !appHtml.includes('data-manychat-template-generate') || !appHtml.includes('authedFetch("/api/manychat/profile/connect"') || !appHtml.includes('authedFetch("/api/manychat/template-link"')) throw new Error("Manychat Profile API must have a distinct template-link connection instead of being submitted as an Account API token");
-  if (!appHtml.includes("Two different Manychat connections") || !appHtml.includes("Profile API key - templates only") || !serverSource.includes("looksLikeManychatProfileApiKey") || !serverSource.includes("Manychat accepted the Profile API credential, but the template is unavailable")) throw new Error("Manychat must identify Profile keys and explain the channel/template prerequisite instead of returning a generic wrong-token error");
-  if (!serverSource.includes('credential: encryptedToken(apiKey)') || !serverSource.includes('url.pathname === "/api/manychat/catalog"') || !serverSource.includes('url.pathname === "/api/manychat/action"') || !serverSource.includes('url.pathname === "/api/manychat/usage"')) throw new Error("Manychat per-user connection, catalog, guarded actions, and usage routes are missing");
-  if (!serverSource.includes('url.pathname === "/api/manychat/profile/connect"') || !serverSource.includes('url.pathname === "/api/manychat/template-link"') || !serverSource.includes('platform: "manychat_profile"') || !serverSource.includes('"/user/template/generateSingleUseLink"')) throw new Error("Manychat Profile Template API must verify, encrypt, and reuse a separate per-workspace token family");
+  if (!appHtml.includes('id="commentToDmRuleList"') || !appHtml.includes('id="saveCommentToDmRule"') || !appHtml.includes('authedFetch("/api/comment-to-dm/rules"') || !appHtml.includes('authedFetch("/api/comment-to-dm/preview"')) throw new Error("Comment-to-DM rules must be configurable from the Responses workspace");
+  if (appHtml.includes('data-manychat-connect') || appHtml.includes('authedFetch("/api/manychat/connect"')) throw new Error("ManyChat API-key connect controls must be removed from the customer UI");
+  if (!serverSource.includes('url.pathname === "/api/comment-to-dm/rules"') || !serverSource.includes('url.pathname === "/api/comment-to-dm/preview"') || !serverSource.includes("recipient: { comment_id") && !serverSource.includes("buildPrivateReplyRequest")) throw new Error("Native Comment-to-DM rule, preview, and Private Reply payload routes are missing");
+  if (!serverSource.includes("verifyMetaHubSignature") || !serverSource.includes('return json(res, 401, { ok: false, error: signatureCheck.reason === "missing"')) throw new Error("Meta webhooks must verify X-Hub-Signature-256 against the raw body and reject bad signatures with 401");
+  if (!serverSource.includes("retainServerOwnedCommentToDmRuntime") || !serverSource.includes("commentToDmRuntime")) throw new Error("Comment-to-DM rate guards must remain server-owned");
   if (!manychatIsolationMigrationSource.includes("create table if not exists public.provider_api_rate_buckets") || !manychatIsolationMigrationSource.includes("pg_advisory_xact_lock") || !manychatIsolationMigrationSource.includes("social_cues_claim_provider_api_quota")) throw new Error("Manychat/provider quota isolation must be durable and concurrency-safe");
   if (!manychatIsolationMigrationSource.includes("enable row level security") || !manychatIsolationMigrationSource.includes("revoke all on table public.provider_api_rate_buckets from public, anon, authenticated") || !manychatIsolationMigrationSource.includes("to service_role")) throw new Error("provider quota storage must remain service-role only");
-  if (!serverSource.includes('`subscriber-send:${subscriberHash}`') || !serverSource.includes("manychatSubscriberHourlySendLimit") || !serverSource.includes("manychatDailySendLimit")) throw new Error("Manychat sending must be isolated by account and subscriber with conservative limits");
+  if (envExampleSource.includes("MANYCHAT_ACCOUNT_API_KEY") || envExampleSource.includes("MANYCHAT_API_KEY")) throw new Error("MANYCHAT_API_KEY must be removed from .env.example after the native Comment-to-DM replacement");
   if (!appHtml.includes('data-elevenlabs-connect') || !appHtml.includes('id="voiceoverStudio"') || !appHtml.includes('authedFetch("/api/elevenlabs/text-to-speech"')) throw new Error("ElevenLabs must expose a restricted-key account connection and Campaign Studio voiceover lane");
   if (!serverSource.includes('url.pathname === "/api/elevenlabs/connect"') || !serverSource.includes('url.pathname === "/api/elevenlabs/catalog"') || !serverSource.includes('url.pathname === "/api/elevenlabs/text-to-speech"') || !serverSource.includes('url.pathname === "/api/elevenlabs/usage"')) throw new Error("ElevenLabs connection, catalog, generation, and usage routes are missing");
   if (!serverSource.includes('credential: encryptedToken(apiKey)') || !serverSource.includes('p_provider: "elevenlabs"') || !serverSource.includes('confirm !== "GENERATE_ELEVENLABS_AUDIO"')) throw new Error("ElevenLabs secrets, metering, and live-generation approval controls are incomplete");
@@ -8172,7 +8172,7 @@ try {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ campaign: { ...model.campaigns[0], destinationUrl: "https://socialcuesapp.com", destinationCta: "learn_more" }, contentLanguage: "es", locale: "es" })
   });
-  const expectedPlatforms = ["tiktok", "instagram", "threads", "youtube", "facebook", "x", "google_growth", "google_business", "pinterest", "canva", "shopify", "etsy", "linkedin", "patreon", "twitch", "discord", "manychat", "reddit"];
+  const expectedPlatforms = ["tiktok", "instagram", "threads", "youtube", "facebook", "x", "google_growth", "google_business", "pinterest", "canva", "shopify", "etsy", "linkedin", "patreon", "twitch", "discord", "comment_to_dm", "reddit"];
   if (!generated.ok || generated.variants.length !== expectedPlatforms.length) throw new Error("generation failed");
   const generatedPlatforms = new Set(generated.variants.map(item => item.platform));
   if (expectedPlatforms.some(platform => !generatedPlatforms.has(platform))) throw new Error("generation missed an active platform");
@@ -8457,15 +8457,16 @@ try {
 
   const readiness = await request("/api/integrations/readiness");
   if (!readiness.ok) throw new Error("readiness failed");
-  const manychatReadiness = await request("/api/manychat/readiness");
-  if (!manychatReadiness.ok || manychatReadiness.isolation?.crossCustomerSharing !== false || !manychatReadiness.routes?.includes("/api/manychat/connect") || !manychatReadiness.routes?.includes("/api/manychat/profile/connect") || !manychatReadiness.routes?.includes("/api/manychat/template-link")) throw new Error("Manychat readiness should expose tenant isolation and separate account/profile connection routes");
-  const wrongManychatLane = await fetch(base + "/api/manychat/connect", {
+  const commentToDmReadiness = await request("/api/comment-to-dm/readiness");
+  if (!commentToDmReadiness.ok || commentToDmReadiness.isolation?.crossCustomerSharing !== false || !commentToDmReadiness.routes?.includes("/api/comment-to-dm/rules") || !commentToDmReadiness.routes?.includes("/api/meta/webhook")) throw new Error("Comment-to-DM readiness should expose native Meta webhook and rule routes");
+  const legacyManychatReadiness = await request("/api/manychat/readiness");
+  if (!legacyManychatReadiness.ok || legacyManychatReadiness.replaced !== "manychat") throw new Error("legacy ManyChat readiness must stay backward-safe and point at Comment-to-DM");
+  const retiredManychatConnect = await fetch(base + "/api/manychat/connect", {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${login.session.token}` },
     body: JSON.stringify({ apiKey: "12345678:0123456789abcdef0123456789abcdef" })
   });
-  const wrongManychatLaneBody = await wrongManychatLane.json();
-  if (wrongManychatLane.status !== 400 || !/Profile Public API key/i.test(wrongManychatLaneBody.error || "")) throw new Error("Manychat Account connector must redirect Profile-key-shaped credentials before calling the Page API");
+  if (retiredManychatConnect.status !== 410) throw new Error("ManyChat API-key connect must be retired after the native Comment-to-DM replacement");
   const elevenlabsReadiness = await request("/api/elevenlabs/readiness");
   if (!elevenlabsReadiness.ok || elevenlabsReadiness.ready || !elevenlabsReadiness.routes?.includes("/api/elevenlabs/connect") || !elevenlabsReadiness.requiredKeyAccess?.includes("Text to Speech: Access") || !elevenlabsReadiness.connectionModel?.includes("API key")) throw new Error("ElevenLabs readiness should expose a disconnected restricted-key connection without importing provider credentials");
 
@@ -8896,7 +8897,7 @@ try {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ object: "page", entry: [] })
   });
-  if (![403, 503].includes(unsignedWebhook.status)) throw new Error("unsigned Meta webhook should be rejected");
+  if (![401, 403, 503].includes(unsignedWebhook.status)) throw new Error("unsigned Meta webhook should be rejected");
 
   const metaDeauthorize = await request("/api/meta/deauthorize");
   if (!metaDeauthorize.ok || !metaDeauthorize.callback?.endsWith("/api/meta/deauthorize")) throw new Error("meta deauthorize readiness failed");

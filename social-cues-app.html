@@ -2211,57 +2211,69 @@
           <div class="panel">
             <div class="row">
               <div>
-                <h2>Manychat CRM</h2>
-                <p>Load this workspace's tags, fields, flows, growth tools, and isolated API allowance.</p>
+                <h2>Comment-to-DM rules</h2>
+                <p>Keyword automations send a Private Reply from the connected Facebook Page or Instagram account. No ManyChat API key is required.</p>
               </div>
-              <button class="secondary" id="loadManychatCrm">Load CRM</button>
+              <button class="secondary" id="loadCommentToDmRules">Load rules</button>
             </div>
             <div style="height:14px"></div>
-            <div class="stack" id="manychatCrmCatalog"><div class="empty">Connect Manychat in Accounts, then load the CRM catalog.</div></div>
+            <div class="stack" id="commentToDmRuleList"><div class="empty">Connect Facebook or Instagram in Accounts, then add a keyword rule.</div></div>
           </div>
           <div class="panel">
-            <h2>Subscriber action</h2>
-            <p>Preview first. Live tags, fields, and flows require an explicit approval for the exact subscriber action.</p>
+            <h2>Keyword rule</h2>
+            <p>Preview first. Live Private Replies use Meta's official comment_id recipient and stay inside the 7-day window.</p>
             <div class="form-grid">
               <label>
-                <span class="small-label">Action</span>
-                <select id="manychatActionType">
-                  <option value="addTagByName">Add tag</option>
-                  <option value="removeTagByName">Remove tag</option>
-                  <option value="setCustomFieldByName">Set custom field</option>
-                  <option value="sendFlow">Send flow</option>
+                <span class="small-label">Rule name</span>
+                <input id="commentToDmName" maxlength="80" placeholder="Launch keyword">
+              </label>
+              <label>
+                <span class="small-label">Trigger keywords</span>
+                <input id="commentToDmKeywords" maxlength="400" placeholder="guide, price, link">
+              </label>
+              <label>
+                <span class="small-label">Match mode</span>
+                <select id="commentToDmMatchMode">
+                  <option value="contains">Contains</option>
+                  <option value="exact">Exact</option>
                 </select>
               </label>
               <label>
-                <span class="small-label">Subscriber ID</span>
-                <input id="manychatSubscriberId" inputmode="numeric" placeholder="Manychat subscriber id">
+                <span class="small-label">Target</span>
+                <select id="commentToDmPlatform">
+                  <option value="instagram">Instagram</option>
+                  <option value="facebook">Facebook Page</option>
+                </select>
               </label>
               <label>
-                <span class="small-label">Tag name</span>
-                <input id="manychatTagName" maxlength="255" placeholder="Lead, customer, launch-interest">
+                <span class="small-label">Page or Instagram account id</span>
+                <input id="commentToDmTargetAccountId" maxlength="64" placeholder="Optional provider account id">
               </label>
               <label>
-                <span class="small-label">Field name</span>
-                <input id="manychatFieldName" maxlength="255" placeholder="campaign_source">
+                <span class="small-label">Status</span>
+                <select id="commentToDmStatus">
+                  <option value="active">Active</option>
+                  <option value="paused">Paused</option>
+                </select>
               </label>
               <label>
-                <span class="small-label">Field value</span>
-                <input id="manychatFieldValue" maxlength="2000" placeholder="Social Cues launch">
+                <span class="small-label">DM reply template</span>
+                <input id="commentToDmTemplate" maxlength="1000" placeholder="Hey {{username}}, here is the guide.">
               </label>
               <label>
-                <span class="small-label">Flow namespace</span>
-                <input id="manychatFlowNs" maxlength="512" placeholder="content202607...">
+                <span class="small-label">Optional public comment reply</span>
+                <input id="commentToDmPublicReply" maxlength="500" placeholder="Sent you a DM.">
+              </label>
+              <label>
+                <span class="small-label">Preview comment</span>
+                <input id="commentToDmPreviewText" maxlength="500" placeholder="Can I get the guide?">
               </label>
             </div>
-            <label class="approval-check">
-              <input type="checkbox" id="manychatLiveApproval">
-              <span>I approve the exact live Manychat action shown above.</span>
-            </label>
             <div class="actions">
-              <button class="secondary" id="previewManychatAction">Preview</button>
-              <button class="primary" id="sendManychatAction" disabled>Apply approved</button>
+              <button class="secondary" id="saveCommentToDmRule">Save rule</button>
+              <button class="secondary" id="previewCommentToDmRule">Preview</button>
             </div>
-            <div class="notice" id="manychatActionResult">Nothing has been changed in Manychat.</div>
+            <div class="notice" id="commentToDmResult">No Comment-to-DM rule has been saved yet.</div>
           </div>
         </div>
         <div style="height:14px"></div>
@@ -2981,7 +2993,7 @@
       { id: "patreon", name: "Patreon", accent: "#f96854", bestTime: "Member-led", connector: "Patreon API v2", fit: "Membership, tier, retention, and creator-post intelligence", tags: ["members", "tiers", "retention", "creator posts"] },
       { id: "twitch", name: "Twitch", accent: "#9146ff", bestTime: "7:00 PM", connector: "Twitch API", fit: "Livestream moments, clips, creator community, and channel signal", tags: ["clips", "creator channel", "stream moments", "community"] },
       { id: "discord", name: "Discord", accent: "#5865f2", bestTime: "Always on", connector: "Discord OAuth/API", fit: "Community login, support server, campaign alerts, and private rooms", tags: ["community", "alerts", "support", "server"] },
-      { id: "manychat", name: "Manychat", accent: "#00b894", bestTime: "Always on", connector: "Manychat Public API", fit: "Conversation CRM, lead tags, fields, flows, growth tools, and template links", tags: ["CRM", "DM automation", "subscriber tags", "flows"] },
+      { id: "comment_to_dm", name: "Comment to DM", accent: "#00b894", bestTime: "Always on", connector: "Meta / Instagram OAuth", fit: "Native keyword-to-DM Private Replies on connected Facebook Pages and Instagram accounts", tags: ["DM automation", "comment replies", "Instagram", "Facebook"] },
       { id: "elevenlabs", name: "ElevenLabs", accent: "#f2c94c", bestTime: "Creative production", connector: "ElevenAPI", fit: "Voiceovers, transcription, audio cleanup, dubbing, and campaign-ready sound", tags: ["voiceover", "speech", "audio", "dubbing"], accountOnly: true },
       { id: "heygen", name: "HeyGen", accent: "#15c7b6", bestTime: "Creative production", connector: "Remote MCP OAuth", fit: "Video Agent generation, revisions, avatars, voices, translation, and brand resources", tags: ["video agent", "avatars", "translation", "brand kits"], accountOnly: true },
       { id: "reddit", name: "Reddit", accent: "#ff4500", bestTime: "Community-led", connector: "Devvit / Reddit APIs", fit: "Installed-community moderation, app-attributed replies, and thread signals; Ads API remains separate", tags: ["Devvit", "moderation", "replies", "thread signals"] }
@@ -3005,7 +3017,7 @@
       { id: "shopify", account: "The Shopify store owner or authorized staff account", prepare: "Enter the exact store domain and authorize installation with an account allowed to approve app access. Select the store that owns the products, customers, and marketing events for this workspace.", actsAs: "The selected Shopify store", linkage: "A Shopify partner login is not the customer store; each store authorizes its own installation." },
       { id: "etsy", account: "Etsy seller account that owns the shop", prepare: "Authorize the member account that owns the intended Etsy shop. Listing management needs listing scopes, while orders and receipts require transaction access.", actsAs: "The selected Etsy shop", linkage: "The Etsy member signs in; the shop ID is the commerce asset Social Cues uses." },
       { id: "canva", account: "Canva account that owns the brand designs and folders", prepare: "Authorize the account or team containing the intended brand assets, templates, folders, and exports. Select the correct Canva team when the user belongs to more than one.", actsAs: "The authorized Canva user or team asset library", linkage: "Canva Connect account access is separate from the Social Cues Canva developer application." },
-      { id: "manychat", account: "Customer-owned Manychat account connected to the intended business channel", prepare: "Connect the correct Facebook Page, Instagram profile, WhatsApp, or other supported channel inside Manychat. Generate a Public API key on an eligible paid plan; use a separate Manychat account when the same channel type represents another business.", actsAs: "The selected Manychat account and connected channel", linkage: "Manychat profile login, Manychat account, connected business channel, and API key are distinct." },
+      { id: "comment_to_dm", account: "Facebook Page or Instagram professional account already connected by Meta or Instagram Login", prepare: "Connect the Page or Instagram account that should send Private Replies. No ManyChat API key is required.", actsAs: "The selected Facebook Page or Instagram professional account", linkage: "Comment-to-DM uses the existing Meta / Instagram OAuth tokens stored for this workspace." },
       { id: "elevenlabs", account: "Customer-owned ElevenLabs workspace with a restricted API key", prepare: "Create a dedicated key with only the required voice and Text to Speech scopes plus a credit quota. Do not enter or share the ElevenLabs account password.", actsAs: "The customer's ElevenLabs workspace and selected voice", linkage: "The restricted key controls capability and spend; Social Cues never needs the customer password." },
       { id: "heygen", account: "Customer-owned HeyGen account connected by OAuth", prepare: "Use the HeyGen account and plan that should supply this workspace's video capabilities and credits, then authorize from Social Cues.", actsAs: "The authenticated HeyGen account returned by the MCP current-user capability", linkage: "HeyGen bills the customer for their own plan and credits; Social Cues stores OAuth tokens server-side and never asks the customer for a HeyGen key." }
     ];
@@ -3594,12 +3606,12 @@
         ]
       },
       {
-        id: "manychat",
-        name: "Manychat",
+        id: "comment_to_dm",
+        name: "Comment to DM",
         accent: "#00b894",
-        description: "Conversation CRM, subscriber tags, fields, flows, growth tools, template links, and webhook handoff.",
+        description: "Native Meta and Instagram keyword-to-DM Private Replies using existing OAuth connections.",
         checks: [
-          { label: "Readiness", route: "/api/manychat/readiness" }
+          { label: "Readiness", route: "/api/comment-to-dm/readiness" }
         ]
       },
       {
@@ -3670,6 +3682,8 @@
       sourceOutcomes: {},
       sourceRecords: {},
       manychatCatalog: null,
+      commentToDmRules: [],
+      editingCommentToDmRuleId: "",
       manychatUsage: null,
       workspaceAccess: null,
       deviceAccess: null,
@@ -3734,9 +3748,8 @@
         { id: "patreon-campaigns", name: "Patreon campaigns", provider: "Patreon", route: "/api/patreon/campaigns", readinessRoute: "/api/patreon/readiness", connectPlatform: "patreon", detail: "Creator campaigns and tier context available to the connected identity." },
         { id: "patreon-members", name: "Patreon member intelligence", provider: "Patreon", route: "/api/patreon/members", readinessRoute: "/api/patreon/readiness", connectPlatform: "patreon", detail: "Privacy-minimized member, tier, pledge, and retention signals." },
         { id: "patreon-posts", name: "Patreon creator posts", provider: "Patreon", route: "/api/patreon/posts", readinessRoute: "/api/patreon/readiness", connectPlatform: "patreon", detail: "Creator posts available to the selected Patreon campaign." },
-        { id: "manychat-account", name: "Manychat account", provider: "Manychat", route: "/api/manychat/account", readinessRoute: "/api/manychat/readiness", connectPlatform: "manychat", detail: "Customer-owned Manychat account context and isolation status." },
-        { id: "manychat-catalog", name: "Manychat catalog", provider: "Manychat", route: "/api/manychat/catalog", readinessRoute: "/api/manychat/readiness", connectPlatform: "manychat", detail: "Subscriber, tag, field, and flow surfaces available through the connected Manychat account." },
-        { id: "manychat-usage", name: "Manychat usage meter", provider: "Manychat", route: "/api/manychat/usage", readinessRoute: "/api/manychat/readiness", connectPlatform: "manychat", detail: "This workspace's Manychat request buckets and per-account isolation evidence." },
+        { id: "comment-to-dm-readiness", name: "Comment-to-DM readiness", provider: "Comment to DM", route: "/api/comment-to-dm/readiness", readinessRoute: "/api/comment-to-dm/readiness", connectPlatform: "instagram", detail: "Native Meta / Instagram Private Replies using existing OAuth connections." },
+        { id: "comment-to-dm-rules", name: "Comment-to-DM rules", provider: "Comment to DM", route: "/api/comment-to-dm/rules", readinessRoute: "/api/comment-to-dm/readiness", connectPlatform: "instagram", detail: "Workspace keyword rules, match mode, DM template, and active/paused status." },
         { id: "elevenlabs-account", name: "ElevenLabs account", provider: "ElevenLabs", route: "/api/elevenlabs/account", readinessRoute: "/api/elevenlabs/readiness", connectPlatform: "elevenlabs", detail: "Customer-owned ElevenLabs account status and spend isolation." },
         { id: "elevenlabs-catalog", name: "ElevenLabs voice catalog", provider: "ElevenLabs", route: "/api/elevenlabs/catalog", readinessRoute: "/api/elevenlabs/readiness", connectPlatform: "elevenlabs", detail: "Voices and models available for campaign voiceover planning." },
         { id: "elevenlabs-usage", name: "ElevenLabs usage meter", provider: "ElevenLabs", route: "/api/elevenlabs/usage", readinessRoute: "/api/elevenlabs/readiness", connectPlatform: "elevenlabs", detail: "The connected workspace's allowance and durable request meter without generating audio." },
@@ -3857,10 +3870,10 @@
       const goals = new Set(goalValues || []);
       const hasAny = values => values.some(value => selected.has(value));
       return {
-        automation: hasAny(["manychat", "discord", "reddit"]) || ["community", "leads", "support"].some(value => goals.has(value)),
+        automation: hasAny(["comment_to_dm", "instagram", "facebook", "discord", "reddit"]) || ["community", "leads", "support"].some(value => goals.has(value)),
         commerce: hasAny(["shopify", "etsy", "patreon"]),
         ads: hasAny(["facebook", "instagram", "x", "tiktok", "youtube", "linkedin", "pinterest"]) && ["awareness", "leads", "sales"].some(value => goals.has(value)),
-        responses: hasAny(["facebook", "instagram", "threads", "x", "youtube", "tiktok", "linkedin", "discord", "reddit", "manychat"]) || ["community", "support"].some(value => goals.has(value))
+        responses: hasAny(["facebook", "instagram", "threads", "x", "youtube", "tiktok", "linkedin", "discord", "reddit", "comment_to_dm", "instagram", "facebook"]) || ["community", "support"].some(value => goals.has(value))
       };
     }
 
@@ -6370,7 +6383,8 @@
         "Patreon": ["patreon"],
         "Discord": ["discord"],
         "Reddit": ["reddit"],
-        "Manychat": ["manychat"],
+        "Comment to DM": ["comment_to_dm"],
+        "Manychat": ["comment_to_dm", "manychat"],
         "ElevenLabs": ["elevenlabs"],
         "Google": ["youtube", "google_growth", "google_business"],
         "Canva": ["canva"],
@@ -6394,7 +6408,8 @@
         "Patreon": ["patreon"],
         "Discord": ["discord"],
         "Reddit": ["reddit"],
-        "Manychat": ["manychat"],
+        "Comment to DM": ["comment_to_dm"],
+        "Manychat": ["comment_to_dm", "manychat"],
         "ElevenLabs": ["elevenlabs"],
         "Google": ["youtube", "google_growth", "google_business"],
         "Canva": ["canva"],
@@ -7363,7 +7378,8 @@
         patreon: ["patreon"],
         twitch: ["twitch"],
         discord: ["discord"],
-        manychat: ["manychat"],
+        comment_to_dm: ["comment_to_dm", "instagram", "facebook"],
+        manychat: ["manychat", "comment_to_dm"],
         elevenlabs: ["elevenlabs"],
         reddit: ["reddit"]
       };
@@ -8807,7 +8823,8 @@
         shopify: "Backlog",
         pinterest: model.integrations?.pinterest || "Developer app pending",
         canva: model.integrations?.canva || "MFA / developer integration pending",
-        manychat: model.integrations?.manychat || "Customer API key pending",
+        comment_to_dm: model.integrations?.comment_to_dm || "Native Meta / Instagram Comment-to-DM",
+        manychat: model.integrations?.manychat || "Replaced by native Comment-to-DM",
         elevenlabs: model.integrations?.elevenlabs || "Customer restricted API key pending",
         mediaEditor: $("#mediaEditorStatusInput").value,
         publishingPath: $("#publishingPathInput").value
@@ -8926,7 +8943,7 @@
           authedFetch("/api/discord/commands/readiness"),
           authedFetch("/api/discord/commands"),
           authedFetch("/api/discord/verification-preflight"),
-          authedFetch("/api/manychat/readiness"),
+          authedFetch("/api/comment-to-dm/readiness"),
           authedFetch("/api/elevenlabs/readiness"),
           authedFetch("/api/heygen/readiness"),
           authedFetch("/api/heygen/jobs"),
@@ -8997,7 +9014,8 @@
         const discordCommandsStatus = await readRouteJson(discordCommandsStatusResponse);
         const discordCommands = await readRouteJson(discordCommandsResponse);
         const discordPreflight = await readRouteJson(discordPreflightResponse);
-        const manychatStatus = await readRouteJson(manychatResponse);
+        const commentToDmStatus = await readRouteJson(manychatResponse);
+        const manychatStatus = commentToDmStatus;
         const elevenlabsStatus = await readRouteJson(elevenlabsResponse);
         const heygenStatus = await readRouteJson(heygenResponse);
         const heygenJobs = await readRouteJson(heygenJobsResponse);
@@ -10774,76 +10792,77 @@
       }
     }
 
-    function renderManychatCrm() {
-      const element = $("#manychatCrmCatalog");
-      if (!element || !customerSurfaceState.manychatCatalog) return;
-      const catalog = customerSurfaceState.manychatCatalog.catalog || {};
-      const groups = [
-        ["Tags", catalog.tags], ["Custom fields", catalog.customFields], ["Flows", catalog.flows],
-        ["Folders", catalog.folders], ["Growth tools", catalog.growthTools]
-      ];
-      const bucketCount = customerSurfaceState.manychatUsage?.buckets?.length || 0;
-      element.innerHTML = groups.map(([name, rows]) => `<article class="variant"><div class="variant-head"><h3>${escapeHtml(name)}</h3><span class="pill approved">${Array.isArray(rows) ? rows.length : 0}</span></div><div class="tags">${(rows || []).slice(0, 15).map((row, index) => `<span class="tag">${escapeHtml(recordTitle(row, index))}</span>`).join("") || `<span class="tag">No records returned</span>`}</div></article>`).join("") + `<article class="variant"><h3>Isolated API allowance</h3><p>${escapeHtml(customerSurfaceState.manychatUsage?.policy?.key || "workspace + account + endpoint bucket")}</p><div class="tags"><span class="tag">${bucketCount} active usage buckets</span></div></article>`;
+    function commentToDmRulePayload() {
+      const name = clean($("#commentToDmName")?.value);
+      const existing = (customerSurfaceState.commentToDmRules || []).find(rule => rule.id === customerSurfaceState.editingCommentToDmRuleId)
+        || (customerSurfaceState.commentToDmRules || []).find(rule => clean(rule.name) === name);
+      return {
+        ...(existing?.id ? { id: existing.id } : {}),
+        name,
+        keywords: clean($("#commentToDmKeywords")?.value),
+        matchMode: $("#commentToDmMatchMode")?.value || "contains",
+        targetPlatform: $("#commentToDmPlatform")?.value || "instagram",
+        targetAccountId: clean($("#commentToDmTargetAccountId")?.value),
+        status: $("#commentToDmStatus")?.value || "active",
+        dmTemplate: clean($("#commentToDmTemplate")?.value),
+        publicReply: clean($("#commentToDmPublicReply")?.value)
+      };
     }
 
-    async function loadManychatCrm() {
-      const element = $("#manychatCrmCatalog");
-      element.innerHTML = `<div class="empty">Loading Manychat CRM...</div>`;
+    function renderCommentToDmRules() {
+      const element = $("#commentToDmRuleList");
+      if (!element) return;
+      const rules = customerSurfaceState.commentToDmRules || [];
+      if (!rules.length) {
+        element.innerHTML = `<div class="empty">Connect Facebook or Instagram in Accounts, then add a keyword rule.</div>`;
+        return;
+      }
+      element.innerHTML = rules.map(rule => `<article class="variant"><div class="variant-head"><h3>${escapeHtml(rule.name || "Comment to DM")}</h3><span class="pill ${rule.status === "paused" ? "revision" : "approved"}">${escapeHtml(rule.status || "active")}</span></div><p>${escapeHtml((rule.keywords || []).join(", "))} · ${escapeHtml(rule.matchMode || "contains")} · ${escapeHtml(rule.targetPlatform || "instagram")}</p><p>${escapeHtml(rule.dmTemplate || "")}</p></article>`).join("");
+    }
+
+    async function loadCommentToDmRules() {
+      const element = $("#commentToDmRuleList");
+      if (element) element.innerHTML = `<div class="empty">Loading Comment-to-DM rules...</div>`;
       try {
-        const [catalogResponse, usageResponse] = await Promise.all([authedFetch("/api/manychat/catalog"), authedFetch("/api/manychat/usage")]);
-        const [catalog, usage] = await Promise.all([catalogResponse.json().catch(() => ({})), usageResponse.json().catch(() => ({}))]);
-        if (!catalogResponse.ok || catalog.ok === false) throw new Error(catalog.error || "Manychat catalog is unavailable.");
-        customerSurfaceState.manychatCatalog = catalog;
-        customerSurfaceState.manychatUsage = usageResponse.ok ? usage : null;
-        renderManychatCrm();
+        const response = await authedFetch("/api/comment-to-dm/rules");
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok || payload.ok === false) throw new Error(payload.error || "Comment-to-DM rules are unavailable.");
+        customerSurfaceState.commentToDmRules = payload.rules || [];
+        renderCommentToDmRules();
       } catch (error) {
-        element.innerHTML = `<div class="notice">${escapeHtml(error.message)}</div>`;
+        if (element) element.innerHTML = `<div class="notice">${escapeHtml(error.message)}</div>`;
       }
     }
 
-    function manychatActionPayload(live = false) {
-      const action = $("#manychatActionType").value;
-      return {
-        action,
-        subscriberId: clean($("#manychatSubscriberId").value),
-        tagName: clean($("#manychatTagName").value),
-        fieldName: clean($("#manychatFieldName").value),
-        fieldValue: clean($("#manychatFieldValue").value),
-        flowNs: clean($("#manychatFlowNs").value),
-        live,
-        approved: live,
-        confirm: live ? (action === "sendFlow" ? "SEND_MANYCHAT_FLOW" : "APPLY_MANYCHAT_ACTION") : ""
-      };
-    }
-
-    function updateManychatActionControls() {
-      const action = $("#manychatActionType").value;
-      const visible = {
-        manychatTagName: ["addTagByName", "removeTagByName"].includes(action),
-        manychatFieldName: action === "setCustomFieldByName",
-        manychatFieldValue: action === "setCustomFieldByName",
-        manychatFlowNs: action === "sendFlow"
-      };
-      Object.entries(visible).forEach(([id, show]) => $("#" + id)?.closest("label")?.classList.toggle("hidden", !show));
-      $("#sendManychatAction").disabled = !$("#manychatLiveApproval").checked;
-    }
-
-    async function submitManychatAction(live = false) {
-      const result = $("#manychatActionResult");
-      if (live && !$("#manychatLiveApproval").checked) return result.textContent = "Approve the exact action before applying it.";
-      if (live && !confirm("Apply this exact Manychat action to the selected subscriber?")) return;
+    async function saveCommentToDmRule() {
+      const result = $("#commentToDmResult");
       try {
-        const response = await authedFetch("/api/manychat/action", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(manychatActionPayload(live)) });
+        const response = await authedFetch("/api/comment-to-dm/rules", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(commentToDmRulePayload()) });
         const payload = await response.json().catch(() => ({}));
-        if (!response.ok || payload.ok === false) throw new Error(payload.error || "Manychat did not accept this action.");
-        result.textContent = live ? "Manychat accepted the approved action." : `Preview ready. ${payload.liveRequires || "Explicit approval is required before applying it."}`;
-        if (live) {
-          $("#manychatLiveApproval").checked = false;
-          updateManychatActionControls();
-          await loadManychatCrm();
-        }
+        if (!response.ok || payload.ok === false) throw new Error(payload.error || "The Comment-to-DM rule could not be saved.");
+        customerSurfaceState.commentToDmRules = payload.rules || [];
+        customerSurfaceState.editingCommentToDmRuleId = payload.rule?.id || "";
+        renderCommentToDmRules();
+        if (result) result.textContent = `Saved ${payload.rule?.name || "rule"}.`;
       } catch (error) {
-        result.textContent = error.message;
+        if (result) result.textContent = error.message;
+      }
+    }
+
+    async function previewCommentToDmRule() {
+      const result = $("#commentToDmResult");
+      try {
+        const response = await authedFetch("/api/comment-to-dm/preview", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rule: commentToDmRulePayload(), comment: { text: clean($("#commentToDmPreviewText")?.value), platform: $("#commentToDmPlatform")?.value || "instagram" } })
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok || payload.ok === false) throw new Error(payload.error || "The Comment-to-DM preview could not be built.");
+        const preview = payload.preview || {};
+        if (result) result.textContent = preview.matched ? `Preview matched. Private Reply recipient.comment_id=${preview.privateReply?.body?.recipient?.comment_id || "preview-comment"}.` : "Preview did not match this comment.";
+      } catch (error) {
+        if (result) result.textContent = error.message;
       }
     }
 
@@ -11229,6 +11248,7 @@
         meta_comments: "Meta comments",
         meta_messages: "Meta messages",
         google_business: "Google Business Profile",
+        comment_to_dm: "Comment to DM",
         manychat: "Manychat",
         x: "X"
       };
@@ -11920,7 +11940,7 @@
         });
         configuredGroupKeys.add(key);
       });
-      const connectedResponseProviders = new Set(["tiktok", "pinterest", "google_business", "patreon", "twitch", "manychat"]);
+      const connectedResponseProviders = new Set(["tiktok", "pinterest", "google_business", "patreon", "twitch", "instagram", "facebook"]);
       mergedConnectedAccounts().forEach(account => {
         const provider = canonicalProviderAssetPlatform(account.platform || account.provider || account.oauthProvider || "");
         if (!connectedResponseProviders.has(provider) || !accountConnectionState(account).connected) return;
@@ -14432,7 +14452,8 @@
         twitch: { write: "clip actions", read: "channel signals" },
         canva: { write: "creative write", read: "design read" },
         discord: { write: "announcements", read: "community context" },
-        manychat: { write: "automation sends", read: "CRM signals" }
+        comment_to_dm: { write: "Private Replies", read: "comment webhooks" },
+        manychat: { write: "legacy", read: "legacy" }
       }[providerId] || { write: "publishing", read: "analytics" };
       const chips = [
         ["connection", connection.connected ? "connected" : connection.reason || "not connected", connection.connected ? "published" : "revision"],
@@ -14502,7 +14523,7 @@
 
     const customerAccountPlatformIds = new Set([
       "facebook", "instagram", "threads", "youtube", "x", "tiktok",
-      "google_growth", "google_business", "pinterest", "canva", "shopify", "etsy", "linkedin", "patreon", "twitch", "discord", "manychat", "elevenlabs", "heygen", "reddit"
+      "google_growth", "google_business", "pinterest", "canva", "shopify", "etsy", "linkedin", "patreon", "twitch", "discord", "comment_to_dm", "elevenlabs", "heygen", "reddit"
     ]);
 
     function providerCustomerSummary(platform = {}, account = null, truth = {}, connection = {}, readiness = {}) {
@@ -14813,38 +14834,9 @@
             : { label: readiness.label || "available", pill: readiness.pill || "draft" };
         const detail = providerCustomerSummary(platform, laneAccount, truth, connection, readiness);
         const addLabel = platform.id === "youtube" ? "Add channel" : platform.id === "facebook" ? "Add Page" : "Add account";
-        const manychatConnectForm = platform.id === "manychat" && !known ? `
-          <form class="manychat-connect-form" data-manychat-connect>
-            <label>
-              <span>Account or App key - CRM and contacts</span>
-              <input name="apiKey" type="password" autocomplete="off" spellcheck="false" required minlength="16" placeholder="Manychat account Settings > API or installed App Key">
-            </label>
-            <button type="submit">Connect CRM</button>
-          </form>
-        ` : "";
-        const manychatProfileConnected = Boolean(metaState.manychatStatus?.profileAccountConnected);
-        const manychatProfileForm = platform.id === "manychat" ? (manychatProfileConnected ? `
-          <form class="manychat-connect-form" data-manychat-template-generate>
-            <label>
-              <span>Template ID</span>
-              <input name="templateId" type="number" inputmode="numeric" min="1" step="1" required placeholder="Share-enabled template ID">
-            </label>
-            <button type="submit">Create install link</button>
-          </form>
-        ` : `
-          <form class="manychat-connect-form profile" data-manychat-profile-connect>
-            <label>
-              <span>Profile API key - templates only</span>
-              <input name="apiKey" type="password" autocomplete="off" spellcheck="false" required minlength="16" placeholder="Profile > API Settings key">
-            </label>
-            <label>
-              <span>Share-enabled template ID - required</span>
-              <input name="templateId" type="number" inputmode="numeric" min="1" step="1" required placeholder="Numeric template ID">
-            </label>
-            <button type="submit">Connect templates</button>
-          </form>
-        `) : "";
-        const manychatSetupHint = platform.id === "manychat" ? `<div class="notice"><strong>Two different Manychat connections.</strong> Profile keys only generate template installation links. Subscriber CRM requires an Account API key or per-installation App Key. Before a Profile key can connect, add a Manychat channel, create a template, activate its access, and enable single-use sharing.</div>` : "";
+        const manychatConnectForm = "";
+        const manychatProfileForm = "";
+        const manychatSetupHint = platform.id === "comment_to_dm" ? `<div class="notice"><strong>Uses existing Meta / Instagram Login.</strong> Connect Facebook or Instagram in Accounts, then add keyword rules in Responses. No ManyChat API key is required.</div>` : "";
         const elevenlabsConnectForm = platform.id === "elevenlabs" && !known ? `
           <form class="manychat-connect-form" data-elevenlabs-connect>
             <label>
@@ -14979,15 +14971,6 @@
         </div>
         ${availableConnections}
       `;
-      $$("#socialAccountList [data-manychat-connect]").forEach(form => {
-        form.addEventListener("submit", connectManychatAccount);
-      });
-      $$("#socialAccountList [data-manychat-profile-connect]").forEach(form => {
-        form.addEventListener("submit", connectManychatProfileAccount);
-      });
-      $$("#socialAccountList [data-manychat-template-generate]").forEach(form => {
-        form.addEventListener("submit", generateManychatTemplateLink);
-      });
       $$("#socialAccountList [data-elevenlabs-connect]").forEach(form => {
         form.addEventListener("submit", connectElevenlabsAccount);
       });
@@ -15242,95 +15225,6 @@
       } finally {
         button.disabled = false;
         button.textContent = "Disconnect";
-      }
-    }
-
-    async function connectManychatAccount(event) {
-      event.preventDefault();
-      const form = event.currentTarget;
-      const submit = form.querySelector('button[type="submit"]');
-      const field = form.elements.apiKey;
-      const apiKey = String(field?.value || "").trim();
-      if (!apiKey) return;
-      submit.disabled = true;
-      submit.textContent = "Connecting...";
-      try {
-        const response = await authedFetch("/api/manychat/connect", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ apiKey })
-        });
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok || !data.ok) throw new Error(data.error || data.persistence?.reason || "Manychat could not connect this account.");
-        field.value = "";
-        metaState.manychatStatus = data.readiness || metaState.manychatStatus;
-        if (data.account) {
-          model.connectedAccounts = mergeConnectedAccountLists(model.connectedAccounts || [], [data.account]);
-        }
-        showAppResult("Manychat connected", `${data.account?.displayName || data.account?.name || "Manychat"} is isolated to this Social Cues workspace.`, "success");
-        await refreshMetaState();
-        renderAccounts();
-      } catch (error) {
-        showAppResult("Manychat connection failed", error.message, "error");
-      } finally {
-        submit.disabled = false;
-        submit.textContent = "Connect CRM";
-      }
-    }
-
-    async function connectManychatProfileAccount(event) {
-      event.preventDefault();
-      const form = event.currentTarget;
-      const submit = form.querySelector('button[type="submit"]');
-      const apiKey = String(form.elements.apiKey?.value || "").trim();
-      const templateId = Number(form.elements.templateId?.value || 0);
-      if (!apiKey || !templateId) return;
-      submit.disabled = true;
-      submit.textContent = "Connecting...";
-      try {
-        const response = await authedFetch("/api/manychat/profile/connect", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ apiKey, templateId })
-        });
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok || !data.ok) throw new Error(data.error || data.persistence?.reason || "Manychat could not connect the Profile Template API.");
-        form.elements.apiKey.value = "";
-        metaState.manychatStatus = data.readiness || metaState.manychatStatus;
-        showAppResult("Manychat templates connected", "The Profile API key is encrypted for this workspace. Subscriber CRM remains a separate Account API connection.", "success");
-        renderAccounts();
-        if (data.installationLink) openSafeExternalUrl(data.installationLink, ["manychat.com", "app.manychat.com"]);
-      } catch (error) {
-        showAppResult("Manychat template connection failed", error.message, "error");
-      } finally {
-        submit.disabled = false;
-        submit.textContent = "Connect templates";
-      }
-    }
-
-    async function generateManychatTemplateLink(event) {
-      event.preventDefault();
-      const form = event.currentTarget;
-      const submit = form.querySelector('button[type="submit"]');
-      const templateId = Number(form.elements.templateId?.value || 0);
-      if (!templateId) return;
-      submit.disabled = true;
-      submit.textContent = "Creating...";
-      try {
-        const response = await authedFetch("/api/manychat/template-link", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ templateId })
-        });
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok || !data.ok) throw new Error(data.error || "Manychat could not create the installation link.");
-        showAppResult("Manychat install link created", "The single-use link is opening in a new tab.", "success");
-        openSafeExternalUrl(data.installationLink, ["manychat.com", "app.manychat.com"]);
-      } catch (error) {
-        showAppResult("Manychat link failed", error.message, "error");
-      } finally {
-        submit.disabled = false;
-        submit.textContent = "Create install link";
       }
     }
 
@@ -16125,33 +16019,17 @@
         };
       }
 
-      if (platform.id === "manychat") {
-        const manychatStatus = metaState.manychatStatus || {};
-        const manychatAccount = manychatStatus.account || account;
-        const connected = Boolean(manychatAccount && isRealConnectedAccount(manychatAccount));
-        const accountReady = Boolean(manychatStatus.accountApiReady);
-        const profileReady = Boolean(manychatStatus.profileApiReady);
-        const profileConnected = Boolean(manychatStatus.profileAccountConnected);
+      if (platform.id === "comment_to_dm" || platform.id === "manychat") {
+        const commentToDmStatus = metaState.commentToDmStatus || metaState.manychatStatus || {};
+        const ready = Boolean(commentToDmStatus.ready);
+        const ruleCount = Array.isArray(commentToDmStatus.rules) ? commentToDmStatus.rules.length : 0;
         return {
-          label: connected ? "CRM connected" : accountReady ? "CRM ready" : profileConnected ? "templates connected" : profileReady ? "template API only" : "connect account",
-          pill: connected || accountReady ? "published" : profileConnected ? "approved" : profileReady ? "revision" : "draft",
-          detail: connected
-            ? `${manychatAccount.handle || manychatAccount.displayName || manychatAccount.name || "Manychat"} is connected with its own encrypted key and isolated quota buckets.`
-            : accountReady
-              ? "Manychat Account Public API is ready for tags, fields, flows, subscriber CRM, growth tools, and guarded sends."
-            : profileConnected
-              ? "Manychat Profile Template API is connected for single-use template installation links. Subscriber CRM still requires a paid Account API key or developer App Key."
-            : profileReady
-              ? "Manychat Profile Public API is present, but Swagger shows it is only for single-use template install links. Add the Account Public API key for CRM automation."
-              : "Connect the customer-owned Account API key from Manychat Settings > API. Each customer receives separate encrypted storage and API limits.",
-          tags: [
-            connected ? "workspace-isolated" : "Account Public API",
-            connected ? "quota ledger" : "developer App Key preferred",
-            profileConnected ? "Profile API connected" : profileReady ? "Profile API" : "profile optional",
-            ...(manychatStatus.apiDefinitions?.accountPublicApi?.endpoints || []).slice(0, 3)
-          ].filter(Boolean),
-          statusRoute: connected ? "/api/manychat/account" : "/api/manychat/readiness",
-          manualConnect: !connected
+          label: ready ? "Private Replies ready" : ruleCount ? "rules saved" : "connect Meta or Instagram",
+          pill: ready ? "published" : ruleCount ? "approved" : "draft",
+          detail: commentToDmStatus.nextAction || "Connect Facebook Page or Instagram Login, then add a keyword-to-DM rule. No ManyChat API key is required.",
+          tags: ["OAuth native", "Private Replies", "7-day window", `${ruleCount} rules`],
+          statusRoute: "/api/comment-to-dm/readiness",
+          manualConnect: false
         };
       }
 
@@ -16209,7 +16087,8 @@
         "/api/patreon/readiness": "patreonStatus",
         "/api/twitch/readiness": "twitchStatus",
         "/api/discord/readiness": "discordStatus",
-        "/api/manychat/readiness": "manychatStatus",
+        "/api/comment-to-dm/readiness": "commentToDmStatus",
+        "/api/manychat/readiness": "commentToDmStatus",
         "/api/elevenlabs/readiness": "elevenlabsStatus",
         "/api/heygen/readiness": "heygenStatus",
         "/api/reddit/readiness": "redditStatus",
@@ -16404,7 +16283,7 @@
       if (key === "patreon") return { patreonStatus: data };
       if (key === "twitch") return { twitchAccount: data.account || null, twitchStatus: data };
       if (key === "discord") return { discordStatus: data };
-      if (key === "manychat") return { manychatStatus: data };
+      if (key === "comment_to_dm" || key === "manychat") return { commentToDmStatus: data, manychatStatus: data };
       if (key === "elevenlabs") return { elevenlabsStatus: data };
       if (key === "reddit") return { redditStatus: data };
       if (["meta", "facebook", "instagram"].includes(key)) {
@@ -16525,7 +16404,7 @@
       if ($("#mobileViewSelect")) $("#mobileViewSelect").value = view;
       if (view === "growth") loadOpenaiUsage();
       if (view === "approvals" && SERVER_MODE) refreshPublishQueueState().catch(() => null);
-      if (view === "responses" && !customerSurfaceState.manychatCatalog) renderManychatCrm();
+      if (view === "responses") loadCommentToDmRules();
       if (view === "ads" && !customerSurfaceState.adDrafts.length) loadAdDrafts();
       if (view === "devices" && !customerSurfaceState.workspaceAccess) loadWorkspaceAccess();
       if (view === "billing" && (!customerSurfaceState.billingStatus || !customerSurfaceState.pricingCatalog)) loadBillingStatus();
@@ -16594,8 +16473,7 @@
       renderAudienceBrief();
       renderCommerce();
       renderReactionResponses();
-      renderManychatCrm();
-      updateManychatActionControls();
+      renderCommentToDmRules();
       renderAdsFunding();
       renderAdDrafts();
       renderActionLab();
@@ -16642,11 +16520,9 @@
       if (customerSurfaceState.selectedCommerceSource) loadCustomerSource("commerce", customerSurfaceState.selectedCommerceSource);
     });
     $("#recordCommerceSignal").addEventListener("click", recordCommerceSignal);
-    $("#loadManychatCrm").addEventListener("click", loadManychatCrm);
-    $("#manychatActionType").addEventListener("change", updateManychatActionControls);
-    $("#manychatLiveApproval").addEventListener("change", updateManychatActionControls);
-    $("#previewManychatAction").addEventListener("click", () => submitManychatAction(false));
-    $("#sendManychatAction").addEventListener("click", () => submitManychatAction(true));
+    $("#loadCommentToDmRules").addEventListener("click", loadCommentToDmRules);
+    $("#saveCommentToDmRule").addEventListener("click", saveCommentToDmRule);
+    $("#previewCommentToDmRule").addEventListener("click", previewCommentToDmRule);
     $("#previewMetaMarketingMessage").addEventListener("click", previewMetaMarketingMessage);
     $("#saveAdDraft").addEventListener("click", saveAdDraft);
     $("#loadAdDrafts").addEventListener("click", loadAdDrafts);
