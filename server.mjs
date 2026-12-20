@@ -6800,7 +6800,31 @@ function workspaceModelIdForUser(user = {}) {
 
 const workspaceScopedCollectionKeys = ["campaigns", "quickPosts", "actions", "proof", "mediaAssets", "mediaRenderJobs", "publishQueue", "analyticsSnapshots", "providerStateSnapshots", "activity"];
 const serverRetainedWorkspaceCollectionKeys = new Set(["mediaAssets", "mediaRenderJobs", "publishQueue", "analyticsSnapshots", "providerStateSnapshots"]);
-const sharedRegistryKeys = ["authUsers", "authPromoClaims", "deviceSessions", "oauthStates", "oauthConsumedStates", "heygenOAuthStates", "opusclipOAuthStates", "opusclipOAuthClient", "oauthEvents", "metaDeletionRequests", "billing", "integrations"];
+const sharedRegistryKeys = ["authUsers", "authPromoClaims", "deviceSessions", "oauthStates", "oauthConsumedStates", "heygenOAuthStates", "heygenOAuthClient", "opusclipOAuthStates", "opusclipOAuthClient", "oauthEvents", "metaDeletionRequests", "billing", "integrations"];
+const remoteMcpOAuthRegistryKeys = Object.freeze(["heygenOAuthStates", "heygenOAuthClient", "opusclipOAuthStates", "opusclipOAuthClient"]);
+
+function copyRemoteMcpOAuthRegistryKeys(target = {}, source = {}) {
+  for (const key of remoteMcpOAuthRegistryKeys) {
+    if (source?.[key] !== undefined) target[key] = cloneJson(source[key]);
+    else delete target[key];
+  }
+  return target;
+}
+
+function stripRemoteMcpOAuthRegistryKeys(model = {}) {
+  if (!model || typeof model !== "object") return model;
+  for (const key of remoteMcpOAuthRegistryKeys) delete model[key];
+  return model;
+}
+
+function preserveRemoteMcpOAuthRegistryKeys(target = {}, stored = {}, incoming = target) {
+  for (const key of remoteMcpOAuthRegistryKeys) {
+    if (incoming?.[key] !== undefined) target[key] = cloneJson(incoming[key]);
+    else if (stored?.[key] !== undefined) target[key] = cloneJson(stored[key]);
+    else delete target[key];
+  }
+  return target;
+}
 
 function cloneJson(value) {
   return JSON.parse(JSON.stringify(value ?? null));
@@ -7037,6 +7061,7 @@ function safeWorkspaceSnapshot(model, user = {}) {
   delete safe.oauthStates;
   delete safe.oauthConsumedStates;
   delete safe.heygenOAuthStates;
+  delete safe.heygenOAuthClient;
   delete safe.opusclipOAuthStates;
   delete safe.opusclipOAuthClient;
   delete safe.oauthEvents;
@@ -7795,6 +7820,7 @@ function mergeWorkspaceRuntimeFields(workspaceModel = {}, sharedModel = {}, user
   for (const key of ["authUsers", "deviceSessions", "oauthStates", "oauthConsumedStates", "oauthEvents", "metaDeletionRequests"]) {
     if (sharedModel?.[key] !== undefined) merged[key] = cloneJson(sharedModel[key]);
   }
+  copyRemoteMcpOAuthRegistryKeys(merged, sharedModel);
   if (sharedModel?.billing && !merged.billing) merged.billing = sharedModel.billing;
   if (sharedModel?.integrations && !merged.integrations) merged.integrations = sharedModel.integrations;
   if (user?.id) {
@@ -8183,7 +8209,13 @@ async function saveModelForUser(model, user = null) {
   if (user?.id && supabaseEnabled) {
     const workspaceModel = await workspaceModelForRegistryWrite(model, user);
     await mirrorWorkspaceModel(workspaceModel, user);
-    await saveModel(serverRegistryModel(model));
+    const storedRegistry = await getModel();
+    const registry = serverRegistryModel(model);
+    // Workspace snapshots never own Remote MCP OAuth registry keys. Keep the
+    // stored shared values unless this in-memory model already carries a
+    // server-authored update for the same key.
+    preserveRemoteMcpOAuthRegistryKeys(registry, storedRegistry, model);
+    await saveModel(registry);
     return workspaceModel;
   }
   const saved = await saveModel(model);
@@ -17782,6 +17814,7 @@ function publicModel(model, session = null) {
   delete safe.oauthStates;
   delete safe.oauthConsumedStates;
   delete safe.heygenOAuthStates;
+  delete safe.heygenOAuthClient;
   delete safe.opusclipOAuthStates;
   delete safe.opusclipOAuthClient;
   delete safe.oauthEvents;
@@ -17970,6 +18003,8 @@ function mergePublicModelUpdate(incoming, existing, user = null) {
   if (existing.oauthConsumedStates && !merged.oauthConsumedStates) merged.oauthConsumedStates = existing.oauthConsumedStates;
   if (existing.oauthEvents && !merged.oauthEvents) merged.oauthEvents = existing.oauthEvents;
   if (existing.metaDeletionRequests && !merged.metaDeletionRequests) merged.metaDeletionRequests = existing.metaDeletionRequests;
+  stripRemoteMcpOAuthRegistryKeys(merged);
+  copyRemoteMcpOAuthRegistryKeys(merged, existing);
   if (existing.authUsers) merged.authUsers = existing.authUsers;
   if (existing.deviceSessions) merged.deviceSessions = existing.deviceSessions;
   if (user) merged.currentUser = existing.currentUser || publicAppUser(user);
