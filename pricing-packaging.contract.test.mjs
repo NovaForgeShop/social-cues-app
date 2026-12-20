@@ -258,14 +258,14 @@ test("support metadata promises no SLA, guaranteed response time, or continuous 
   assert.match(growth.support.detail, /queue priority only/i);
 });
 
-test("Vizard is explicitly planned and unavailable across the catalog", () => {
-  const vizard = PRICING_CONFIGURATION.providers.find(provider => provider.id === "vizard");
-  assert.equal(vizard.status, "planned");
-  assert.equal(vizard.availability, "unavailable");
-  assert.match(vizard.disclosure, /not a complete customer-facing Vizard workflow/i);
-  assert.match(vizard.disclosure, /submit, processing, ingestion, review, and publishing remain unavailable/i);
-  assert.match(vizard.disclosure, /customer's own Vizard account/i);
-  assert.match(vizard.disclosure, /Vizard bills its own processing charges/i);
+test("OpusClip is the customer-owned OAuth clipping provider across the catalog", () => {
+  const opusclip = PRICING_CONFIGURATION.providers.find(provider => provider.id === "opusclip");
+  assert.equal(opusclip.status, "available");
+  assert.equal(opusclip.availability, "customer-owned-oauth");
+  assert.match(opusclip.disclosure, /customer's own OpusClip account/i);
+  assert.match(opusclip.disclosure, /Remote MCP OAuth/i);
+  assert.match(opusclip.disclosure, /does not collect OpusClip API keys/i);
+  assert.equal(PRICING_CONFIGURATION.providers.some(provider => provider.id === "vizard"), false);
   for (const plan of PRICING_CONFIGURATION.plans) {
     assert.equal(plan.capabilities.some(item => /vizard/i.test(`${item.id} ${item.label} ${item.detail}`)), false, plan.id);
   }

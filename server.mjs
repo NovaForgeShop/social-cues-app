@@ -75,6 +75,24 @@ import {
   HeyGenDurableRepositoryError,
   sanitizeHeyGenDurableRepositoryError
 } from "./heygen-durable-repository.mjs";
+import {
+  normalizeLegacyClippingWorkspace,
+  opusClipReadiness,
+  resolveOpusClipConfiguration
+} from "./opusclip-integration.mjs";
+import {
+  createOpusClipOAuthClient,
+  createOpusClipOAuthStateManager,
+  sanitizeOpusClipOAuthError
+} from "./opusclip-oauth-client.mjs";
+import {
+  createOpusClipMcpClient,
+  sanitizeOpusClipMcpError
+} from "./opusclip-mcp-client.mjs";
+import {
+  createOpusClipApplication,
+  sanitizeOpusClipApplicationError
+} from "./opusclip-application.mjs";
 import { maintainWorkerRuns, workerRunMaintenanceTimeoutMs } from "./worker-run-maintenance.mjs";
 import http from "node:http";
 import crypto from "node:crypto";
@@ -261,6 +279,7 @@ const tokenRefreshLeadByPlatformMinutes = Object.freeze({
   etsy: 15,
   canva: 15,
   heygen: 15,
+  opusclip: 15,
   shopify: 15,
   tiktok: 360,
   discord: 1440,
@@ -278,6 +297,7 @@ if (webPushConfigured) webpush.setVapidDetails(vapidSubject, vapidPublicKey, vap
 const mediaRenderWorkerConfigured = /^(1|true|yes|configured)$/i.test(process.env.MEDIA_RENDER_WORKER_CONFIGURED || "");
 const runtimeMode = process.env.VERCEL ? "vercel" : "local";
 const heygenConfiguration = resolveHeyGenConfiguration(process.env);
+const opusclipConfiguration = resolveOpusClipConfiguration(process.env);
 const releaseReadinessSchemaVersion = "social-cues.release-readiness.v1";
 const vercelReleaseEnvironments = new Set(["production", "preview", "development"]);
 const releaseReadinessGates = Object.freeze({
@@ -337,6 +357,7 @@ const linkedInCommunityProductGranted = /^(development|standard|approved|granted
 const linkedInOidcProductGranted = /^(1|true|yes|approved|granted|standard)$/i.test(process.env.LINKEDIN_OIDC_PRODUCT_GRANTED || "");
 const patreonPublicAppUrl = (process.env.PATREON_PUBLIC_APP_URL || publicAppUrl).trim().replace(/\/$/, "");
 const heygenPublicAppUrl = (process.env.HEYGEN_PUBLIC_APP_URL || publicAppUrl).trim().replace(/\/$/, "");
+const opusclipPublicAppUrl = (process.env.OPUSCLIP_PUBLIC_APP_URL || publicAppUrl).trim().replace(/\/$/, "");
 const patreonClientId = envValue("PATREON_CLIENT_ID").trim();
 const patreonClientSecret = envValue("PATREON_CLIENT_SECRET").trim();
 const patreonWebhookSecret = process.env.PATREON_WEBHOOK_SECRET || "";
@@ -944,6 +965,7 @@ const platforms = [
   { id: "manychat", name: "Manychat", fit: "Conversation automation, subscriber CRM, tags, fields, flows, growth tools, and template distribution", bestTime: "Always on", tags: ["CRM", "DM automation", "subscriber tags", "flows"] },
   { id: "elevenlabs", name: "ElevenLabs", fit: "Voiceovers, transcription, audio cleanup, dubbing, and campaign-ready sound", bestTime: "Creative production", tags: ["voiceover", "speech", "audio", "dubbing"], accountOnly: true },
   { id: "heygen", name: "HeyGen", fit: "OAuth-connected video generation, revisions, avatars, voices, translation, and brand resources", bestTime: "Creative production", tags: ["video agent", "avatars", "translation", "brand kits"], accountOnly: true },
+  { id: "opusclip", name: "OpusClip", fit: "OAuth-connected long-to-short clipping, ranked viral clips, transcripts, and captions", bestTime: "Creative production", tags: ["clipping", "viral clips", "transcripts", "captions"], accountOnly: true },
   { id: "reddit", name: "Reddit", fit: "Community-native apps, post/comment signal, mod tools, and paid Reddit Ads when approved", bestTime: "Community-led", tags: ["Devvit", "subreddit", "comments", "Reddit Ads"] }
 ];
 
@@ -1152,6 +1174,19 @@ const providerServiceStack = [
     firstUse: "/api/heygen/readiness"
   },
   {
+    id: "opusclip",
+    name: "OpusClip",
+    purpose: "Customer-owned long-to-short clipping through the OpusClip Remote MCP OAuth connection.",
+    env: [],
+    optionalEnv: ["OPUSCLIP_OAUTH_CLIENT_ID", "OPUSCLIP_OAUTH_CLIENT_SECRET", "OPUSCLIP_MCP_URL"],
+    credentialState: {
+      configured: opusclipConfiguration.safeReadiness.readyToDiscover,
+      missingEnv: opusclipConfiguration.safeReadiness.missingEnv
+    },
+    configured: () => opusclipConfiguration.safeReadiness.readyToDiscover,
+    firstUse: "/api/opusclip/readiness"
+  },
+  {
     id: "reddit",
     name: "Reddit / Devvit",
     purpose: "Reddit-hosted community app workflows, subreddit post/comment signal, mod-tool style response loops, and Reddit Ads readiness after approval.",
@@ -1254,6 +1289,7 @@ function providerSetupScopes(providerId = "") {
     manychat: ["Account Public API key", "Profile Public API key", "External Request webhooks"],
     elevenlabs: ["Text to Speech: Access", "Voices: Read", "Optional audio capabilities only when implemented"],
     heygen: ["Runtime-discovered MCP scopes", "current-user identity before persistence", "advertised generation tools only"],
+    opusclip: ["Runtime-discovered MCP scopes", "Dynamic Client Registration or optional pre-registered client", "advertised clipping tools only"],
     reddit: ["Devvit reddit permission", "community install/playtest", "Ads OAuth and advertiser account"]
   };
   return map[providerId] || [];
@@ -1283,6 +1319,7 @@ function providerSetupFields() {
     "manychat",
     "elevenlabs",
     "heygen",
+    "opusclip",
     "reddit"
   ];
   const rows = providerIds.map(id => {
@@ -1318,6 +1355,9 @@ function providerSetupFields() {
       id === "heygen" ? { label: "Domain approval", value: "Register socialcuesapp.com for HeyGen Remote MCP OAuth before enabling account connection." } : null,
       id === "heygen" ? { label: "OAuth callback URL", value: heygenRedirectUri() } : null,
       id === "heygen" ? { label: "Customer billing boundary", value: "Each customer uses their own HeyGen account, plan, and credits. Social Cues does not collect HeyGen API keys or resell credits." } : null,
+      id === "opusclip" ? { label: "Remote MCP resource", value: opusclipConfiguration.safeReadiness.endpoint || "https://mcp.opus.pro/mcp" } : null,
+      id === "opusclip" ? { label: "OAuth callback URL", value: opusclipRedirectUri() } : null,
+      id === "opusclip" ? { label: "Customer billing boundary", value: "Each customer uses their own OpusClip account, plan, and credits. Social Cues does not collect OpusClip API keys or resell credits." } : null,
       id === "etsy" ? { label: "Existing app", value: "Etsy portal shows personal app social-cues with Personal Access, callback editor, commercial-access request, webhook portal, and 5 QPS / 5K QPD limit." } : null,
       id === "etsy" ? { label: "Callback URL", value: callbackUrl } : null,
       id === "etsy" ? { label: "Observed OAuth blocker", value: "Etsy says 'The requested redirect URL is not permitted' until the exact callback URL is saved in the Etsy app." } : null,
@@ -1614,6 +1654,7 @@ const providerTruthRoutes = {
   manychat: { status: "/api/manychat/readiness" },
   elevenlabs: { status: "/api/elevenlabs/readiness" },
   heygen: { connect: "/api/oauth/heygen/start", status: "/api/heygen/readiness" },
+  opusclip: { connect: "/api/oauth/opusclip/start", status: "/api/opusclip/readiness" },
   reddit: { status: "/api/reddit/readiness" }
 };
 
@@ -5111,6 +5152,20 @@ function developerPortalAudit() {
         : "Complete HeyGen domain approval and OAuth client registration, then rerun readiness without submitting customer credentials."
     },
     {
+      id: "opusclip",
+      name: "OpusClip",
+      status: opusclipConfiguration.safeReadiness.state,
+      ready: opusclipConfiguration.safeReadiness.readyToDiscover,
+      callback: opusclipConfiguration.safeReadiness.callbackUrl,
+      evidence: "Social Cues uses the OpusClip Remote MCP resource, runtime OAuth discovery, PKCE S256, Dynamic Client Registration when no pre-registered client is configured, and authenticated current-user verification before storing a workspace connection.",
+      blocker: opusclipConfiguration.safeReadiness.readyToDiscover
+        ? "No application-configuration blocker detected; each customer still needs their own eligible OpusClip account, plan, credits, and advertised MCP capabilities."
+        : "Hosted OAuth token encryption is not configured.",
+      nextAction: opusclipConfiguration.safeReadiness.readyToDiscover
+        ? "Connect an entitled workspace account by OAuth and verify current-user identity plus the runtime-advertised clipping tools."
+        : "Configure OAUTH_TOKEN_ENCRYPTION_KEY, then rerun readiness without submitting customer credentials."
+    },
+    {
       id: "reddit",
       name: "Reddit / Devvit",
       status: redditDevvitProjectReady() ? (redditCommercialApproved ? "devvit-project-ready" : "commercial-approval-needed") : redditDevvitCliTokenStored() ? "cli-login-ready-project-needed" : "fresh-code-needed",
@@ -6745,7 +6800,7 @@ function workspaceModelIdForUser(user = {}) {
 
 const workspaceScopedCollectionKeys = ["campaigns", "quickPosts", "actions", "proof", "mediaAssets", "mediaRenderJobs", "publishQueue", "analyticsSnapshots", "providerStateSnapshots", "activity"];
 const serverRetainedWorkspaceCollectionKeys = new Set(["mediaAssets", "mediaRenderJobs", "publishQueue", "analyticsSnapshots", "providerStateSnapshots"]);
-const sharedRegistryKeys = ["authUsers", "authPromoClaims", "deviceSessions", "oauthStates", "oauthConsumedStates", "heygenOAuthStates", "oauthEvents", "metaDeletionRequests", "billing", "integrations"];
+const sharedRegistryKeys = ["authUsers", "authPromoClaims", "deviceSessions", "oauthStates", "oauthConsumedStates", "heygenOAuthStates", "opusclipOAuthStates", "opusclipOAuthClient", "oauthEvents", "metaDeletionRequests", "billing", "integrations"];
 
 function cloneJson(value) {
   return JSON.parse(JSON.stringify(value ?? null));
@@ -6775,6 +6830,7 @@ function blankClientIntegrations() {
     pinterest: "Developer app pending",
     canva: "MFA / developer integration pending",
     heygen: "Domain approval and MCP OAuth registration pending",
+    opusclip: "Remote MCP OAuth discovery pending",
     elevenlabs: "Customer restricted API key pending",
     mediaEditor: "Needed",
     publishingPath: "Social Cues Queue first"
@@ -6981,6 +7037,8 @@ function safeWorkspaceSnapshot(model, user = {}) {
   delete safe.oauthStates;
   delete safe.oauthConsumedStates;
   delete safe.heygenOAuthStates;
+  delete safe.opusclipOAuthStates;
+  delete safe.opusclipOAuthClient;
   delete safe.oauthEvents;
   delete safe.metaDeletionRequests;
   safe.workspaceModel = {
@@ -7542,6 +7600,7 @@ function providerCacheAliases(platform = "") {
     discord: ["discord"],
     manychat: ["manychat"],
     heygen: ["heygen"],
+    opusclip: ["opusclip"],
     reddit: ["reddit"]
   };
   return [...new Set([key, ...(aliases[key] || [])].filter(Boolean))];
@@ -7863,6 +7922,7 @@ async function loadModel() {
     model.connectedAccounts = seed.connectedAccounts || [];
     changed = true;
   }
+  if (normalizeLegacyClippingWorkspace(model).changed) changed = true;
   if (!model.activeProviderAccounts || typeof model.activeProviderAccounts !== "object" || Array.isArray(model.activeProviderAccounts)) {
     model.activeProviderAccounts = {};
     changed = true;
@@ -8603,9 +8663,13 @@ function currentPricingPresentation() {
     availability: requiredPricingText(provider.availability, `provider.${provider.id}.availability`),
     disclosure: requiredPricingText(provider.disclosure, `provider.${provider.id}.disclosure`)
   }));
+  const opusclip = providers.find(provider => provider.id === "opusclip");
+  if (opusclip && (opusclip.status !== "available" || opusclip.availability !== "customer-owned-oauth")) {
+    throw new TypeError("OpusClip pricing availability is invalid.");
+  }
   const vizard = providers.find(provider => provider.id === "vizard");
-  if (vizard?.status !== "planned" || vizard?.availability !== "unavailable") {
-    throw new TypeError("Vizard pricing availability is invalid.");
+  if (vizard) {
+    throw new TypeError("Retired Vizard pricing entries must not remain in the active catalog.");
   }
   const moveMetering = configuration.moveMetering;
   const moveExpirationMonths = Number(moveMetering?.purchasedMoves?.expirationMonths);
@@ -9409,7 +9473,7 @@ async function discoverWorkerJobs() {
   for (const profile of Array.isArray(scheduledProfiles) ? scheduledProfiles : []) {
     if (!ownerByWorkspace.has(profile.workspace_id)) ownerByWorkspace.set(profile.workspace_id, profile.id);
   }
-  const supportedRefreshPlatforms = new Set(["x", "etsy", "tiktok", "twitch", "discord", "linkedin", "pinterest", "canva", "heygen", "shopify", "youtube", "threads"]);
+  const supportedRefreshPlatforms = new Set(["x", "etsy", "tiktok", "twitch", "discord", "linkedin", "pinterest", "canva", "heygen", "opusclip", "shopify", "youtube", "threads"]);
   const jobs = [];
   const hourKey = now.slice(0, 13).replace(/[-T:]/g, "");
   const dayKey = now.slice(0, 10).replace(/-/g, "");
@@ -9718,6 +9782,7 @@ async function processTokenRefreshWorkerJob(job, registry) {
     pinterest: refreshPinterestAccount,
     canva: refreshCanvaAccount,
     heygen: refreshHeyGenAccount,
+    opusclip: refreshOpusClipAccount,
     shopify: refreshShopifyAccount
   };
   const refresher = refreshers[platform];
@@ -9733,11 +9798,12 @@ async function processTokenRefreshWorkerJob(job, registry) {
   } catch (error) {
     const retryable = /429|rate limit|timeout|temporar|network|fetch failed|\b5\d\d\b/i.test(String(error.message || error));
     if (!retryable) {
-      if (platform === "patreon" || platform === "instagram" || platform === "tiktok" || platform === "youtube" || platform === "twitch" || platform === "linkedin" || platform === "pinterest" || platform === "discord" || platform === "etsy" || platform === "canva" || platform === "heygen" || platform === "shopify") {
+      if (platform === "patreon" || platform === "instagram" || platform === "tiktok" || platform === "youtube" || platform === "twitch" || platform === "linkedin" || platform === "pinterest" || platform === "discord" || platform === "etsy" || platform === "canva" || platform === "heygen" || platform === "opusclip" || platform === "shopify") {
         account.needsReconnect = true;
         if (platform === "youtube" || platform === "twitch" || platform === "linkedin" || platform === "etsy" || platform === "canva" || platform === "pinterest") account.refreshError = error.message;
         if (platform === "discord") account.refreshError = error.message;
         if (platform === "heygen") account.refreshError = error.message;
+        if (platform === "opusclip") account.refreshError = error.message;
         if (platform === "shopify") account.refreshError = error.message;
       }
       await markProviderReconnectNeeded(model, account, platformDisplayName(platform), error.message, user).catch(() => {});
@@ -11023,6 +11089,180 @@ async function usableHeyGenAccount(model, options = {}) {
       return await refreshHeyGenAccount(model, account, options.user || null);
     } catch (error) {
       await noteHeyGenRefreshFailure(model, account, error, options.user || null);
+      throw error;
+    }
+  }
+  return account;
+}
+
+const opusclipOAuthClient = createOpusClipOAuthClient({
+  fetchImpl: (...args) => fetch(...args),
+  endpoint: opusclipConfiguration.internal.endpoint
+});
+
+const opusclipOAuthStateManager = createOpusClipOAuthStateManager({
+  secret: authSessionSecret || oauthTokenEncryptionKeyMaterial(),
+  protectVerifier: encryptedToken,
+  unprotectVerifier: decryptedToken
+});
+
+function opusclipApplicationFor({ persistStateLedger = async () => {}, sharedModel = null } = {}) {
+  return createOpusClipApplication({
+    configuration: {
+      ...opusclipConfiguration,
+      safeReadiness: {
+        ...opusclipConfiguration.safeReadiness,
+        callbackUrl: opusclipRedirectUri()
+      }
+    },
+    oauthClient: createOpusClipOAuthClient({
+      fetchImpl: (...args) => fetch(...args),
+      endpoint: opusclipConfiguration.internal.endpoint,
+      callbackUrl: opusclipRedirectUri()
+    }),
+    mcpClientFactory: accessToken => createOpusClipMcpClient({
+      accessToken,
+      fetchImpl: (...args) => fetch(...args),
+      endpoint: opusclipConfiguration.internal.endpoint
+    }),
+    stateManager: opusclipOAuthStateManager,
+    protectToken: encryptedToken,
+    unprotectToken: decryptedToken,
+    persistStateLedger,
+    loadRegisteredClient: async () => sharedModel?.opusclipOAuthClient || null,
+    saveRegisteredClient: async client => {
+      if (!sharedModel) return;
+      sharedModel.opusclipOAuthClient = client;
+    }
+  });
+}
+
+function publicOpusClipFailure(error) {
+  if (error?.name === "OpusClipApplicationError") return sanitizeOpusClipApplicationError(error);
+  if (error?.name === "OpusClipOAuthError") return sanitizeOpusClipOAuthError(error);
+  if (error?.name === "OpusClipMcpError") return sanitizeOpusClipMcpError(error);
+  return { ok: false, code: "opusclip_unavailable", error: "OpusClip is temporarily unavailable.", status: 503 };
+}
+
+function opusclipJsonFailure(res, error) {
+  const failure = publicOpusClipFailure(error);
+  return json(res, failure.status, { ok: false, code: failure.code, error: failure.error });
+}
+
+async function issueOpusClipOAuth(context) {
+  const sharedModel = context.sharedModel || context.model;
+  const verifier = codeVerifier();
+  const redirectUri = opusclipRedirectUri();
+  const state = createOAuthState(sharedModel, "opusclip", "opusclip", {
+    ...oauthOwnerFields(context.session),
+    codeVerifier: verifier,
+    redirectUri
+  }, { opaque: true });
+  sharedModel.opusclipOAuthStates = Array.isArray(sharedModel.opusclipOAuthStates) ? sharedModel.opusclipOAuthStates : [];
+  const application = opusclipApplicationFor({
+    sharedModel,
+    persistStateLedger: async () => {
+      await saveModel(sharedModel);
+    }
+  });
+  const started = await application.beginOAuth({
+    ledger: sharedModel.opusclipOAuthStates,
+    actorId: context.actorId,
+    workspaceId: context.workspaceId,
+    state,
+    verifier,
+    redirectUri
+  });
+  await saveModel(sharedModel);
+  return started;
+}
+
+function opusclipTokenRefreshSkewMs() {
+  const leadMinutes = Math.min(tokenRefreshLeadMinutes, tokenRefreshLeadByPlatformMinutes.opusclip || 15);
+  return leadMinutes * 60 * 1000;
+}
+
+const opusclipRefreshFlights = new Map();
+
+async function refreshOpusClipAccount(model, account, user = null) {
+  if (!account) throw new Error("No OpusClip account is stored.");
+  const flightKey = `${account.workspaceId || ""}:${account.id || account.providerAccountId || ""}`;
+  if (opusclipRefreshFlights.has(flightKey)) {
+    const refreshed = await opusclipRefreshFlights.get(flightKey);
+    Object.assign(account, refreshed);
+    return account;
+  }
+  let releaseFlight;
+  const flightGate = new Promise(resolve => { releaseFlight = resolve; });
+  opusclipRefreshFlights.set(flightKey, flightGate);
+  const flight = (async () => {
+    const metadata = account.profile?.oauthMetadata;
+    if (!metadata?.tokenEndpoint || !metadata?.issuer) throw new Error("OpusClip OAuth metadata is missing. Reconnect OpusClip.");
+    const refreshToken = decryptedToken(account.refreshCredential);
+    if (!refreshToken) throw new Error("OpusClip refresh token is missing. Reconnect OpusClip.");
+    const sharedModel = await getModel();
+    let refreshed;
+    try {
+      refreshed = await opusclipApplicationFor({ sharedModel }).refreshAccount(account, {
+        actorId: user?.id || account.ownerUserId,
+        workspaceId: account.workspaceId
+      });
+    } catch (error) {
+      const failure = publicOpusClipFailure(error);
+      throw new Error(failure.error || "OpusClip token refresh returned an unusable response.");
+    }
+    const previous = {
+      credential: account.credential,
+      credentialUpdatedAt: account.credentialUpdatedAt,
+      refreshCredential: account.refreshCredential,
+      tokenType: account.tokenType,
+      tokenExpiresAt: account.tokenExpiresAt,
+      scopes: account.scopes,
+      status: account.status,
+      connectedAt: account.connectedAt,
+      connectionEvidence: account.connectionEvidence,
+      profile: account.profile,
+      handle: account.handle,
+      name: account.name,
+      providerAccountId: account.providerAccountId,
+      needsReconnect: account.needsReconnect,
+      lastTokenError: account.lastTokenError,
+      refreshError: account.refreshError,
+      tokenValid: account.tokenValid
+    };
+    Object.assign(account, refreshed);
+    clearProviderTokenErrors(account);
+    try {
+      await saveModelForUser(model, user);
+    } catch (error) {
+      Object.assign(account, previous);
+      throw error;
+    }
+    return account;
+  })().then(result => {
+    releaseFlight(result);
+    return result;
+  }, error => {
+    releaseFlight(Promise.reject(error));
+    throw error;
+  }).finally(() => {
+    opusclipRefreshFlights.delete(flightKey);
+  });
+  return flight;
+}
+
+async function usableOpusClipAccount(model, options = {}) {
+  const account = opusclipAccountForUser(model, options.user || {});
+  if (!account) return null;
+  const accessToken = decryptedToken(account.credential);
+  const refreshToken = decryptedToken(account.refreshCredential);
+  if (refreshToken && (tokenExpiresSoon(account.tokenExpiresAt, opusclipTokenRefreshSkewMs()) || !accessToken)) {
+    if (!options.refresh) return account;
+    try {
+      return await refreshOpusClipAccount(model, account, options.user || null);
+    } catch (error) {
+      account.needsReconnect = true;
+      account.refreshError = error.message;
       throw error;
     }
   }
@@ -17272,6 +17512,35 @@ function heygenAccountForUser(model = {}, user = {}) {
     && String(account.workspaceId || "") === workspaceId) || null;
 }
 
+function opusclipAccountForUser(model = {}, user = {}) {
+  const workspaceId = workspaceIdForUser(user);
+  return (model.connectedAccounts || []).find(account => account.platform === "opusclip"
+    && account.oauthProvider === "opusclip"
+    && String(account.ownerUserId || account.createdBy || "") === String(user.id || "")
+    && String(account.workspaceId || "") === workspaceId) || null;
+}
+
+async function opusclipRequestContext(req) {
+  const sharedModel = await getModel();
+  const session = await sessionFromRequest(sharedModel, req);
+  if (!session?.user) return { ok: false, status: 401, error: "Sign in before using OpusClip." };
+  if (!hasActiveAppAccess(session.user)) {
+    return { ok: false, status: 402, error: "An active Social Cues subscription is required before using OpusClip." };
+  }
+  const model = await modelForSession(session, sharedModel);
+  ensureUserWorkspace(model, session.user);
+  await ensureWorkspaceBootstrap(model, session.user);
+  normalizeLegacyClippingWorkspace(model);
+  return {
+    ok: true,
+    sharedModel,
+    model,
+    session,
+    actorId: session.user.id,
+    workspaceId: workspaceIdForUser(session.user)
+  };
+}
+
 async function heygenRequestContext(req) {
   const sharedModel = await getModel();
   const session = await sessionFromRequest(sharedModel, req);
@@ -17513,6 +17782,8 @@ function publicModel(model, session = null) {
   delete safe.oauthStates;
   delete safe.oauthConsumedStates;
   delete safe.heygenOAuthStates;
+  delete safe.opusclipOAuthStates;
+  delete safe.opusclipOAuthClient;
   delete safe.oauthEvents;
   if (Array.isArray(safe.metaDeletionRequests)) {
     safe.metaDeletionRequests = safe.metaDeletionRequests.map(item => ({
@@ -19843,7 +20114,7 @@ function renewOAuthReturnSession(res, sharedModel, workspaceModel, owner, record
     workspaceModel.oauthConsumedStates = cloneJson(sharedModel.oauthConsumedStates || []);
     workspaceModel.currentUser = publicAppUser(owner);
   }
-  const durablePersistenceVerified = record.provider === "heygen" && record.persistenceVerified === true;
+  const durablePersistenceVerified = (record.provider === "heygen" || record.provider === "opusclip") && record.persistenceVerified === true;
   const account = durablePersistenceVerified ? null : oauthConnectedAccountForRecord(workspaceModel || sharedModel, record, owner);
   const exchangeOk = durablePersistenceVerified || Boolean(account && isRealConnectedAccount(account) && hasStoredToken(account));
   recordOAuthEvent(sharedModel || workspaceModel, {
@@ -19941,6 +20212,10 @@ function heygenRedirectUri() {
   return `${configuredPublicBaseUrl(heygenPublicAppUrl)}/api/oauth/heygen/callback`;
 }
 
+function opusclipRedirectUri() {
+  return `${configuredPublicBaseUrl(opusclipPublicAppUrl)}/api/oauth/opusclip/callback`;
+}
+
 function twitchRedirectUri() {
   return `${configuredPublicBaseUrl(twitchPublicAppUrl)}/api/oauth/twitch/callback`;
 }
@@ -19999,6 +20274,10 @@ function securePatreonOAuthReady() {
 
 function secureHeyGenOAuthReady() {
   return heygenRedirectUri().startsWith("https://");
+}
+
+function secureOpusClipOAuthReady() {
+  return opusclipRedirectUri().startsWith("https://");
 }
 
 function secureTwitchOAuthReady() {
@@ -20111,6 +20390,11 @@ function patreonSecurityWarning() {
 function heygenSecurityWarning() {
   if (secureHeyGenOAuthReady()) return null;
   return "HeyGen OAuth requires an HTTPS redirect URI. Set HEYGEN_PUBLIC_APP_URL or PUBLIC_APP_URL to the hosted Social Cues URL, then register that exact callback for HeyGen Remote MCP. Social Cues does not trust the request Host header.";
+}
+
+function opusclipSecurityWarning() {
+  if (secureOpusClipOAuthReady()) return null;
+  return "OpusClip OAuth requires an HTTPS redirect URI. Set OPUSCLIP_PUBLIC_APP_URL or PUBLIC_APP_URL to the hosted Social Cues URL. Social Cues does not trust the request Host header.";
 }
 
 function twitchSecurityWarning() {
@@ -21431,7 +21715,7 @@ function recordOAuthEvent(model = {}, input = {}) {
   if (!model || typeof model !== "object") return null;
   const record = input.record || {};
   const provider = String(input.provider || record.provider || "unknown");
-  const state = provider === "heygen" ? "" : input.state || record.state || "";
+  const state = provider === "heygen" || provider === "opusclip" ? "" : input.state || record.state || "";
   const ownerUserId = input.ownerUserId || record.ownerUserId || record.userId || "";
   const workspaceId = input.workspaceId || record.workspaceId || (ownerUserId ? "" : "local-dev-workspace");
   const event = {
@@ -21450,7 +21734,7 @@ function recordOAuthEvent(model = {}, input = {}) {
     redirectUri: input.redirectUri || record.redirectUri || "",
     oauthMode: input.oauthMode || record.oauthMode || "",
     scopes: Array.isArray(input.scopes) ? input.scopes : Array.isArray(record.requestedScopes) ? record.requestedScopes : [],
-    stateFingerprint: provider === "heygen" ? null : oauthStateFingerprint(state),
+    stateFingerprint: provider === "heygen" || provider === "opusclip" ? null : oauthStateFingerprint(state),
     details: safeOAuthEventDetails(input.details || {})
   };
   if (input.error) event.details.error = String(input.error).slice(0, 300);
@@ -21462,7 +21746,7 @@ function recordOAuthEvent(model = {}, input = {}) {
     outcome: event.outcome,
     ownerUserId: event.ownerUserId || null,
     workspaceId: event.workspaceId || null,
-    stateHash: provider === "heygen" ? null : event.stateFingerprint?.sha256 || null
+    stateHash: provider === "heygen" || provider === "opusclip" ? null : event.stateFingerprint?.sha256 || null
   });
   return event;
 }
@@ -23436,6 +23720,304 @@ async function route(req, res) {
     });
   }
 
+  if (url.pathname === "/api/opusclip/readiness" && req.method === "GET") {
+    const context = await opusclipRequestContext(req);
+    if (!context.ok) return json(res, context.status, { ok: false, error: context.error });
+    try {
+      const account = opusclipAccountForUser(context.model, context.session.user);
+      return json(res, 200, opusClipReadiness({
+        configuration: {
+          ...opusclipConfiguration,
+          safeReadiness: { ...opusclipConfiguration.safeReadiness, callbackUrl: opusclipRedirectUri() }
+        },
+        account
+      }));
+    } catch (error) {
+      return opusclipJsonFailure(res, error);
+    }
+  }
+
+  if (url.pathname === "/api/opusclip/account" && req.method === "GET") {
+    const context = await opusclipRequestContext(req);
+    if (!context.ok) return json(res, context.status, { ok: false, error: context.error });
+    try {
+      const account = opusclipAccountForUser(context.model, context.session.user);
+      return json(res, 200, {
+        ok: true,
+        connected: Boolean(account && providerAccountConnectionState(account).connected),
+        account: account ? publicAccount(account) : null
+      });
+    } catch (error) {
+      return opusclipJsonFailure(res, error);
+    }
+  }
+
+  if (url.pathname === "/api/oauth/opusclip/start" && req.method === "GET") {
+    const context = await opusclipRequestContext(req);
+    if (!context.ok) return json(res, context.status, { ok: false, error: context.error });
+    if (!secureOpusClipOAuthReady()) {
+      return html(res, 200, `<h1>OpusClip callback URL needed</h1><p>${escapeHtml(opusclipSecurityWarning() || "")}</p><p>Current callback:</p><p><code>${escapeHtml(opusclipRedirectUri())}</code></p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    if (!opusclipConfiguration.safeReadiness.readyToDiscover) {
+      return json(res, 409, {
+        ok: false,
+        code: opusclipConfiguration.safeReadiness.state,
+        error: "OpusClip OAuth remains unavailable until token encryption is configured.",
+        missingEnv: [...opusclipConfiguration.safeReadiness.missingEnv],
+        redirectUri: opusclipRedirectUri()
+      });
+    }
+    try {
+      const started = await issueOpusClipOAuth({
+        model: context.sharedModel,
+        sharedModel: context.sharedModel,
+        session: context.session,
+        actorId: context.actorId,
+        workspaceId: context.workspaceId
+      });
+      res.writeHead(302, { Location: started.authorizationUrl });
+      return res.end();
+    } catch (error) {
+      return opusclipJsonFailure(res, error);
+    }
+  }
+
+  if (url.pathname === "/api/oauth/opusclip/callback" && req.method === "GET") {
+    const context = await opusclipRequestContext(req);
+    if (!context.ok) return json(res, context.status, { ok: false, error: context.error });
+    const providerError = url.searchParams.get("error_description") || url.searchParams.get("error");
+    const code = cleanOAuthCode(url.searchParams.get("code") || "");
+    const state = url.searchParams.get("state") || "";
+    const stateCheck = consumeOAuthState(context.sharedModel, "opusclip", state, {
+      session: context.session,
+      allowSignedRecovery: false,
+      requireSessionOwner: true
+    });
+    if (!stateCheck.ok) {
+      if (!localWorkspacePersistence) await saveModel(context.sharedModel);
+      return html(res, 400, `<h1>OpusClip OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    copyOAuthRegistry(context.model, context.sharedModel);
+    try {
+      const application = opusclipApplicationFor({
+        sharedModel: context.sharedModel,
+        persistStateLedger: async () => {
+          if (Array.isArray(context.model.opusclipOAuthStates)) {
+            context.sharedModel.opusclipOAuthStates = cloneJson(context.model.opusclipOAuthStates);
+          }
+        }
+      });
+      context.model.opusclipOAuthStates = Array.isArray(context.sharedModel.opusclipOAuthStates)
+        ? cloneJson(context.sharedModel.opusclipOAuthStates)
+        : [];
+      if (providerError || !code || !stateCheck.record?.codeVerifier) {
+        try {
+          await application.cancelOAuth({
+            ledger: context.model.opusclipOAuthStates,
+            actorId: context.actorId,
+            workspaceId: context.workspaceId,
+            state
+          });
+        } catch {
+          // The shared owner-bound state is already consumed.
+        }
+        if (Array.isArray(context.model.opusclipOAuthStates)) {
+          context.sharedModel.opusclipOAuthStates = cloneJson(context.model.opusclipOAuthStates);
+        }
+        await saveModel(context.sharedModel);
+        if (providerError) return html(res, 200, `<h1>OpusClip connection stopped</h1><p>${escapeHtml(providerError)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+        if (!code) return html(res, 200, `<h1>No OpusClip code received</h1><p>OpusClip did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
+        return html(res, 400, `<h1>OpusClip OAuth state rejected</h1><p>${escapeHtml("OpusClip PKCE verifier is missing. Start the connection again.")}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      }
+      const completed = await application.completeOAuth({
+        ledger: context.model.opusclipOAuthStates,
+        actorId: context.actorId,
+        workspaceId: context.workspaceId,
+        state,
+        code
+      });
+      context.model.connectedAccounts = Array.isArray(context.model.connectedAccounts) ? context.model.connectedAccounts : [];
+      const existingIndex = context.model.connectedAccounts.findIndex(account => account.platform === "opusclip"
+        && ownedByUser(account, context.actorId)
+        && String(account.workspaceId || "") === context.workspaceId);
+      if (existingIndex >= 0) {
+        completed.account.id = context.model.connectedAccounts[existingIndex].id || completed.account.id;
+        context.model.connectedAccounts[existingIndex] = completed.account;
+      } else {
+        context.model.connectedAccounts.push(completed.account);
+      }
+      context.model.integrations = context.model.integrations || {};
+      context.model.integrations.opusclip = "OpusClip MCP OAuth connected and current-user identity verified";
+      renewOAuthReturnSession(res, context.sharedModel, context.model, context.session.user, {
+        provider: "opusclip",
+        platform: "opusclip",
+        ownerUserId: context.actorId,
+        workspaceId: context.workspaceId,
+        state,
+        persistenceVerified: false
+      }, req, context.session);
+      if (Array.isArray(context.model.opusclipOAuthStates)) {
+        context.sharedModel.opusclipOAuthStates = cloneJson(context.model.opusclipOAuthStates);
+      }
+      await saveModelForUser(context.model, context.session.user);
+      if (!localWorkspacePersistence) await saveModel(context.sharedModel);
+      const persistenceProof = await confirmPersistedProviderAccount(
+        context.session.user,
+        "opusclip",
+        completed.account.providerAccountId,
+        context.sharedModel,
+        completed.account
+      );
+      if (!persistenceProof.ok && !persistenceProof.pending && !persistenceProof.skipped) {
+        return json(res, 503, {
+          ok: false,
+          code: "opusclip_persistence_unverified",
+          error: "OpusClip authorized, but secure account persistence could not be verified. Reconnect before using clipping tools."
+        });
+      }
+      return html(res, 200, oauthReturnBody("OpusClip", "Your OpusClip account is connected through MCP OAuth.", {
+        provider: "opusclip",
+        status: "connected",
+        title: "OpusClip connected"
+      }), "/app");
+    } catch (error) {
+      if (Array.isArray(context.model?.opusclipOAuthStates)) {
+        context.sharedModel.opusclipOAuthStates = cloneJson(context.model.opusclipOAuthStates);
+      }
+      await saveModel(context.sharedModel);
+      const failure = publicOpusClipFailure(error);
+      return html(res, failure.status, `<h1>OpusClip connection unavailable</h1><p>${escapeHtml(failure.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+  }
+
+  if (url.pathname === "/api/oauth/opusclip/status" && req.method === "GET") {
+    const context = await opusclipRequestContext(req);
+    if (!context.ok) return json(res, context.status, { ok: false, error: context.error });
+    let account = opusclipAccountForUser(context.model, context.session.user);
+    let refreshError = null;
+    if (account) {
+      try {
+        account = await usableOpusClipAccount(context.model, { refresh: true, user: context.session.user }) || account;
+      } catch (error) {
+        refreshError = error.message;
+        account = opusclipAccountForUser(context.model, context.session.user);
+      }
+    }
+    const connection = account ? providerAccountConnectionState(account) : null;
+    const connected = Boolean(connection?.connected);
+    return json(res, 200, {
+      ok: true,
+      connected,
+      connectionState: connected ? "connected" : refreshError || connection?.needsReconnect ? "needs-reconnect" : account ? "stored-but-incomplete" : "not-connected",
+      account: account ? publicAccount(account) : null,
+      refreshError,
+      redirectUri: opusclipRedirectUri()
+    });
+  }
+
+  if (url.pathname === "/api/opusclip/refresh" && req.method === "POST") {
+    const context = await opusclipRequestContext(req);
+    if (!context.ok) return json(res, context.status, { ok: false, error: context.error });
+    try {
+      const input = await bodyJson(req);
+      if (!input || typeof input !== "object" || Array.isArray(input)
+        || Object.keys(input).some(key => key !== "operationId")) {
+        return json(res, 400, { ok: false, code: "opusclip_input_invalid", error: "OpusClip refresh input is invalid." });
+      }
+      const account = opusclipAccountForUser(context.model, context.session.user);
+      if (!account) return json(res, 409, { ok: false, code: "opusclip_account_required", error: "Connect OpusClip before refreshing access." });
+      const refreshed = await refreshOpusClipAccount(context.model, account, context.session.user);
+      return json(res, 200, {
+        ok: true,
+        account: publicAccount(refreshed),
+        readiness: opusClipReadiness({ configuration: opusclipConfiguration, account: refreshed })
+      });
+    } catch (error) {
+      return opusclipJsonFailure(res, error);
+    }
+  }
+
+  if (url.pathname === "/api/opusclip/reconnect" && req.method === "POST") {
+    const context = await opusclipRequestContext(req);
+    if (!context.ok) return json(res, context.status, { ok: false, error: context.error });
+    return json(res, 200, { ok: true, connectRoute: "/api/oauth/opusclip/start" });
+  }
+
+  if (url.pathname === "/api/opusclip/disconnect" && req.method === "POST") {
+    const context = await opusclipRequestContext(req);
+    if (!context.ok) return json(res, context.status, { ok: false, error: context.error });
+    try {
+      const input = await bodyJson(req);
+      if (!input || typeof input !== "object" || Array.isArray(input)
+        || Object.keys(input).some(key => key !== "operationId")) {
+        return json(res, 400, { ok: false, code: "opusclip_input_invalid", error: "OpusClip disconnect input is invalid." });
+      }
+      const account = opusclipAccountForUser(context.model, context.session.user);
+      let remoteRevocation = { attempted: false, state: "remote_revocation_unavailable" };
+      if (account) {
+        ({ remoteRevocation } = await opusclipApplicationFor({ sharedModel: context.sharedModel }).disconnect(account));
+      }
+      context.model.connectedAccounts = (context.model.connectedAccounts || []).filter(item => item !== account);
+      context.model.integrations = context.model.integrations || {};
+      context.model.integrations.opusclip = "OpusClip disconnected; local credentials deleted";
+      await saveModelForUser(context.model, context.session.user);
+      await clearNormalizedProviderRowsForPlatform(context.session.user, "opusclip");
+      return json(res, 200, {
+        ok: true,
+        connected: false,
+        localCredentialsDeleted: true,
+        remoteRevocation
+      });
+    } catch (error) {
+      return opusclipJsonFailure(res, error);
+    }
+  }
+
+  if (url.pathname === "/api/opusclip/tools" && req.method === "GET") {
+    const context = await opusclipRequestContext(req);
+    if (!context.ok) return json(res, context.status, { ok: false, error: context.error });
+    try {
+      const account = await usableOpusClipAccount(context.model, { refresh: true, user: context.session.user });
+      if (!account) return json(res, 409, { ok: false, code: "opusclip_account_required", error: "Connect OpusClip before listing clipping tools." });
+      const accessToken = decryptedToken(account.credential);
+      const mcp = createOpusClipMcpClient({
+        accessToken,
+        fetchImpl: (...args) => fetch(...args),
+        endpoint: opusclipConfiguration.internal.endpoint
+      });
+      const tools = await mcp.listTools({ refresh: true });
+      return json(res, 200, {
+        ok: true,
+        tools: tools.map(tool => ({ name: tool.name, description: tool.description })),
+        capabilities: opusClipReadiness({ configuration: opusclipConfiguration, account: { ...account, profile: { ...(account.profile || {}), advertisedTools: tools } } }).supportedTools
+      });
+    } catch (error) {
+      return opusclipJsonFailure(res, error);
+    }
+  }
+
+  if (url.pathname === "/api/opusclip/jobs" && req.method === "POST") {
+    const context = await opusclipRequestContext(req);
+    if (!context.ok) return json(res, context.status, { ok: false, error: context.error });
+    try {
+      const input = await bodyJson(req);
+      if (!input || typeof input !== "object" || Array.isArray(input)
+        || Object.keys(input).some(key => !["action", "args", "operationId"].includes(key))) {
+        return json(res, 400, { ok: false, code: "opusclip_input_invalid", error: "OpusClip clipping input is invalid." });
+      }
+      const account = await usableOpusClipAccount(context.model, { refresh: true, user: context.session.user });
+      if (!account) return json(res, 409, { ok: false, code: "opusclip_account_required", error: "Connect OpusClip before using clipping tools." });
+      const result = await opusclipApplicationFor({ sharedModel: context.sharedModel }).invokeAccountAction(account, {
+        action: input.action,
+        args: input.args || {},
+        operationId: input.operationId
+      });
+      return json(res, 200, { ok: true, ...result });
+    } catch (error) {
+      return opusclipJsonFailure(res, error);
+    }
+  }
+
   if (url.pathname === "/api/heygen/readiness" && req.method === "GET") {
     const context = await heygenRequestContext(req);
     if (!context.ok) return json(res, context.status, { ok: false, error: context.error });
@@ -24234,6 +24816,28 @@ async function route(req, res) {
         actorId: session.user.id,
         workspaceId: workspaceIdForUser(session.user)
       }, persistence);
+      state = started.state;
+      authUrl = started.authorizationUrl;
+    } else if (provider === "opusclip") {
+      if (!session?.user) return json(res, 401, { ok: false, error: "Sign in before connecting OpusClip." });
+      if (!hasActiveAppAccess(session.user)) return json(res, 402, { ok: false, error: "An active Social Cues subscription is required before using OpusClip." });
+      if (!secureOpusClipOAuthReady()) return json(res, 409, { ok: false, error: opusclipSecurityWarning() });
+      if (!opusclipConfiguration.safeReadiness.readyToDiscover) {
+        return json(res, 409, {
+          ok: false,
+          error: "OpusClip OAuth remains unavailable until token encryption is configured.",
+          missingEnv: [...opusclipConfiguration.safeReadiness.missingEnv],
+          redirectUri: opusclipRedirectUri()
+        });
+      }
+      ensureUserWorkspace(model, session.user);
+      const started = await issueOpusClipOAuth({
+        model,
+        sharedModel: model,
+        session,
+        actorId: session.user.id,
+        workspaceId: workspaceIdForUser(session.user)
+      });
       state = started.state;
       authUrl = started.authorizationUrl;
     } else {

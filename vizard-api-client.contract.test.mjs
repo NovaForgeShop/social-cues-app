@@ -44,10 +44,10 @@ for (const safeguard of ["--submit", "--accept-minute-charge", "--model", "--vid
 assert.doesNotMatch(productionTaskSource, /(?:workspace|customer)[\s\S]{0,100}(?:\|\||\?\?)[\s\S]{0,100}VIZARD_API_KEY/iu, "customer/global credential fallback is forbidden");
 assert.doesNotMatch(productionTaskSource, /\b(?:worker_jobs|worker_runs|media_assets|workspace_models)\b/iu, "Phase 1 must not implement production persistence");
 assert.match(canarySource, /while\s*\([^)]*Date\.now\(\)\s*<\s*deadline/u, "canary polling must remain bounded");
-assert.match(envExample, /local internal testing and the explicitly authorized manual canary only/iu);
-assert.match(envExample, /workspace-owned encrypted credential/iu);
-assert.match(envExample, /no global production fallback is permitted/iu);
-assert.match(envExample, /^VIZARD_API_KEY=\s*$/mu);
+assert.match(envExample, /OpusClip Remote MCP OAuth/iu);
+assert.match(envExample, /^OPUSCLIP_MCP_URL=https:\/\/mcp\.opus\.pro\/mcp\s*$/mu);
+assert.doesNotMatch(envExample, /^VIZARD_API_KEY=/mu);
+assert.doesNotMatch(envExample, /^VIZARDAI_API_KEY=/mu);
 assert.equal(packageDefinition.scripts["test:vizard"], "node vizard-api-client.contract.test.mjs");
 assert.equal(packageDefinition.scripts["vizard:canary"], "node scripts/vizard-canary.mjs");
 assert.match(FUTURE_TENANCY_CONTRACT.credential, /exactly one workspace_id.*encrypted.*authenticated tenant authorization.*no global fallback/iu);
