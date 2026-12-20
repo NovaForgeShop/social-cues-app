@@ -223,7 +223,7 @@ export const PRICING_CONFIGURATION = deepFreeze({
     { id: "custom-implementation", name: "Custom Implementation", status: "configurable", price: null, description: "Scope implementation support for an approved operational requirement." }
   ],
   providers: [
-    { id: "vizard", name: "Vizard", status: "planned", availability: "unavailable", disclosure: "Vizard connection management is not a complete customer-facing Vizard workflow. Vizard submit, processing, ingestion, review, and publishing remain unavailable. Future use will require the customer's own Vizard account, and Vizard bills its own processing charges." }
+    { id: "opusclip", name: "OpusClip", status: "available", availability: "customer-owned-oauth", disclosure: "OpusClip clipping uses the customer's own OpusClip account through Remote MCP OAuth. Social Cues does not collect OpusClip API keys. Each customer spends their own OpusClip plan credits, and clipping availability depends on the tools that account advertises." }
   ],
   agencyDataPolicy: "Client data remains isolated by workspace and is never combined.",
   thirdPartyChargesDisclosure: "Social Cues subscription charges do not include fees from customer-owned providers. Each provider bills its own usage under the customer's agreement with that provider.",

@@ -205,7 +205,8 @@ async function sourceChecks() {
   check(!appSource.includes('/api/billing/portal'), "The application must not invoke the billing portal.");
   check(/id="createCheckout" disabled/.test(appSource), "The checkout control must begin disabled.");
   check(/id="manageSubscription" disabled/.test(appSource), "The billing portal control must begin disabled.");
-  check(appSource.includes("data-vizard-credential-form") && appSource.includes("/api/accounts/vizard/status"), "Existing Vizard connection controls must remain represented.");
+  check(appSource.includes("data-opusclip-connect") && appSource.includes("/api/opusclip/readiness"), "OpusClip OAuth connection controls must remain represented.");
+  check(!appSource.includes("data-vizard-credential-form"), "Retired Vizard API-key controls must not remain in the active Accounts UI.");
 
   deepEqual(seed.billing, {
     status: "Not configured",
@@ -359,9 +360,10 @@ globalThis.fetch = async (input, init = {}) => {
     deepEqual(firstApi.body.pricing.moves.purchasedMoves, { purchaseExecutionAvailable: false, purchaseStatus: "planned", expirationMonths: 12, requiresActiveSubscription: true }, "Purchased Move terms must remain planned and billing-held.");
     equal(firstApi.body.pricing.checkout.available, false, "Catalog checkout must be unavailable.");
     equal(firstApi.body.pricing.billingActivation.available, false, "Billing activation must be unavailable.");
-    const vizard = firstApi.body.pricing.providers.find(provider => provider.id === "vizard");
-    equal(vizard?.status, "planned", "Vizard must remain planned.");
-    equal(vizard?.availability, "unavailable", "Vizard must remain unavailable.");
+    const opusclip = firstApi.body.pricing.providers.find(provider => provider.id === "opusclip");
+    equal(opusclip?.status, "available", "OpusClip must remain available.");
+    equal(opusclip?.availability, "customer-owned-oauth", "OpusClip must remain customer-owned OAuth.");
+    equal(firstApi.body.pricing.providers.some(provider => provider.id === "vizard"), false, "Retired Vizard must not remain in the active catalog.");
 
     const responseKeys = collectObjectKeys(firstApi.body).map(key => key.toLowerCase());
     for (const forbiddenKey of ["stripepriceid", "paymentlink", "credentialreadiness", "environmentvalues", "margin", "costassumption", "costaccounting", "inputcostpermillionmicrousd", "outputcostpermillionmicrousd", "rateunit"]) {
