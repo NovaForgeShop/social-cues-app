@@ -5283,8 +5283,8 @@ function platformDepthCapabilities() {
       currentUse: "OAuth identity, account proof, dry-run/live approved posts, and engagement lane gating.",
       deeperUse: "Conversation search, trend monitoring, lists, Spaces discovery, DM workflows, stream rules, audience intelligence, reply risk detection, and campaign narrative tracking.",
       dataSignals: ["posts", "users", "metrics", "trends", "lists", "Spaces", "DMs", "filtered stream"],
-      requiredProducts: ["X API pay-per-use", "OAuth 2.0 User Context", "app-only bearer token", "credits"],
-      requiredEnv: ["X_CLIENT_ID", "X_CLIENT_SECRET", "X_BEARER_TOKEN"],
+      requiredProducts: ["X API pay-per-use", "OAuth 2.0 User Context", "credits"],
+      requiredEnv: ["X_CLIENT_ID", "X_CLIENT_SECRET"],
       routes: ["/api/oauth/x/status", "/api/x/account", "/api/x/me", "/api/x/post", "/api/x/engagement/readiness"],
       nextBuild: "Verify X app details and credits, bank account proof, then add read-only trend/search/list surfaces before any live mutation expansion."
     },
@@ -5418,7 +5418,7 @@ function platformDepthCapabilities() {
       dataSignals: ["channel", "clips", "videos", "live status", "schedule", "followers", "subscriptions", "game analytics", "stream moments"],
       requiredProducts: ["Twitch developer app", "Helix API", "approved scopes"],
       requiredEnv: ["TWITCH_CLIENT_ID", "TWITCH_CLIENT_SECRET"],
-      routes: ["/api/twitch/readiness", "/api/twitch/channel", "/api/twitch/clips", "/api/twitch/videos", "/api/twitch/stream", "/api/twitch/schedule", "/api/twitch/followers"],
+      routes: ["/api/twitch/readiness", "/api/twitch/channel", "/api/twitch/clips", "/api/twitch/videos", "/api/twitch/stream", "/api/twitch/schedule", "/api/twitch/followers", "/api/twitch/subscriptions", "/api/twitch/bits"],
       nextBuild: "Reconnect the signed-in broadcaster, bank channel/videos/live/schedule/follower checks, then turn clips and live events into campaign inputs."
     },
     {
@@ -6967,10 +6967,7 @@ function safeWorkspaceSnapshot(model, user = {}) {
   }
   safe.connectedAccounts = visibleConnectedAccounts(model)
     .filter(account => ownedByUser(account, user.id))
-    .map(account => {
-      const snapshot = publicAccount(account);
-      return snapshot;
-    });
+    .map(account => workspaceSnapshotAccount(account));
   // Device sessions are security records, not workspace content. They are loaded
   // from the owner-scoped device_sessions table for every authenticated request.
   safe.deviceSessions = [];
@@ -11270,9 +11267,185 @@ async function xApi(pathname, params = {}, accessToken = "", options = {}) {
   });
   const body = await readXJson(response);
   if (xTokenRejected(body, response)) {
-    throw new Error(xProviderMessage(body, response.status, response.ok ? "X returned an unusable response." : `X API ${response.status}`));
+    const error = new Error(xProviderMessage(body, response.status, response.ok ? "X returned an unusable response." : `X API ${response.status}`));
+    error.status = response.status;
+    throw error;
   }
   return body;
+}
+
+const X_TEXT_POST_COST_USD = 0.015;
+const X_URL_POST_COST_USD = 0.20;
+const X_SUMMONED_REPLY_COST_USD = 0.010;
+const X_OWNED_READ_COST_USD = 0.001;
+
+function envPositiveNumber(name, fallback) {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function xWorkspaceDailyPostLimit() {
+  return envPositiveNumber("X_WORKSPACE_DAILY_POST_LIMIT", 50);
+}
+
+function xWorkspaceDailyUrlPostLimit() {
+  return envPositiveNumber("X_WORKSPACE_DAILY_URL_POST_LIMIT", 10);
+}
+
+function xWorkspaceDailyCostLimitUsd() {
+  return envPositiveNumber("X_WORKSPACE_DAILY_COST_LIMIT_USD", 5);
+}
+
+function xWorkspaceDailyReadItemLimit() {
+  return envPositiveNumber("X_WORKSPACE_DAILY_READ_ITEM_LIMIT", 2000);
+}
+
+function xPostContainsUrl(text = "") {
+  const value = String(text || "");
+  return /https?:\/\/[^\s]+/i.test(value) || /\bwww\.[^\s]+/i.test(value);
+}
+
+function xPublishCostEstimate(text = "", { reply = false } = {}) {
+  const containsUrl = xPostContainsUrl(text);
+  const estimatedUsd = containsUrl ? X_URL_POST_COST_USD : (reply ? X_SUMMONED_REPLY_COST_USD : X_TEXT_POST_COST_USD);
+  return {
+    containsUrl,
+    estimatedUsd,
+    textOnlyUsd: X_TEXT_POST_COST_USD,
+    urlPostUsd: X_URL_POST_COST_USD,
+    summonedReplyUsd: X_SUMMONED_REPLY_COST_USD,
+    billingLabel: containsUrl ? "Post: Create (with URL)" : (reply ? "Post: Create (summoned)" : "Post: Create"),
+    note: containsUrl
+      ? "X Pay-Per-Use charges $0.20 for a post containing a URL versus $0.015 for a text-only post."
+      : (reply
+        ? "X Pay-Per-Use charges $0.010 for a summoned reply that does not contain a URL."
+        : "X Pay-Per-Use charges $0.015 for a text-only post.")
+  };
+}
+
+function utcDayStamp(now = Date.now()) {
+  return new Date(now).toISOString().slice(0, 10);
+}
+
+function xUsageState(account = {}, now = Date.now()) {
+  const day = utcDayStamp(now);
+  const current = account?.xUsage && typeof account.xUsage === "object" ? account.xUsage : {};
+  if (current.day !== day) {
+    return {
+      day,
+      posts: 0,
+      urlPosts: 0,
+      replies: 0,
+      readItems: 0,
+      estimatedCostUsd: 0,
+      lastMentionsSinceId: String(current.lastMentionsSinceId || ""),
+      lastTweetsSinceId: String(current.lastTweetsSinceId || "")
+    };
+  }
+  return {
+    day,
+    posts: Number(current.posts) || 0,
+    urlPosts: Number(current.urlPosts) || 0,
+    replies: Number(current.replies) || 0,
+    readItems: Number(current.readItems) || 0,
+    estimatedCostUsd: Number(current.estimatedCostUsd) || 0,
+    lastMentionsSinceId: String(current.lastMentionsSinceId || ""),
+    lastTweetsSinceId: String(current.lastTweetsSinceId || "")
+  };
+}
+
+function xWorkspaceGuardStatus(account = {}) {
+  const usage = xUsageState(account);
+  return {
+    day: usage.day,
+    posts: usage.posts,
+    urlPosts: usage.urlPosts,
+    replies: usage.replies,
+    readItems: usage.readItems,
+    estimatedCostUsd: Number(usage.estimatedCostUsd.toFixed(4)),
+    limits: {
+      dailyPosts: xWorkspaceDailyPostLimit(),
+      dailyUrlPosts: xWorkspaceDailyUrlPostLimit(),
+      dailyCostUsd: xWorkspaceDailyCostLimitUsd(),
+      dailyReadItems: xWorkspaceDailyReadItemLimit()
+    },
+    lastMentionsSinceId: usage.lastMentionsSinceId || null,
+    lastTweetsSinceId: usage.lastTweetsSinceId || null
+  };
+}
+
+function xPublishGuard(account, text, { reply = false } = {}) {
+  const cost = xPublishCostEstimate(text, { reply });
+  const usage = xUsageState(account);
+  if (usage.posts + usage.replies >= xWorkspaceDailyPostLimit()) {
+    return { ok: false, status: 429, error: "This workspace reached its daily X publish limit.", cost, usage: xWorkspaceGuardStatus(account) };
+  }
+  if (cost.containsUrl && usage.urlPosts >= xWorkspaceDailyUrlPostLimit()) {
+    return { ok: false, status: 429, error: "This workspace reached its daily X URL-post limit. URL posts cost $0.20 each under X Pay-Per-Use.", cost, usage: xWorkspaceGuardStatus(account) };
+  }
+  if (usage.estimatedCostUsd + cost.estimatedUsd > xWorkspaceDailyCostLimitUsd() + 1e-9) {
+    return { ok: false, status: 429, error: "This workspace reached its daily X Pay-Per-Use cost budget.", cost, usage: xWorkspaceGuardStatus(account) };
+  }
+  return { ok: true, cost, usage: xWorkspaceGuardStatus(account) };
+}
+
+function xReadGuard(account, estimatedItems = 0) {
+  const usage = xUsageState(account);
+  const nextItems = usage.readItems + Math.max(0, Number(estimatedItems) || 0);
+  if (usage.readItems >= xWorkspaceDailyReadItemLimit() || nextItems > xWorkspaceDailyReadItemLimit()) {
+    return { ok: false, status: 429, error: "This workspace reached its daily X read-item limit.", usage: xWorkspaceGuardStatus(account) };
+  }
+  return { ok: true, usage: xWorkspaceGuardStatus(account) };
+}
+
+function recordXPublishUsage(account, text, { reply = false } = {}) {
+  if (!account) return xUsageState(account);
+  const cost = xPublishCostEstimate(text, { reply });
+  const usage = xUsageState(account);
+  if (reply) usage.replies += 1;
+  else usage.posts += 1;
+  if (cost.containsUrl) usage.urlPosts += 1;
+  usage.estimatedCostUsd = Number((usage.estimatedCostUsd + cost.estimatedUsd).toFixed(4));
+  account.xUsage = usage;
+  return usage;
+}
+
+function recordXReadUsage(account, { mentionCount = 0, postCount = 0, mentionsSinceId = "", tweetsSinceId = "" } = {}) {
+  if (!account) return xUsageState(account);
+  const usage = xUsageState(account);
+  const items = Math.max(0, Number(mentionCount) || 0) + Math.max(0, Number(postCount) || 0);
+  usage.readItems += items;
+  usage.estimatedCostUsd = Number((usage.estimatedCostUsd + items * X_OWNED_READ_COST_USD).toFixed(4));
+  if (mentionsSinceId) usage.lastMentionsSinceId = String(mentionsSinceId);
+  if (tweetsSinceId) usage.lastTweetsSinceId = String(tweetsSinceId);
+  account.xUsage = usage;
+  return usage;
+}
+
+function newestXStatusId(items = [], fallback = "") {
+  const ids = (Array.isArray(items) ? items : []).map(item => String(item?.id || "")).filter(Boolean);
+  if (!ids.length) return String(fallback || "");
+  return ids.reduce((latest, id) => {
+    try {
+      return BigInt(id) > BigInt(latest || "0") ? id : latest;
+    } catch {
+      return id > latest ? id : latest;
+    }
+  }, String(fallback || ids[0]));
+}
+
+function xTimelineParams(url, account, kind = "mentions") {
+  const usage = xUsageState(account);
+  const requestedSinceId = String(url?.searchParams?.get("since_id") || url?.searchParams?.get("sinceId") || "").trim();
+  const storedSinceId = kind === "tweets" ? usage.lastTweetsSinceId : usage.lastMentionsSinceId;
+  const sinceId = requestedSinceId || storedSinceId;
+  return {
+    max_results: String(Math.max(5, Math.min(Number(url?.searchParams?.get("limit") || 20), 100))),
+    "tweet.fields": "id,text,author_id,conversation_id,created_at,public_metrics,referenced_tweets,entities",
+    expansions: "author_id",
+    "user.fields": "id,name,username,profile_image_url,verified",
+    ...(sinceId ? { since_id: sinceId } : {})
+  };
 }
 
 function tiktokJsonObject(value) {
@@ -11921,10 +12094,87 @@ async function patreonApi(pathname, params = {}, accessToken = "", options = {})
   return body;
 }
 
-function validPatreonWebhookSignature(rawBody = "", presented = "") {
-  if (!patreonWebhookSecret || !presented) return false;
-  const expected = crypto.createHmac("md5", patreonWebhookSecret).update(String(rawBody)).digest("hex");
+function patreonNullableText(value) {
+  if (value == null) return "";
+  return String(value);
+}
+
+function normalizePatreonMember(member = {}, included = []) {
+  const source = member && typeof member === "object" ? member : {};
+  const attributes = source.attributes && typeof source.attributes === "object" ? source.attributes : {};
+  const includedRows = Array.isArray(included) ? included : [];
+  const userId = String(source.relationships?.user?.data?.id || "");
+  const user = includedRows.find(item => item && item.type === "user" && String(item.id || "") === userId) || null;
+  const userAttributes = user?.attributes && typeof user.attributes === "object" ? user.attributes : {};
+  const fullName = attributes.full_name ?? userAttributes.full_name ?? null;
+  const imageUrl = attributes.image_url ?? userAttributes.image_url ?? attributes.thumb_url ?? userAttributes.thumb_url ?? null;
+  const vanity = attributes.vanity ?? userAttributes.vanity ?? null;
+  return {
+    ...source,
+    attributes: {
+      ...attributes,
+      full_name: fullName,
+      image_url: imageUrl,
+      vanity
+    },
+    displayName: patreonNullableText(fullName).trim() || patreonNullableText(vanity).trim() || "Hidden patron",
+    avatarUrl: patreonNullableText(imageUrl),
+    identityHidden: fullName == null && imageUrl == null && vanity == null
+  };
+}
+
+function patreonAccountWebhookSecret(account = null) {
+  if (!account?.webhookSecret) return "";
+  return decryptedToken(account.webhookSecret) || (typeof account.webhookSecret === "string" ? account.webhookSecret : "");
+}
+
+function validPatreonWebhookSignature(rawBody = "", presented = "", secret = patreonWebhookSecret) {
+  if (!secret || !presented) return false;
+  const expected = crypto.createHmac("md5", secret).update(String(rawBody)).digest("hex");
   return timingSafeEqualText(String(presented).toLowerCase(), expected.toLowerCase());
+}
+
+function patreonCampaignIdFromPayload(payload = {}) {
+  return patreonWebhookEvent(payload).campaignId;
+}
+
+async function patreonWebhookSecretsForCampaign(campaignId = "") {
+  const secrets = [];
+  const seen = new Set();
+  const remember = secret => {
+    const value = String(secret || "").trim();
+    if (!value || seen.has(value)) return;
+    seen.add(value);
+    secrets.push(value);
+  };
+  const sharedModel = await getModel();
+  for (const account of sharedModel.connectedAccounts || []) {
+    if (account?.platform !== "patreon") continue;
+    if (campaignId && String(account.providerAccountId || "") !== String(campaignId)) continue;
+    remember(patreonAccountWebhookSecret(account));
+  }
+  if (campaignId && supabaseEnabled) {
+    const rows = await optionalSupabaseRequest(`/connected_accounts?platform=eq.patreon&provider_account_id=eq.${encodeURIComponent(campaignId)}&select=id,workspace_id,user_id,provider_account_id&limit=50`);
+    for (const row of Array.isArray(rows) ? rows : []) {
+      const workspaceId = String(row.workspace_id || "");
+      if (!workspaceId) continue;
+      const models = await optionalSupabaseRequest(`/workspace_models?workspace_id=eq.${encodeURIComponent(workspaceId)}&select=workspace_id,model&limit=1`);
+      const workspaceModel = Array.isArray(models) ? models[0]?.model : null;
+      for (const account of workspaceModel?.connectedAccounts || []) {
+        if (account?.platform !== "patreon") continue;
+        if (String(account.providerAccountId || "") !== String(campaignId)) continue;
+        remember(patreonAccountWebhookSecret(account));
+      }
+    }
+  }
+  remember(patreonWebhookSecret);
+  return secrets;
+}
+
+async function verifyPatreonWebhookSignature(rawBody = "", presented = "", payload = {}) {
+  const campaignId = patreonCampaignIdFromPayload(payload) || patreonWebhookEvent(payload).campaignId;
+  const secrets = await patreonWebhookSecretsForCampaign(campaignId);
+  return secrets.some(secret => validPatreonWebhookSignature(rawBody, presented, secret));
 }
 
 function patreonWebhookEvent(payload = {}, trigger = "") {
@@ -12208,9 +12458,63 @@ async function twitchApi(pathname, params = {}, accessToken = "", options = {}) 
   });
   const body = await readTwitchJson(response);
   if (twitchResponseRejected(body, response)) {
-    throw new Error(twitchProviderMessage(body, response.status, body ? `Twitch API ${response.status}` : "Twitch API returned an unusable response."));
+    const error = new Error(twitchProviderMessage(body, response.status, body ? `Twitch API ${response.status}` : "Twitch API returned an unusable response."));
+    error.status = response.status;
+    error.providerMessage = error.message;
+    throw error;
   }
   return body;
+}
+
+const TWITCH_AFFILIATE_REQUIRED_MESSAGE = "Channel is not a Twitch Affiliate/Partner";
+
+function twitchBroadcasterIsAffiliateOrPartner(broadcaster = {}) {
+  const type = String(broadcaster?.broadcaster_type || broadcaster?.broadcasterType || "").trim().toLowerCase();
+  return type === "affiliate" || type === "partner";
+}
+
+function isTwitchAffiliateRequiredError(error) {
+  const status = Number(error?.status || 0);
+  const message = String(error?.message || error?.providerMessage || "");
+  return (status === 400 || status === 403) && /not a partner or affiliate|not an affiliate|affiliate\/partner|partner or affiliate/i.test(message);
+}
+
+function twitchAffiliateRequiredStatus(account, extra = {}) {
+  return {
+    ok: true,
+    available: false,
+    provider: "twitch",
+    status: "not-affiliate",
+    error: null,
+    message: TWITCH_AFFILIATE_REQUIRED_MESSAGE,
+    account: account ? publicAccount(account) : null,
+    ...extra
+  };
+}
+
+async function twitchAffiliateOnlyRead(account, accessToken, pathname, params = {}) {
+  const broadcasterId = account?.providerAccountId || account?.profile?.id || "";
+  let broadcaster = account?.profile && typeof account.profile === "object" ? account.profile : null;
+  if (broadcasterId && (!broadcaster || broadcaster.broadcaster_type == null)) {
+    try {
+      const users = await twitchApi("/users", { id: broadcasterId }, accessToken);
+      broadcaster = users.data?.[0] || broadcaster;
+    } catch {
+      broadcaster = broadcaster || null;
+    }
+  }
+  if (broadcaster && Object.prototype.hasOwnProperty.call(broadcaster, "broadcaster_type") && !twitchBroadcasterIsAffiliateOrPartner(broadcaster)) {
+    return twitchAffiliateRequiredStatus(account, { data: [], total: 0, broadcasterType: broadcaster.broadcaster_type || "" });
+  }
+  try {
+    const body = await twitchApi(pathname, params, accessToken);
+    return { ok: true, available: true, provider: "twitch", status: "available", account: publicAccount(account), body, data: body.data || [], total: body.total ?? null };
+  } catch (error) {
+    if (isTwitchAffiliateRequiredError(error)) {
+      return twitchAffiliateRequiredStatus(account, { data: [], total: 0 });
+    }
+    throw error;
+  }
 }
 
 function discordJsonValue(value) {
@@ -13234,9 +13538,66 @@ async function googleApi(baseUrl, pathname, params = {}, accessToken = "", optio
     error.status = response.status;
     const nested = googleJsonObject(body?.error);
     error.providerCode = nested?.status || nested?.code || "";
+    error.reason = googleErrorReason(body);
+    error.quotaExceeded = isYouTubeQuotaError(error, body, response.status);
     throw error;
   }
   return body;
+}
+
+function googleErrorReason(body = {}) {
+  const nested = googleJsonObject(body?.error);
+  const errors = Array.isArray(nested?.errors) ? nested.errors : (Array.isArray(body?.errors) ? body.errors : []);
+  const first = errors.find(item => googleJsonObject(item)) || {};
+  return String(first.reason || nested?.status || body?.reason || "").trim();
+}
+
+function isYouTubeQuotaError(error = {}, body = null, status = 0) {
+  const httpStatus = Number(status || error?.status || 0);
+  const reason = String(error?.reason || googleErrorReason(body || {}) || "");
+  const message = String(error?.message || googleProviderMessage(body, httpStatus, "") || "");
+  if (httpStatus !== 403 && httpStatus !== 429) return false;
+  return /quotaExceeded|dailyLimitExceeded|rateLimitExceeded|userRateLimitExceeded/i.test(`${reason} ${message}`);
+}
+
+function youtubeQuotaResponse(error = {}) {
+  return {
+    ok: false,
+    provider: "youtube",
+    quotaExceeded: true,
+    status: "quota-exceeded",
+    reason: error.reason || "quotaExceeded",
+    error: "YouTube API quota is exhausted. The connected Google token is still valid; retry after the quota resets.",
+    needsReconnect: false
+  };
+}
+
+async function youtubeRouteCall(res, work) {
+  try {
+    return { ok: true, value: await work() };
+  } catch (error) {
+    youtubeApiErrorResponse(res, error);
+    return { ok: false, error };
+  }
+}
+
+function youtubeApiErrorResponse(res, error, fallbackStatus = 502) {
+  if (isYouTubeQuotaError(error)) return json(res, 429, youtubeQuotaResponse(error));
+  if (Number(error?.status) === 401) {
+    return json(res, 401, {
+      ok: false,
+      provider: "youtube",
+      error: error.message || "YouTube rejected the Google access token.",
+      needsReconnect: true,
+      connectRoute: "/api/oauth/youtube/start"
+    });
+  }
+  return json(res, Number(error?.status) >= 400 ? Number(error.status) : fallbackStatus, {
+    ok: false,
+    provider: "youtube",
+    error: error?.message || "YouTube API request failed.",
+    needsReconnect: false
+  });
 }
 
 async function youtubeData(pathname, params = {}, accessToken = "", options = {}) {
@@ -14551,7 +14912,66 @@ function clearProviderTokenErrors(account = null) {
   return account;
 }
 
+const xRefreshInFlight = new Map();
+
+function xRefreshLockKey(account = {}, user = null) {
+  const owner = String(user?.id || account.ownerUserId || "local");
+  const accountId = String(account.providerAccountId || account.id || "x");
+  return `${owner}:${accountId}`;
+}
+
+function applyXAccountCredentials(target, source) {
+  if (!target || !source) return target;
+  target.credential = source.credential;
+  target.credentialUpdatedAt = source.credentialUpdatedAt;
+  target.refreshCredential = source.refreshCredential;
+  target.tokenType = source.tokenType;
+  target.tokenExpiresAt = source.tokenExpiresAt;
+  target.scopes = source.scopes;
+  target.status = source.status;
+  target.connectedAt = source.connectedAt;
+  target.connectionEvidence = source.connectionEvidence;
+  if (source.needsReconnect) target.needsReconnect = source.needsReconnect;
+  else delete target.needsReconnect;
+  if (source.lastTokenError) target.lastTokenError = source.lastTokenError;
+  else delete target.lastTokenError;
+  if (source.refreshError) target.refreshError = source.refreshError;
+  else delete target.refreshError;
+  if (source.tokenValid === false) target.tokenValid = false;
+  else delete target.tokenValid;
+  return target;
+}
+
 async function refreshXAccount(model, account, user = null) {
+  if (!account) throw new Error("No X account is stored.");
+  const lockKey = xRefreshLockKey(account, user);
+  const inflight = xRefreshInFlight.get(lockKey);
+  if (inflight) {
+    const refreshed = await inflight;
+    applyXAccountCredentials(account, refreshed);
+    return account;
+  }
+  let resolvePending;
+  let rejectPending;
+  const pending = new Promise((resolve, reject) => {
+    resolvePending = resolve;
+    rejectPending = reject;
+  });
+  pending.catch(() => {});
+  xRefreshInFlight.set(lockKey, pending);
+  try {
+    const refreshed = await refreshXAccountUnlocked(model, account, user);
+    resolvePending(refreshed);
+    return refreshed;
+  } catch (error) {
+    rejectPending(error);
+    throw error;
+  } finally {
+    if (xRefreshInFlight.get(lockKey) === pending) xRefreshInFlight.delete(lockKey);
+  }
+}
+
+async function refreshXAccountUnlocked(model, account, user = null) {
   if (!account) throw new Error("No X account is stored.");
   const refreshToken = refreshTokenForXAccount(account);
   if (!refreshToken) throw new Error("X refresh token is missing. Reconnect X OAuth.");
@@ -16276,6 +16696,7 @@ async function requireXAccountForRead(req, res, purpose = "read X data", require
     });
     return null;
   }
+  account = usableProviderAccount(model, "x", { user: session?.user || null }) || account;
   return { sharedModel, model, session, account, accessToken: tokenForXAccount(account) };
 }
 
@@ -16633,7 +17054,9 @@ function publicMetaAccount(account) {
 const sensitivePublicAccountKeys = new Set([
   "credential", "refreshcredential", "token", "accesstoken", "refreshtoken", "oauthcode",
   "encryptedtoken", "encryptedcredential", "encryptedrefreshtoken", "clientsecret", "appsecret", "codeverifier",
-  "password", "sessiontoken", "sessiontokenhash", "authorization", "cookie"
+  "password", "sessiontoken", "sessiontokenhash", "authorization", "cookie",
+  "webhooksecret", "encryptedwebhooksecret", "patreonwebhooksecret",
+  "xusage"
 ]);
 
 function scrubPublicAccountValue(value) {
@@ -16642,6 +17065,13 @@ function scrubPublicAccountValue(value) {
   return Object.fromEntries(Object.entries(value)
     .filter(([key]) => !sensitivePublicAccountKeys.has(String(key).replace(/[_-]/g, "").toLowerCase()))
     .map(([key, nested]) => [key, scrubPublicAccountValue(nested)]));
+}
+
+function workspaceSnapshotAccount(account) {
+  const snapshot = publicAccount(account);
+  if (account?.webhookSecret) snapshot.webhookSecret = account.webhookSecret;
+  if (account?.xUsage && typeof account.xUsage === "object") snapshot.xUsage = account.xUsage;
+  return snapshot;
 }
 
 function publicAccount(account) {
@@ -17541,9 +17971,12 @@ function publicMetaHealth(health) {
 
 function mergeServerOnlyAccountFields(incoming, existing) {
   const merged = { ...incoming };
-  for (const key of ["credential", "refreshCredential", "token", "accessToken", "refreshToken", "oauthCode", "tokenType", "tokenExpiresAt"]) {
+  for (const key of ["credential", "refreshCredential", "token", "accessToken", "refreshToken", "oauthCode", "tokenType", "tokenExpiresAt", "webhookSecret"]) {
     if (existing?.[key] && !merged[key]) merged[key] = existing[key];
   }
+  // X Pay-Per-Use counters are server-owned. A browser save must never zero or rewrite them.
+  if (existing?.xUsage && typeof existing.xUsage === "object") merged.xUsage = existing.xUsage;
+  else delete merged.xUsage;
   if (existing?.providerAccountId && !merged.providerAccountId) merged.providerAccountId = existing.providerAccountId;
   if (existing?.oauthProvider && !merged.oauthProvider) merged.oauthProvider = existing.oauthProvider;
   if (existing?.scopes?.length && (!Array.isArray(merged.scopes) || !merged.scopes.length)) merged.scopes = existing.scopes;
@@ -21998,7 +22431,11 @@ async function uploadYouTubeHostedVideo(account, input = {}) {
   if (!sessionResponse.ok) {
     const sessionBody = await sessionResponse.json().catch(() => ({}));
     await media.body.cancel().catch(() => {});
-    throw new Error(sessionBody.error?.message || `YouTube resumable session ${sessionResponse.status}`);
+    const error = new Error(sessionBody.error?.message || `YouTube resumable session ${sessionResponse.status}`);
+    error.status = sessionResponse.status;
+    error.reason = googleErrorReason(sessionBody);
+    error.quotaExceeded = isYouTubeQuotaError(error, sessionBody, sessionResponse.status);
+    throw error;
   }
   const uploadUrl = sessionResponse.headers.get("location");
   if (!uploadUrl) {
@@ -22014,12 +22451,19 @@ async function uploadYouTubeHostedVideo(account, input = {}) {
     duplex: "half"
   });
   const body = await uploadResponse.json().catch(() => ({}));
-  if (!uploadResponse.ok || body.error) throw new Error(body.error?.message || body.error || `YouTube upload ${uploadResponse.status}`);
+  if (!uploadResponse.ok || body.error) {
+    const error = new Error(body.error?.message || body.error || `YouTube upload ${uploadResponse.status}`);
+    error.status = uploadResponse.status;
+    error.reason = googleErrorReason(body);
+    error.quotaExceeded = isYouTubeQuotaError(error, body, uploadResponse.status);
+    throw error;
+  }
   return { response: body, metadata, contentLength: contentLength ? Number(contentLength) : null };
 }
 
 function retryablePublishFailure(result = {}) {
   if (result.ok) return false;
+  if (result.quotaExceeded) return false;
   const text = String(result.error || "");
   return Boolean(
     result.retryable
@@ -22157,6 +22601,7 @@ async function attemptQueuedVariantPublish(model, item, options = {}) {
       let account = null;
       try {
         account = await usableXAccount(model, { refresh: true, user: options.user || null });
+        account = usableProviderAccount(model, "x", { user: options.user || null }) || account;
       } catch (error) {
         return publishBlocked("x", item, `Reconnect X OAuth before Social Cues can publish to X. ${error.message}`, { connectRoute: "/api/oauth/x/start?mode=write" });
       }
@@ -22164,11 +22609,16 @@ async function attemptQueuedVariantPublish(model, item, options = {}) {
       if (live && !hasAllScopes(account, ["tweet.write", "users.read"])) return publishBlocked("x", item, "Reconnect X with write permissions before live posting.", { connectRoute: "/api/oauth/x/start?mode=write", requiredScopes: ["tweet.write", "users.read", "offline.access"], grantedScopes: account.scopes || [] });
       if (!textValue) return publishBlocked("x", item, "X post text is empty.");
       const tweetText = textValue.replace(/\s+/g, " ").slice(0, 280);
-      if (!live) return { ok: true, provider: "x", dryRun: true, account: publicAccount(account), wouldPost: { text: tweetText }, ...base };
+      const cost = xPublishCostEstimate(tweetText);
+      if (!live) return { ok: true, provider: "x", dryRun: true, account: publicAccount(account), wouldPost: { text: tweetText }, cost, usage: xWorkspaceGuardStatus(account), ...base };
+      const guard = xPublishGuard(account, tweetText);
+      if (!guard.ok) return publishBlocked("x", item, guard.error, { status: guard.status, cost: guard.cost, usage: guard.usage });
       const response = await xApi("/tweets", { text: tweetText }, tokenForXAccount(account), { method: "POST" });
       const providerPostId = String(response?.data?.id || "");
       if (!providerPostId) return publishBlocked("x", item, "X did not return a post id.");
-      return { ok: true, provider: "x", dryRun: false, response, providerPostId, ...base };
+      recordXPublishUsage(account, tweetText);
+      if (options.user) await saveModelForUser(model, options.user);
+      return { ok: true, provider: "x", dryRun: false, response, providerPostId, cost, usage: xWorkspaceGuardStatus(account), ...base };
     }
 
     if (item.variant.platform === "discord") {
@@ -22340,6 +22790,14 @@ async function attemptQueuedVariantPublish(model, item, options = {}) {
     if (item.variant.platform === "x" && /X API 402/i.test(error.message || "")) {
       return publishBlocked("x", item, "X returned 402 Payment Required. OAuth is connected, but the X developer project/API plan is not allowing this write request yet.", {
         nextAction: "Check the X developer portal plan, app access level, project billing, and post-write quota before retrying live X publishing."
+      });
+    }
+    if (item.variant.platform === "youtube" && isYouTubeQuotaError(error)) {
+      return publishBlocked("youtube", item, youtubeQuotaResponse(error).error, {
+        status: 429,
+        quotaExceeded: true,
+        needsReconnect: false,
+        reason: error.reason || "quotaExceeded"
       });
     }
     return publishBlocked(item.variant.platform, item, error.message || "Provider publish attempt failed.");
@@ -30390,12 +30848,13 @@ async function route(req, res) {
         "page[count]": pageCount,
         ...(cursor ? { "page[cursor]": cursor } : {})
       }, accessToken);
+      const included = Array.isArray(members.included) ? members.included : [];
       return json(res, 200, {
         ok: true,
         provider: "patreon",
         account: publicAccount(account),
-        members: members.data || [],
-        included: members.included || [],
+        members: (Array.isArray(members.data) ? members.data : []).map(member => normalizePatreonMember(member, included)),
+        included,
         pagination: members.meta?.pagination || null,
         privacy: "Member email and mailing address were not requested.",
         observedAt: new Date().toISOString()
@@ -30430,18 +30889,49 @@ async function route(req, res) {
     const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
     const account = session?.user ? selectedProviderAccount(model, "patreon", session.user) : null;
     const scopeGranted = Boolean(account && hasAnyScope(account, ["w:campaigns.webhook"]));
+    const accountSecretConfigured = Boolean(patreonAccountWebhookSecret(account));
+    const signatureConfigured = Boolean(accountSecretConfigured || patreonWebhookSecret);
     return json(res, 200, {
       ok: true,
       provider: "patreon",
-      ready: Boolean(account && scopeGranted && patreonWebhookSecret),
+      ready: Boolean(account && scopeGranted && signatureConfigured),
       account: account ? publicAccount(account) : null,
       endpoint: `${patreonPublicAppUrl}/api/patreon/webhook`,
       signatureHeader: "X-Patreon-Signature",
-      signatureConfigured: Boolean(patreonWebhookSecret),
+      signatureConfigured,
+      accountSecretConfigured,
+      fallbackSecretConfigured: Boolean(patreonWebhookSecret),
+      secretStoreRoute: "/api/patreon/webhook/secret",
       scopeGranted,
       requiredScope: "w:campaigns.webhook",
       supportedTriggers: ["members:create", "members:update", "members:delete", "members:pledge:create", "members:pledge:update", "members:pledge:delete", "posts:publish", "posts:update", "posts:delete"],
-      nextAction: !account ? "Connect Patreon first." : !scopeGranted ? "Reconnect Patreon with w:campaigns.webhook." : !patreonWebhookSecret ? "Create the Patreon webhook, then store its returned secret as PATREON_WEBHOOK_SECRET." : "Webhook signature verification is ready."
+      nextAction: !account ? "Connect Patreon first." : !scopeGranted ? "Reconnect Patreon with w:campaigns.webhook." : !signatureConfigured ? "Create the Patreon webhook, then store its returned secret on this campaign or as PATREON_WEBHOOK_SECRET." : "Webhook signature verification is ready."
+    });
+  }
+
+  if (url.pathname === "/api/patreon/webhook/secret" && req.method === "POST") {
+    const input = await bodyJson(req);
+    const sharedModel = await getModel();
+    const session = await hostedWriteRequiresSession(req, sharedModel);
+    if (!session) return json(res, 401, { ok: false, error: "Sign in before storing a Patreon webhook secret." });
+    const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    const account = selectedProviderAccount(model, "patreon", session.user);
+    if (!account || !isRealConnectedAccount(account)) {
+      return json(res, 409, { ok: false, error: "Connect Patreon before storing a campaign webhook secret.", connectRoute: "/api/oauth/patreon/start" });
+    }
+    const secret = String(input.secret || input.webhookSecret || "").trim();
+    if (!secret) return json(res, 400, { ok: false, error: "A Patreon webhook secret is required." });
+    const stored = encryptedToken(secret);
+    if (!stored) return json(res, 500, { ok: false, error: "Patreon webhook secret could not be stored." });
+    account.webhookSecret = stored;
+    account.webhookSecretUpdatedAt = new Date().toISOString();
+    await saveModelForUser(model, session.user);
+    return json(res, 200, {
+      ok: true,
+      provider: "patreon",
+      account: publicAccount(account),
+      signatureConfigured: true,
+      accountSecretConfigured: true
     });
   }
 
@@ -30449,13 +30939,13 @@ async function route(req, res) {
     const raw = await bodyText(req);
     const signature = String(req.headers["x-patreon-signature"] || "");
     const trigger = String(req.headers["x-patreon-event"] || "");
-    if (!validPatreonWebhookSignature(raw, signature)) return json(res, 401, { ok: false, error: "Invalid Patreon webhook signature." });
     let payload = {};
     try {
       payload = raw ? JSON.parse(raw) : {};
     } catch {
       return json(res, 400, { ok: false, error: "Invalid Patreon webhook payload." });
     }
+    if (!await verifyPatreonWebhookSignature(raw, signature, payload)) return json(res, 401, { ok: false, error: "Invalid Patreon webhook signature." });
     const event = patreonWebhookEvent(payload, trigger);
     let claim;
     try {
@@ -30998,6 +31488,59 @@ async function route(req, res) {
       requiredScopes: ["moderator:read:followers"],
       use: "Follower reads become community-growth proof when Twitch grants the needed broadcaster/moderator scope."
     });
+  }
+
+  if (url.pathname === "/api/twitch/subscriptions" && req.method === "GET") {
+    const context = await requireTwitchAccountForRead(req, res, "read Twitch subscriber signal", ["channel:read:subscriptions"]);
+    if (!context) return;
+    const { account, accessToken } = context;
+    const broadcasterId = account.providerAccountId || account.profile?.id;
+    if (!broadcasterId) return json(res, 409, { ok: false, error: "A connected Twitch broadcaster id is required before reading subscriptions." });
+    if (!hasAnyScope(account, ["channel:read:subscriptions"])) {
+      return json(res, 409, { ok: false, error: "Reconnect Twitch with channel:read:subscriptions before reading subscriber signal.", requiredScopes: ["channel:read:subscriptions"], grantedScopes: account.scopes || [] });
+    }
+    // Affiliate/Partner-only Helix reads degrade below instead of throwing.
+    try {
+      const result = await twitchAffiliateOnlyRead(account, accessToken, "/subscriptions", { broadcaster_id: broadcasterId, first: url.searchParams.get("first") || "20" });
+      return json(res, 200, {
+        ...result,
+        subscriptions: result.data || [],
+        use: "Subscriber reads are Affiliate/Partner-only. Non-affiliate channels return a non-fatal status instead of an error."
+      });
+    } catch (error) {
+      return json(res, 502, { ok: false, provider: "twitch", error: error.message, account: publicAccount(account) });
+    }
+  }
+
+  if (url.pathname === "/api/twitch/bits" && req.method === "GET") {
+    const context = await requireTwitchAccountForRead(req, res, "read Twitch bits signal");
+    if (!context) return;
+    const { account, accessToken } = context;
+    const broadcasterId = account.providerAccountId || account.profile?.id;
+    if (!broadcasterId) return json(res, 409, { ok: false, error: "A connected Twitch broadcaster id is required before reading bits." });
+    if (!hasAnyScope(account, ["bits:read"])) {
+      return json(res, 200, {
+        ok: true,
+        available: false,
+        provider: "twitch",
+        status: "needs-scope",
+        message: "Reconnect Twitch with bits:read before Social Cues can read the bits leaderboard.",
+        requiredScopes: ["bits:read"],
+        grantedScopes: account.scopes || [],
+        account: publicAccount(account),
+        leaderboard: []
+      });
+    }
+    try {
+      const result = await twitchAffiliateOnlyRead(account, accessToken, "/bits/leaderboard", { count: url.searchParams.get("count") || "10" });
+      return json(res, 200, {
+        ...result,
+        leaderboard: result.data || [],
+        use: "Bits leaderboard reads are Affiliate/Partner-only. Non-affiliate channels return a non-fatal status instead of an error."
+      });
+    } catch (error) {
+      return json(res, 502, { ok: false, provider: "twitch", error: error.message, account: publicAccount(account) });
+    }
   }
 
   if (url.pathname === "/api/canva/readiness" && req.method === "GET") {
@@ -32116,11 +32659,13 @@ async function route(req, res) {
         requiredScopes: ["youtube.readonly"]
       });
     }
-    const channel = await youtubeData("/channels", {
+    const channelCall = await youtubeRouteCall(res, () => youtubeData("/channels", {
       part: "id,snippet,statistics,contentDetails,status",
       mine: "true",
       fields: "items(id,snippet(title,customUrl,description,thumbnails),statistics,contentDetails,status/privacyStatus)"
-    }, tokenForYouTubeAccount(account));
+    }, tokenForYouTubeAccount(account)));
+    if (!channelCall.ok) return;
+    const channel = channelCall.value;
     return json(res, 200, { ok: true, live: true, observedAt: new Date().toISOString(), source: "YouTube Data API channels.list", provider: "youtube", account: publicAccount(account), channel: channel.items?.[0] || null });
   }
 
@@ -32145,14 +32690,16 @@ async function route(req, res) {
     }
     const endDate = url.searchParams.get("endDate") || new Date().toISOString().slice(0, 10);
     const startDate = url.searchParams.get("startDate") || new Date(Date.now() - 28 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-    const report = await youtubeAnalytics("/reports", {
+    const reportCall = await youtubeRouteCall(res, () => youtubeAnalytics("/reports", {
       ids: "channel==MINE",
       startDate,
       endDate,
       metrics: url.searchParams.get("metrics") || "views,estimatedMinutesWatched,averageViewDuration,likes,comments,shares,subscribersGained",
       dimensions: url.searchParams.get("dimensions") || "day",
       sort: url.searchParams.get("sort") || "day"
-    }, tokenForYouTubeAccount(account));
+    }, tokenForYouTubeAccount(account)));
+    if (!reportCall.ok) return;
+    const report = reportCall.value;
     return json(res, 200, { ok: true, live: true, observedAt: new Date().toISOString(), source: "YouTube Analytics API reports.query", provider: "youtube", account: publicAccount(account), report });
   }
 
@@ -32160,7 +32707,7 @@ async function route(req, res) {
     const ctx = await requireYouTubeAccountForRead(req, res, "read YouTube search intelligence", ["youtube.readonly"]);
     if (!ctx) return;
     const query = String(url.searchParams.get("q") || url.searchParams.get("query") || "Social Cues").slice(0, 120);
-    const result = await youtubeData("/search", {
+    const searchCall = await youtubeRouteCall(res, () => youtubeData("/search", {
       part: "snippet",
       q: query,
       type: url.searchParams.get("type") || "video,channel,playlist",
@@ -32168,7 +32715,9 @@ async function route(req, res) {
       order: url.searchParams.get("order") || "relevance",
       safeSearch: "moderate",
       fields: "items(id,snippet)"
-    }, ctx.accessToken);
+    }, ctx.accessToken));
+    if (!searchCall.ok) return;
+    const result = searchCall.value;
     return json(res, 200, {
       ok: true,
       live: true,
@@ -32185,12 +32734,14 @@ async function route(req, res) {
   if (url.pathname === "/api/youtube/playlists" && req.method === "GET") {
     const ctx = await requireYouTubeAccountForRead(req, res, "read YouTube playlists", ["youtube.readonly"]);
     if (!ctx) return;
-    const result = await youtubeData("/playlists", {
+    const playlistCall = await youtubeRouteCall(res, () => youtubeData("/playlists", {
       part: "id,snippet,contentDetails,status",
       mine: "true",
       maxResults: url.searchParams.get("maxResults") || "25",
       fields: "items(id,snippet,contentDetails,status)"
-    }, ctx.accessToken);
+    }, ctx.accessToken));
+    if (!playlistCall.ok) return;
+    const result = playlistCall.value;
     return json(res, 200, {
       ok: true,
       live: true,
@@ -32218,7 +32769,9 @@ async function route(req, res) {
     if (url.searchParams.get("videoId")) params.videoId = url.searchParams.get("videoId");
     else if (channelId) params.allThreadsRelatedToChannelId = channelId;
     else return json(res, 409, { ok: false, error: "A connected channel id or videoId is required before reading YouTube comments.", connectRoute: "/api/oauth/youtube/start" });
-    const result = await youtubeData("/commentThreads", params, ctx.accessToken);
+    const commentCall = await youtubeRouteCall(res, () => youtubeData("/commentThreads", params, ctx.accessToken));
+    if (!commentCall.ok) return;
+    const result = commentCall.value;
     if (ctx.session?.user) {
       const events = (result.items || []).flatMap(thread => {
         const top = thread.snippet?.topLevelComment || {};
@@ -32279,7 +32832,9 @@ async function route(req, res) {
     if (input.approved !== true && input.confirm !== "SEND_YOUTUBE_REPLY") {
       return json(res, 409, { ok: false, error: "Set approved:true or confirm:SEND_YOUTUBE_REPLY before sending the reply.", wouldCreate: resource });
     }
-    const comment = await youtubeData("/comments", { part: "snippet" }, ctx.accessToken, { method: "POST", body: JSON.stringify(resource) });
+    const replyCall = await youtubeRouteCall(res, () => youtubeData("/comments", { part: "snippet" }, ctx.accessToken, { method: "POST", body: JSON.stringify(resource) }));
+    if (!replyCall.ok) return;
+    const comment = replyCall.value;
     if (ctx.session?.user) {
       await recordDurableResponseAction(ctx.session.user, {
         provider: "youtube",
@@ -32312,7 +32867,8 @@ async function route(req, res) {
     if (input.approved !== true && input.confirm !== "MODERATE_YOUTUBE_COMMENT") {
       return json(res, 409, { ok: false, error: "Set approved:true or confirm:MODERATE_YOUTUBE_COMMENT before changing moderation status.", wouldModerate: params });
     }
-    await youtubeData("/comments/setModerationStatus", params, ctx.accessToken, { method: "POST" });
+    const moderateCall = await youtubeRouteCall(res, () => youtubeData("/comments/setModerationStatus", params, ctx.accessToken, { method: "POST" }));
+    if (!moderateCall.ok) return;
     if (ctx.session?.user) {
       await recordDurableResponseAction(ctx.session.user, {
         provider: "youtube",
@@ -32331,12 +32887,14 @@ async function route(req, res) {
   if (url.pathname === "/api/youtube/activity" && req.method === "GET") {
     const ctx = await requireYouTubeAccountForRead(req, res, "read YouTube channel activity", ["youtube.readonly"]);
     if (!ctx) return;
-    const result = await youtubeData("/activities", {
+    const activityCall = await youtubeRouteCall(res, () => youtubeData("/activities", {
       part: "id,snippet,contentDetails",
       mine: "true",
       maxResults: url.searchParams.get("maxResults") || "25",
       fields: "items(id,snippet,contentDetails)"
-    }, ctx.accessToken);
+    }, ctx.accessToken));
+    if (!activityCall.ok) return;
+    const result = activityCall.value;
     return json(res, 200, {
       ok: true,
       provider: "youtube",
@@ -32401,7 +32959,7 @@ async function route(req, res) {
       const upload = await uploadYouTubeHostedVideo(account, { ...input, title, description, videoUrl });
       return json(res, 200, { ok: true, dryRun: false, provider: "youtube", response: upload.response, upload: { metadata: upload.metadata, contentLength: upload.contentLength } });
     } catch (error) {
-      return json(res, 502, { ok: false, provider: "youtube", error: error.message });
+      return youtubeApiErrorResponse(res, error);
     }
   }
 
@@ -32521,18 +33079,33 @@ async function route(req, res) {
     if (!context) return;
     const { account, accessToken, session } = context;
     const userId = String(account.providerAccountId || "");
-    const params = {
-      max_results: String(Math.max(5, Math.min(Number(url.searchParams.get("limit") || 20), 100))),
-      "tweet.fields": "id,text,author_id,conversation_id,created_at,public_metrics,referenced_tweets,entities",
-      expansions: "author_id",
-      "user.fields": "id,name,username,profile_image_url,verified"
-    };
+    const mentionParams = xTimelineParams(url, account, "mentions");
+    const tweetParams = xTimelineParams(url, account, "tweets");
+    const readGuard = xReadGuard(account, Number(mentionParams.max_results) + Number(tweetParams.max_results));
+    if (!readGuard.ok) {
+      return json(res, 429, {
+        ok: false,
+        provider: "x",
+        error: readGuard.error,
+        usage: readGuard.usage,
+        account: publicAccount(account)
+      });
+    }
     const [mentions, posts] = await Promise.all([
-      xApi(`/users/${userId}/mentions`, params, accessToken).catch(error => ({ data: [], error: error.message })),
-      xApi(`/users/${userId}/tweets`, params, accessToken).catch(error => ({ data: [], error: error.message }))
+      xApi(`/users/${userId}/mentions`, mentionParams, accessToken).catch(error => ({ data: [], error: error.message })),
+      xApi(`/users/${userId}/tweets`, tweetParams, accessToken).catch(error => ({ data: [], error: error.message }))
     ]);
     const errors = [mentions.error, posts.error].filter(Boolean);
     const live = errors.length < 2;
+    if (!mentions.error || !posts.error) {
+      recordXReadUsage(account, {
+        mentionCount: Array.isArray(mentions.data) ? mentions.data.length : 0,
+        postCount: Array.isArray(posts.data) ? posts.data.length : 0,
+        mentionsSinceId: newestXStatusId(mentions.data, xUsageState(account).lastMentionsSinceId),
+        tweetsSinceId: newestXStatusId(posts.data, xUsageState(account).lastTweetsSinceId)
+      });
+      if (session?.user) await saveModelForUser(context.model, session.user);
+    }
     if (session?.user) {
       const authors = new Map((mentions.includes?.users || []).map(author => [String(author.id), author]));
       await persistResponseEvents(session.user, account, (mentions.data || []).map(mention => {
@@ -32564,6 +33137,12 @@ async function route(req, res) {
       posts: posts.data || [],
       includes: { mentions: mentions.includes || {}, posts: posts.includes || {} },
       errors,
+      pagination: {
+        mentionsSinceId: mentionParams.since_id || null,
+        tweetsSinceId: tweetParams.since_id || null,
+        incremental: Boolean(mentionParams.since_id || tweetParams.since_id)
+      },
+      usage: xWorkspaceGuardStatus(account),
       use: "X mentions and authored posts for response triage, conversation follow-up, and performance readout.",
       planGate: errors.length ? "The OAuth identity is valid, but one or more X read endpoints are unavailable to the current API access level." : null
     });
@@ -32578,13 +33157,16 @@ async function route(req, res) {
     const textValue = String(input.text || input.message || "").trim().replace(/\s+/g, " ").slice(0, 280);
     if (!inReplyToTweetId || !textValue) return json(res, 400, { ok: false, error: "tweetId and reply text are required." });
     const payload = { text: textValue, reply: { in_reply_to_tweet_id: inReplyToTweetId } };
-    if (input.live !== true) return json(res, 200, { ok: true, dryRun: true, provider: "x", account: publicAccount(account), wouldPost: payload });
+    const cost = xPublishCostEstimate(textValue, { reply: true });
+    if (input.live !== true) return json(res, 200, { ok: true, dryRun: true, provider: "x", account: publicAccount(account), wouldPost: payload, cost, usage: xWorkspaceGuardStatus(account) });
     if (!hasAllScopes(account, ["tweet.write", "users.read"])) {
       return json(res, 409, { ok: false, error: "Reconnect X with write permissions before replying.", connectRoute: "/api/oauth/x/start?mode=write", requiredScopes: ["tweet.write", "users.read", "offline.access"], grantedScopes: account.scopes || [] });
     }
     if (input.approved !== true && input.confirm !== "SEND_X_REPLY") {
       return json(res, 409, { ok: false, error: "Set approved:true or confirm:SEND_X_REPLY before sending the reply.", wouldPost: payload });
     }
+    const guard = xPublishGuard(account, textValue, { reply: true });
+    if (!guard.ok) return json(res, guard.status, { ok: false, error: guard.error, cost: guard.cost, usage: guard.usage, wouldPost: payload });
     let response;
     try {
       response = await xApi("/tweets", payload, accessToken, { method: "POST" });
@@ -32592,6 +33174,8 @@ async function route(req, res) {
       return json(res, 502, { ok: false, error: error.message });
     }
     if (!response?.data?.id) return json(res, 502, { ok: false, error: "X did not return a post id." });
+    recordXPublishUsage(account, textValue, { reply: true });
+    if (session?.user) await saveModelForUser(context.model, session.user);
     if (session?.user) {
       await recordDurableResponseAction(session.user, {
         provider: "x",
@@ -32620,6 +33204,7 @@ async function route(req, res) {
     let account = null;
     try {
       account = await usableXAccount(model, { refresh: true, user: session?.user || null });
+      account = usableProviderAccount(model, "x", { user: session?.user || null }) || account;
     } catch (error) {
       return json(res, 409, {
         ok: false,
@@ -32647,6 +33232,7 @@ async function route(req, res) {
         grantedScopes: account.scopes || []
       });
     }
+    const cost = xPublishCostEstimate(textValue);
     if (input.live !== true) {
       return json(res, 200, {
         ok: true,
@@ -32654,9 +33240,13 @@ async function route(req, res) {
         provider: "x",
         account: publicAccount(account),
         wouldPost: { text: textValue },
+        cost,
+        usage: xWorkspaceGuardStatus(account),
         liveSubmitRequires: "Send { live: true } after explicit user approval."
       });
     }
+    const guard = xPublishGuard(account, textValue);
+    if (!guard.ok) return json(res, guard.status, { ok: false, error: guard.error, cost: guard.cost, usage: guard.usage, wouldPost: { text: textValue } });
     let response;
     try {
       response = await xApi("/tweets", { text: textValue }, tokenForXAccount(account), { method: "POST" });
@@ -32664,7 +33254,9 @@ async function route(req, res) {
       return json(res, 502, { ok: false, error: error.message });
     }
     if (!response?.data?.id) return json(res, 502, { ok: false, error: "X did not return a post id." });
-    return json(res, 200, { ok: true, provider: "x", response, providerPostId: String(response.data.id) });
+    recordXPublishUsage(account, textValue);
+    await saveModelForUser(model, session.user);
+    return json(res, 200, { ok: true, provider: "x", response, providerPostId: String(response.data.id), cost, usage: xWorkspaceGuardStatus(account) });
   }
 
   if (url.pathname === "/api/meta/catalog/readiness" && req.method === "GET") {
