@@ -89,6 +89,7 @@
     { "id": "acct-x", "platform": "x", "name": "X", "handle": "", "status": "not connected", "connectedAt": null },
     { "id": "acct-bluesky", "platform": "bluesky", "name": "Bluesky", "handle": "", "status": "not connected", "connectedAt": null },
     { "id": "acct-mastodon", "platform": "mastodon", "name": "Mastodon", "handle": "", "status": "not connected", "connectedAt": null },
+    { "id": "acct-woocommerce", "platform": "woocommerce", "name": "WooCommerce", "handle": "", "status": "not connected", "connectedAt": null },
     { "id": "acct-pinterest", "platform": "pinterest", "name": "Pinterest", "handle": "", "status": "not connected", "connectedAt": null },
     { "id": "acct-canva", "platform": "canva", "name": "Canva", "handle": "", "status": "not connected", "connectedAt": null }
   ],
