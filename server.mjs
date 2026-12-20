@@ -13902,91 +13902,128 @@ async function loadCueSpendModel(session = null, fallbackModel = {}) {
   return modelForSession(session, shared);
 }
 
-async function readAuthoritativeCueSpend(workspaceId = "", model = {}, session = null) {
-  if (supabaseEnabled && workspaceId) {
-    const row = await readDedicatedAppStateRecord(openaiCueSpendStateId(workspaceId));
-    if (row?.model?.spend) return normalizeOpenaiCueSpend(row.model.spend);
+async function readDedicatedCueSpendRow(workspaceId = "") {
+  if (!workspaceId) return null;
+  if (!supabaseEnabled) {
+    const current = localWorkspaceOpenaiSpend.get(workspaceId);
+    return current ? { id: openaiCueSpendStateId(workspaceId), model: { workspaceId, spend: current }, updated_at: current.updatedAt } : null;
   }
-  if (workspaceId && localWorkspaceOpenaiSpend.has(workspaceId)) {
-    return normalizeOpenaiCueSpend(localWorkspaceOpenaiSpend.get(workspaceId));
+  return readDedicatedAppStateRecord(openaiCueSpendStateId(workspaceId));
+}
+
+async function writeDedicatedCueSpendRow(workspaceId, spend, expectedUpdatedAt = null) {
+  const normalized = normalizeOpenaiCueSpend(spend);
+  if (!supabaseEnabled) {
+    const current = localWorkspaceOpenaiSpend.get(workspaceId);
+    if (expectedUpdatedAt && current && current.updatedAt !== expectedUpdatedAt) return null;
+    if (!expectedUpdatedAt && current) return null;
+    localWorkspaceOpenaiSpend.set(workspaceId, normalized);
+    return { id: openaiCueSpendStateId(workspaceId), model: { workspaceId, spend: normalized }, updated_at: normalized.updatedAt };
+  }
+  return writeDedicatedAppStateRecord(
+    openaiCueSpendStateId(workspaceId),
+    { workspaceId, spend: normalized },
+    expectedUpdatedAt
+  );
+}
+
+async function casUpdateDedicatedCueSpend(workspaceId, mutator) {
+  const run = async () => {
+    for (let attempt = 0; attempt < 16; attempt += 1) {
+      const current = await readDedicatedCueSpendRow(workspaceId);
+      const previousSpend = current?.model?.spend || emptyOpenaiCueSpend();
+      const next = await mutator(normalizeOpenaiCueSpend(previousSpend), current);
+      if (next?.skipWrite) return next;
+      const written = await writeDedicatedCueSpendRow(workspaceId, next.spend, current?.updated_at || null);
+      if (written) return { ...next, record: written };
+    }
+    const error = new Error("Workspace OpenAI spend could not be reserved because another write won the race.");
+    error.status = 409;
+    throw error;
+  };
+  if (!supabaseEnabled) return withOpenaiCueSpendLock(`workspace:${workspaceId}`, run);
+  return run();
+}
+
+async function readAuthoritativeCueSpend(workspaceId = "", model = {}, session = null) {
+  if (workspaceId) {
+    const row = await readDedicatedCueSpendRow(workspaceId);
+    if (row?.model?.spend) return normalizeOpenaiCueSpend(row.model.spend);
   }
   const liveModel = await loadCueSpendModel(session, model);
   return normalizeOpenaiCueSpend(liveModel[openaiCueSpendKey] || model[openaiCueSpendKey]);
 }
 
-async function writeAuthoritativeCueSpend(workspaceId = "", spend = {}, model = {}, session = null) {
-  const normalized = normalizeOpenaiCueSpend(spend);
-  model[openaiCueSpendKey] = normalized;
-  if (workspaceId) localWorkspaceOpenaiSpend.set(workspaceId, normalized);
-  if (supabaseEnabled && workspaceId) {
-    await withOpenaiCueSpendLock(`workspace-cas:${workspaceId}`, async () => {
-      for (let attempt = 0; attempt < 8; attempt += 1) {
-        const current = await readDedicatedAppStateRecord(openaiCueSpendStateId(workspaceId));
-        const written = await writeDedicatedAppStateRecord(
-          openaiCueSpendStateId(workspaceId),
-          { workspaceId, spend: normalized },
-          current?.updated_at || null
-        );
-        if (written) return written;
-      }
-      const error = new Error("Workspace OpenAI spend could not be reserved because another write won the race.");
-      error.status = 409;
-      throw error;
-    });
-  }
-  return normalized;
-}
-
 async function reserveCueEngineSpend(model = {}, session = null, reserveMicroUsd = 0) {
   const workspaceId = cueEngineWorkspaceKey(session, model);
-  return (async () => {
-    const now = Date.now();
-    const liveModel = await loadCueSpendModel(session, model);
-    const spend = await readAuthoritativeCueSpend(workspaceId, liveModel, session);
-    const cap = workspaceCueCostCap(session);
-    const reserve = Math.max(0, Math.floor(Number(reserveMicroUsd || 0)));
+  const now = Date.now();
+  const cap = workspaceCueCostCap(session);
+  const reserve = Math.max(0, Math.floor(Number(reserveMicroUsd || 0)));
+  const reserved = await casUpdateDedicatedCueSpend(workspaceId, spend => {
     if (spend.costMicroUsd + reserve > cap) {
-      return { allowed: false, reason: "workspace_monthly_cost_cap", spend, cap, reservedMicroUsd: 0 };
+      return { skipWrite: true, allowed: false, reason: "workspace_monthly_cost_cap", spend, cap, reservedMicroUsd: 0 };
     }
-    const day = new Date(now).toISOString().slice(0, 10);
-    const month = new Date(now).toISOString().slice(0, 7);
-    const global = await readGlobalOpenaiSpendSnapshot(now);
-    if (openaiGlobalDailyCostCapMicroUsd > 0 && global.day.costMicroUsd + reserve > openaiGlobalDailyCostCapMicroUsd) {
-      return { allowed: false, reason: "global_daily_cost_cap", spend, cap, global, reservedMicroUsd: 0 };
+    return { allowed: true, spend: reserveOpenaiCueSpend(spend, reserve, now), cap, reservedMicroUsd: reserve };
+  });
+  if (!reserved.allowed) return reserved;
+  model[openaiCueSpendKey] = reserved.spend;
+  const day = new Date(now).toISOString().slice(0, 10);
+  const month = new Date(now).toISOString().slice(0, 7);
+  try {
+    const daily = await casUpdateDedicatedGlobalOpenaiSpend(day, current => {
+      if (openaiGlobalDailyCostCapMicroUsd > 0 && current.costMicroUsd + reserve > openaiGlobalDailyCostCapMicroUsd) {
+        return { skipWrite: true, allowed: false, reason: "global_daily_cost_cap", spend: current };
+      }
+      return { allowed: true, spend: recordGlobalOpenaiSpend(current, reserve, day) };
+    });
+    if (daily?.allowed === false) {
+      await casUpdateDedicatedCueSpend(workspaceId, spend => ({
+        spend: settleOpenaiCueSpend(spend, reserve, 0, { failed: true }, now)
+      }));
+      return { allowed: false, reason: "global_daily_cost_cap", spend: reserved.spend, cap, reservedMicroUsd: 0 };
     }
-    if (openaiGlobalMonthlyCostCapMicroUsd > 0 && global.month.costMicroUsd + reserve > openaiGlobalMonthlyCostCapMicroUsd) {
-      return { allowed: false, reason: "global_monthly_cost_cap", spend, cap, global, reservedMicroUsd: 0 };
+    const monthly = await casUpdateDedicatedGlobalOpenaiSpend(month, current => {
+      if (openaiGlobalMonthlyCostCapMicroUsd > 0 && current.costMicroUsd + reserve > openaiGlobalMonthlyCostCapMicroUsd) {
+        return { skipWrite: true, allowed: false, reason: "global_monthly_cost_cap", spend: current };
+      }
+      return { allowed: true, spend: recordGlobalOpenaiSpend(current, reserve, month) };
+    });
+    if (monthly?.allowed === false) {
+      await casUpdateDedicatedGlobalOpenaiSpend(day, current => ({
+        spend: settleGlobalOpenaiSpend(current, reserve, 0, { failed: true }, day)
+      }));
+      await casUpdateDedicatedCueSpend(workspaceId, spend => ({
+        spend: settleOpenaiCueSpend(spend, reserve, 0, { failed: true }, now)
+      }));
+      return { allowed: false, reason: "global_monthly_cost_cap", spend: reserved.spend, cap, reservedMicroUsd: 0 };
     }
-    const reservedSpend = reserveOpenaiCueSpend(spend, reserve, now);
-    model[openaiCueSpendKey] = reservedSpend;
-    await writeAuthoritativeCueSpend(workspaceId, reservedSpend, model, session);
-    await casUpdateDedicatedGlobalOpenaiSpend(day, current => ({ spend: recordGlobalOpenaiSpend(current, reserve, day) }));
-    await casUpdateDedicatedGlobalOpenaiSpend(month, current => ({ spend: recordGlobalOpenaiSpend(current, reserve, month) }));
-    return { allowed: true, spend: reservedSpend, cap, reservedMicroUsd: reserve, day, month, workspaceId };
-  })();
+  } catch (error) {
+    await casUpdateDedicatedCueSpend(workspaceId, spend => ({
+      spend: settleOpenaiCueSpend(spend, reserve, 0, { failed: true }, now)
+    })).catch(() => null);
+    throw error;
+  }
+  return { allowed: true, spend: reserved.spend, cap, reservedMicroUsd: reserve, day, month, workspaceId };
 }
 
 async function settleCueEngineSpend(model = {}, session = null, reservation = {}, actualMicroUsd = 0, { failed = false } = {}) {
   if (!reservation?.allowed || !reservation.reservedMicroUsd) return model[openaiCueSpendKey];
   const workspaceId = reservation.workspaceId || cueEngineWorkspaceKey(session, model);
-  return (async () => {
-    const liveModel = await loadCueSpendModel(session, model);
-    const current = await readAuthoritativeCueSpend(workspaceId, liveModel, session);
-    const settled = settleOpenaiCueSpend(current, reservation.reservedMicroUsd, actualMicroUsd, { failed });
-    model[openaiCueSpendKey] = settled;
-    await writeAuthoritativeCueSpend(workspaceId, settled, model, session);
-    if (reservation.day) {
-      await casUpdateDedicatedGlobalOpenaiSpend(reservation.day, spend => ({
-        spend: settleGlobalOpenaiSpend(spend, reservation.reservedMicroUsd, actualMicroUsd, { failed }, reservation.day)
-      }));
-    }
-    if (reservation.month) {
-      await casUpdateDedicatedGlobalOpenaiSpend(reservation.month, spend => ({
-        spend: settleGlobalOpenaiSpend(spend, reservation.reservedMicroUsd, actualMicroUsd, { failed }, reservation.month)
-      }));
-    }
-    return settled;
-  })();
+  const settled = await casUpdateDedicatedCueSpend(workspaceId, spend => ({
+    spend: settleOpenaiCueSpend(spend, reservation.reservedMicroUsd, actualMicroUsd, { failed })
+  }));
+  model[openaiCueSpendKey] = settled.spend;
+  if (reservation.day) {
+    await casUpdateDedicatedGlobalOpenaiSpend(reservation.day, spend => ({
+      spend: settleGlobalOpenaiSpend(spend, reservation.reservedMicroUsd, actualMicroUsd, { failed }, reservation.day)
+    }));
+  }
+  if (reservation.month) {
+    await casUpdateDedicatedGlobalOpenaiSpend(reservation.month, spend => ({
+      spend: settleGlobalOpenaiSpend(spend, reservation.reservedMicroUsd, actualMicroUsd, { failed }, reservation.month)
+    }));
+  }
+  return settled.spend;
 }
 
 async function loadCueEngineEvents(model = {}, session = null) {
@@ -30199,7 +30236,7 @@ async function route(req, res) {
       await persistBrief(brief);
       return json(res, 200, {
         ok: true,
-        brief: model.audienceIntelligence,
+        brief: publicAudienceIntelligence(model.audienceIntelligence),
         signal: context.signal,
         usage: { record: usageRecord, allowance: openaiUsageSummary(model, session), spend: publicOpenaiCueSpend(model[openaiCueSpendKey], { tier: workspaceCuePlanTier(session.user || {}) }) }
       });

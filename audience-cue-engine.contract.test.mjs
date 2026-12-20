@@ -99,11 +99,20 @@ function startOpenaiMock() {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const raw = Buffer.concat(chunks).toString("utf8");
-    calls.push({ method: req.method, url: req.url, body: raw, authorization: req.headers.authorization || "" });
+    const call = { method: req.method, url: req.url, body: raw, authorization: req.headers.authorization || "", status: 0 };
+    calls.push(call);
     if (req.method === "POST" && String(req.url || "").includes("/v1/responses")) {
       if (Number(process.env.OPENAI_CUE_MOCK_DELAY_MS || 0) > 0) {
         await new Promise(resolve => setTimeout(resolve, Number(process.env.OPENAI_CUE_MOCK_DELAY_MS)));
       }
+      const failEvery = Number(process.env.OPENAI_CUE_MOCK_FAIL_EVERY || 0);
+      if (failEvery > 0 && calls.length % failEvery === 0) {
+        call.status = 502;
+        res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "synthetic openai failure" } }));
+        return;
+      }
+      call.status = 200;
       const parsed = JSON.parse(raw || "{}");
       const brief = {
         headline: "Mock cue brief",
@@ -780,6 +789,8 @@ test("hosted cue engine covers signal score, digest, cache, caps, and model tamp
     assert.equal(openai.calls.length, 1, app.output.text);
     assert.equal(JSON.parse(openai.calls[0].body).input.includes("buyer@example.com"), false);
     assert.equal(firstBody.brief.nextMoves[0].ctaLabel, "Draft this post");
+    assert.equal(firstBody.brief.usageRecordId, undefined);
+    assert.equal(JSON.stringify(firstBody).includes("usageRecordId"), false);
 
     const second = await fetch(`${app.base}/api/intelligence/brief`, { method: "POST", headers, body: JSON.stringify({ forceRefresh: true }) });
     const secondBody = await second.json();
@@ -966,5 +977,101 @@ test("local parallel cue briefs reserve spend atomically and never exceed a tigh
     await stopChild(app.child);
     await openai.close();
     await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("hosted multi-instance CAS never loses cue spend or resets the workspace ledger", async () => {
+  const mock = createMockSupabase();
+  mock.server.listen(0, "127.0.0.1");
+  await once(mock.server, "listening");
+  const mockBase = `http://127.0.0.1:${mock.server.address().port}`;
+  const openai = await startOpenaiMock();
+  process.env.OPENAI_CUE_MOCK_DELAY_MS = "60";
+  process.env.OPENAI_CUE_MOCK_FAIL_EVERY = "4";
+  const apps = [];
+  const dataDirs = [];
+  try {
+    for (let index = 0; index < 4; index += 1) {
+      const dataDir = await mkdtemp(path.join(tmpdir(), `cue-hosted-cas-${index}-`));
+      dataDirs.push(dataDir);
+      apps.push(await startApp({
+        dataDir,
+        openaiBase: openai.base,
+        extraEnv: {
+          VERCEL: "1",
+          AUTH_PROVIDER: "supabase",
+          SUPABASE_ENABLED: "true",
+          SUPABASE_URL: mockBase,
+          SUPABASE_ANON_KEY: CONTRACT_API_KEY,
+          SUPABASE_SECRET_KEY: CONTRACT_API_KEY,
+          PUBLIC_APP_URL: "https://socialcuesapp.com",
+          ACCOUNT_SIGNUP_OWNER_EMAILS: "barton.cory.m+audience-cue-hosted-cas@gmail.com",
+          SOCIAL_CUES_PROMO_CODES: "[]",
+          OPENAI_MONTHLY_COST_LIMIT_MICROUSD: "10000"
+        }
+      }));
+    }
+    const originHeaders = { Origin: "https://socialcuesapp.com" };
+    const signupResponse = await fetch(`${apps[0].base}/api/auth/signup`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...originHeaders },
+      body: JSON.stringify({
+        name: "Cue Hosted CAS",
+        email: "barton.cory.m+audience-cue-hosted-cas@gmail.com",
+        password: "audience-cue-hosted-password-2026",
+        workspaceName: "Cue Hosted CAS",
+        device: { deviceId: "audience-cue-hosted-cas-device" }
+      })
+    });
+    const signupBody = await signupResponse.json();
+    assert.equal(signupResponse.status, 200, JSON.stringify(signupBody) + apps[0].output.text);
+    const token = signupBody.session?.token || [...mock.state.accessTokens.keys()][0];
+    const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Origin: "https://socialcuesapp.com" };
+    const workspaceRow = tableRows(mock.state, "workspace_models")[0];
+    workspaceRow.model.analytics = { lastCompiledAt: new Date().toISOString(), metrics: liveMetricsFixture() };
+    workspaceRow.model.connectedAccounts = [{ id: "acct-ig", platform: "instagram", status: "connected" }];
+    for (const event of responseEventsFixture()) {
+      tableRows(mock.state, "response_events").push({
+        id: crypto.randomUUID(),
+        workspace_id: workspaceRow.workspace_id,
+        user_id: workspaceRow.owner_user_id,
+        provider: event.provider,
+        platform: event.provider,
+        provider_event_id: event.providerEventId,
+        status: event.status,
+        body_text: event.body,
+        observed_at: event.observedAt
+      });
+    }
+
+    const responses = await Promise.all(Array.from({ length: 10 }, (_, index) =>
+      fetch(`${apps[index % apps.length].base}/api/intelligence/brief`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ forceRefresh: true, mode: "deep" })
+      }).then(async response => ({ status: response.status, body: await response.json() }))
+    ));
+    assert.equal(responses.every(item => item.status === 200), true, JSON.stringify(responses.map(item => ({ status: item.status, error: item.body?.error, reason: item.body?.brief?.fallbackReason, cached: item.body?.brief?.cached }))));
+    assert.equal(responses.some(item => item.body?.brief?.usageRecordId), false);
+
+    const successfulCalls = openai.calls.filter(call => call.status === 200).length;
+    const failedCalls = openai.calls.filter(call => call.status === 502).length;
+    const actualCost = 800 * 400000 / 1_000_000 + 220 * 1600000 / 1_000_000;
+    const spendRow = tableRows(mock.state, "app_state").find(row => String(row.id || "").startsWith("openai-cue-spend:"));
+    const spend = spendRow?.model?.spend || {};
+    assert.ok(openai.calls.length >= 1, apps.map(app => app.output.text).join("\n"));
+    assert.ok(successfulCalls >= 1);
+    assert.notEqual(spend.costMicroUsd, 0);
+    assert.equal(spend.costMicroUsd, successfulCalls * actualCost);
+    assert.equal(spend.requestCount, successfulCalls);
+    assert.ok(spend.costMicroUsd <= 10000);
+    assert.ok(failedCalls >= 0);
+  } finally {
+    delete process.env.OPENAI_CUE_MOCK_DELAY_MS;
+    delete process.env.OPENAI_CUE_MOCK_FAIL_EVERY;
+    for (const app of apps) await stopChild(app.child);
+    mock.server.close();
+    await openai.close();
+    for (const dataDir of dataDirs) await rm(dataDir, { recursive: true, force: true });
   }
 });
