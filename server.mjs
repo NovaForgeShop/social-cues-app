@@ -156,6 +156,26 @@ import {
   sanitizeMastodonOAuthError,
   verifyMastodonCredentials
 } from "./mastodon-oauth.mjs";
+import {
+  createWooCommerceReturnToken,
+  createWooCommerceStateToken,
+  normalizeWooCommerceScope,
+  normalizeWooCommerceStoreUrl,
+  parseWooCommerceCallbackPayload,
+  sanitizeWooCommerceOAuthError,
+  woocommerceAuthorizationUrl,
+  woocommerceStateExpired,
+  WOOCOMMERCE_APP_NAME,
+  WOOCOMMERCE_DEFAULT_SCOPE,
+  WOOCOMMERCE_STATE_TTL_MS
+} from "./woocommerce-oauth.mjs";
+import {
+  fetchWooCommerceOrders,
+  fetchWooCommerceProducts,
+  fetchWooCommerceStoreSummary,
+  sanitizeWooCommerceClientError,
+  verifyWooCommerceCredentials
+} from "./woocommerce-client.mjs";
 import { maintainWorkerRuns, workerRunMaintenanceTimeoutMs } from "./worker-run-maintenance.mjs";
 import http from "node:http";
 import crypto from "node:crypto";
@@ -1024,6 +1044,7 @@ const platforms = [
   { id: "canva", name: "Canva", fit: "Brand assets, design metadata, folders, comments, exports, imports, and creative handoff", bestTime: "Creative review", tags: ["designs", "brand assets", "folders", "creative handoff"] },
   { id: "shopify", name: "Shopify", fit: "Products, offers, marketing events, and storefront outcomes", bestTime: "2:20 PM", tags: ["products", "marketing events", "UTM", "conversion signal"] },
   { id: "etsy", name: "Etsy", fit: "Shop/listing signal for maker commerce campaigns", bestTime: "3:40 PM", tags: ["shops", "listings", "maker commerce", "marketplace"] },
+  { id: "woocommerce", name: "WooCommerce", fit: "Self-hosted store products, orders, and commerce signal", bestTime: "2:50 PM", tags: ["products", "orders", "storefront", "woocommerce"] },
   { id: "linkedin", name: "LinkedIn", fit: "Company authority, professional community, and B2B signal", bestTime: "9:15 AM", tags: ["company page", "professional community", "thought leadership", "B2B"] },
   { id: "patreon", name: "Patreon", fit: "Membership, retention, paid-community signal, and creator posts", bestTime: "Member-led", tags: ["members", "tiers", "retention", "creator posts"] },
   { id: "twitch", name: "Twitch", fit: "Livestream moments, clips, creator community, and channel signal", bestTime: "7:00 PM", tags: ["clips", "creator channel", "stream moments", "community"] },
@@ -1170,6 +1191,15 @@ const providerServiceStack = [
     optionalEnv: [],
     configured: () => Boolean(etsyClientId),
     firstUse: "/api/etsy/readiness"
+  },
+  {
+    id: "woocommerce",
+    name: "WooCommerce",
+    purpose: "1-click store authorization for products, orders, and self-hosted commerce campaign context.",
+    env: [],
+    optionalEnv: [],
+    configured: () => true,
+    firstUse: "/api/woocommerce/readiness"
   },
   {
     id: "linkedin",
@@ -1676,6 +1706,7 @@ function publicIntegrationReadiness(integrations = {}, providerTruth = null, por
   safe.publishingPath = safe.publishingPath || "Social Cues Queue first";
   safe.shopify = shopifyCredentialsReady() ? "Developer credentials present" : "Partner app setup pending";
   safe.etsy = etsyClientId ? "Developer key present" : "Developer app setup pending";
+  safe.woocommerce = "1-click store auth ready";
   safe.linkedin = linkedInClientId && linkedInClientSecret
     ? linkedInOidcProductGranted && linkedInIdentityScopes.every(scope => linkedInScopes.includes(scope))
       ? linkedInCommunityProductGranted
@@ -1716,6 +1747,7 @@ const providerTruthRoutes = {
   pinterest: { connect: "/api/oauth/pinterest/start", status: "/api/pinterest/readiness" },
   shopify: { connect: "/api/oauth/shopify/start", status: "/api/shopify/readiness" },
   etsy: { connect: "/api/oauth/etsy/start", status: "/api/etsy/readiness" },
+  woocommerce: { connect: "/api/oauth/woocommerce/start", status: "/api/woocommerce/readiness" },
   linkedin: { connect: "/api/oauth/linkedin/start", status: "/api/linkedin/readiness" },
   patreon: { connect: "/api/oauth/patreon/start", status: "/api/patreon/readiness" },
   twitch: { connect: "/api/oauth/twitch/start", status: "/api/twitch/readiness" },
@@ -1742,7 +1774,8 @@ const providerPortalRoutes = {
   pinterest: "https://developers.pinterest.com/apps/",
   canva: "https://www.canva.com/developers/integrations",
   shopify: "https://partners.shopify.com/",
-  etsy: "https://www.etsy.com/developers",
+    etsy: "https://www.etsy.com/developers",
+    woocommerce: "https://woocommerce.com/document/woocommerce-rest-api/",
   linkedin: "https://www.linkedin.com/developers/apps/247552113/products",
   patreon: "https://www.patreon.com/portal/registration/register-clients",
   twitch: "https://dev.twitch.tv/console/apps",
@@ -1795,6 +1828,7 @@ function providerIdentityEvidence(account = {}) {
     patreon: value => /^[A-Za-z0-9_-]{2,}$/.test(value),
     manychat: value => /^\d{5,}$/.test(value) || Boolean(value),
     shopify: value => /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/i.test(value),
+    woocommerce: value => /^https:\/\/[a-z0-9][a-z0-9.-]*[a-z0-9](?::\d+)?$/i.test(value) || /^[a-z0-9][a-z0-9.-]*[a-z0-9]$/i.test(value),
     bluesky: value => /^did:(?:plc|web):[A-Za-z0-9._:%-]+$/.test(value),
     mastodon: value => /^[A-Za-z0-9_-]{1,64}$/.test(value)
   };
@@ -3772,7 +3806,7 @@ async function automationStatusPayload(model = {}, session = null) {
   const analyticsRows = connectedRows.filter(row => row.canReadAnalytics);
   const responseIds = new Set(["facebook", "instagram", "threads", "youtube", "x", "discord", "reddit"]);
   const responseRows = connectedRows.filter(row => responseIds.has(row.id));
-  const commerceRows = connectedRows.filter(row => ["shopify", "etsy"].includes(row.id));
+  const commerceRows = connectedRows.filter(row => ["shopify", "etsy", "woocommerce"].includes(row.id));
   const communityRows = connectedRows.filter(row => ["discord", "reddit", "twitch"].includes(row.id));
   const metaEventsReady = Boolean(envPresent("WEBHOOK_SIGNING_SECRET") || metaAppSecret);
   const discordEventsReady = Boolean(discordPublicKey);
@@ -4052,6 +4086,7 @@ function providerAssetKind(providerId = "") {
     pinterest: "Pinterest profile/boards",
     canva: "Canva user/design workspace",
     shopify: "Shopify store",
+    woocommerce: "WooCommerce store",
     etsy: "Etsy shop",
     twitch: "Twitch channel",
     discord: "Discord user/guild",
@@ -4074,6 +4109,7 @@ function providerEndUserSetupNote(providerId = "", row = {}, account = null) {
     youtube: "Choose the YouTube channel, not just the Google account email, during Google authorization.",
     discord: "Authorize the Discord identity and select the community/guild lane when bot or channel features are enabled.",
     shopify: "Connect the Shopify store that owns the products and marketing events Social Cues should plan around.",
+    woocommerce: "Enter the WooCommerce store URL and approve Social Cues with 1-click store auth.",
     etsy: "Connect the Etsy shop owner account so listings, receipts, and shop context map to the right storefront.",
     google_business: "Pick the Google Business Profile account/location that should receive profile posts, reviews, and local signals.",
     canva: "Connect the Canva account that owns the brand folders, templates, and export assets.",
@@ -4152,6 +4188,9 @@ function providerPermissionGapExplainer(providerId = "", row = {}, account = nul
     etsy: {
       asset: "Etsy needs the shop owner authorization plus the exact callback URL before listings, receipts, and shop context are usable.",
       permission: "Etsy sales and receipt signals require transactions_r in addition to shop/listing scopes."
+    },
+    woocommerce: {
+      asset: "WooCommerce needs the store URL and the store owner's 1-click approval before products and orders are usable."
     },
     linkedin: {
       asset: "LinkedIn Company Page management requires a member who is an approved Page administrator; sign-in identity and managed Company Pages are separate assets.",
@@ -5175,6 +5214,16 @@ function developerPortalAudit() {
       nextAction: `Save callback ${etsyRedirectUri()} in Etsy Developers, connect OAuth, then store the Etsy shared secret for shop/listing reads and commercial-access proof.`
     },
     {
+      id: "woocommerce",
+      name: "WooCommerce",
+      status: "zero-portal-registration",
+      ready: true,
+      callback: woocommerceCallbackUri(),
+      evidence: "WooCommerce 1-click store auth needs no developer portal app. Creators enter a store URL and approve Social Cues on their own WordPress site.",
+      blocker: "",
+      nextAction: "Enter the WooCommerce store URL and approve Social Cues from /wc-auth/v1/authorize."
+    },
+    {
       id: "linkedin",
       name: "LinkedIn",
       status: linkedInOidcProductGranted ? "member-login-product-granted" : linkedInCommunityProductGranted ? "community-product-granted" : "product-access-needed",
@@ -5502,6 +5551,19 @@ function platformDepthCapabilities() {
       optionalApiEnv: ["ETSY_CLIENT_SECRET"],
       routes: ["/api/etsy/readiness", "/api/etsy/shops", "/api/etsy/listings", "/api/etsy/receipts", "/api/provider/publish-check"],
       nextBuild: "Save the callback, connect OAuth, store the shared secret, bank shop/listing/receipt reads, then request commercial access."
+    },
+    {
+      provider: "woocommerce",
+      name: "WooCommerce",
+      category: "commerce-growth",
+      status: "zero-portal-registration",
+      currentUse: "1-click store authorization and product/order reads.",
+      deeperUse: "Product context, order signal, storefront campaign alignment, and self-hosted commerce attribution.",
+      dataSignals: ["products", "orders", "store URL", "commerce context"],
+      requiredProducts: ["WooCommerce store with REST API"],
+      requiredEnv: [],
+      routes: ["/api/woocommerce/readiness", "/api/woocommerce/products", "/api/woocommerce/orders", "/api/woocommerce/store-summary"],
+      nextBuild: "Keep WooCommerce as a zero-portal commerce complement beside Shopify and Etsy."
     },
     {
       provider: "linkedin",
@@ -6881,8 +6943,8 @@ const workspaceScopedCollectionKeys = ["campaigns", "quickPosts", "actions", "pr
 const serverRetainedWorkspaceCollectionKeys = new Set(["mediaAssets", "mediaRenderJobs", "publishQueue", "analyticsSnapshots", "providerStateSnapshots"]);
 const serverOwnedCommentToDmRuntimeKey = "commentToDmRuntime";
 const serverOwnedElevenlabsTtsUsageKey = ELEVENLABS_TTS_USAGE_KEY;
-const sharedRegistryKeys = ["authUsers", "authPromoClaims", "deviceSessions", "oauthStates", "oauthConsumedStates", "heygenOAuthStates", "heygenOAuthClient", "opusclipOAuthStates", "opusclipOAuthClient", "blueskyOAuthStates", "blueskyDpopKeys", "mastodonOAuthStates", "mastodonOAuthClients", "oauthEvents", "metaDeletionRequests", "billing", "integrations"];
-const remoteMcpOAuthRegistryKeys = Object.freeze(["heygenOAuthStates", "heygenOAuthClient", "opusclipOAuthStates", "opusclipOAuthClient", "blueskyOAuthStates", "blueskyDpopKeys", "mastodonOAuthStates", "mastodonOAuthClients"]);
+const sharedRegistryKeys = ["authUsers", "authPromoClaims", "deviceSessions", "oauthStates", "oauthConsumedStates", "heygenOAuthStates", "heygenOAuthClient", "opusclipOAuthStates", "opusclipOAuthClient", "blueskyOAuthStates", "blueskyDpopKeys", "mastodonOAuthStates", "mastodonOAuthClients", "woocommerceOAuthStates", "woocommerceCredentials", "oauthEvents", "metaDeletionRequests", "billing", "integrations"];
+const remoteMcpOAuthRegistryKeys = Object.freeze(["heygenOAuthStates", "heygenOAuthClient", "opusclipOAuthStates", "opusclipOAuthClient", "blueskyOAuthStates", "blueskyDpopKeys", "mastodonOAuthStates", "mastodonOAuthClients", "woocommerceOAuthStates", "woocommerceCredentials"]);
 
 function copyRemoteMcpOAuthRegistryKeys(target = {}, source = {}) {
   for (const key of remoteMcpOAuthRegistryKeys) {
@@ -6928,6 +6990,7 @@ function blankClientIntegrations() {
     publishingQueue: "Supabase queue ready",
     shopify: "Partner app setup pending",
     etsy: "Developer app setup pending",
+    woocommerce: "1-click store auth ready",
     linkedin: "OpenID Connect product approval pending",
     patreon: "Developer client setup pending",
     snapchat: "Approval-gated backlog",
@@ -7148,6 +7211,8 @@ function safeWorkspaceSnapshot(model, user = {}) {
   delete safe.blueskyDpopKeys;
   delete safe.mastodonOAuthStates;
   delete safe.mastodonOAuthClients;
+  delete safe.woocommerceOAuthStates;
+  delete safe.woocommerceCredentials;
   delete safe.oauthEvents;
   delete safe.metaDeletionRequests;
   safe.workspaceModel = {
@@ -7706,6 +7771,7 @@ function providerCacheAliases(platform = "") {
     canva: ["canva"],
     shopify: ["shopify"],
     etsy: ["etsy"],
+    woocommerce: ["woocommerce"],
     twitch: ["twitch"],
     discord: ["discord"],
     comment_to_dm: ["comment_to_dm", "instagram", "facebook", "meta"],
@@ -7977,6 +8043,7 @@ async function supabaseGetWorkspaceModel(user = {}, sharedModel = null) {
     };
     await rehydrateProviderTokenAccounts(clean, user);
     rehydrateBlueskyDpopKeys(clean, user);
+    rehydrateWooCommerceCredentials(clean, user);
     const devices = await normalizedDeviceSessionsForUser(supabaseUserIdForUser(user));
     replaceUserDeviceSessions(clean, user.id, devices);
     await mirrorWorkspaceModel(clean, user);
@@ -7987,6 +8054,7 @@ async function supabaseGetWorkspaceModel(user = {}, sharedModel = null) {
   try {
     await rehydrateProviderTokenAccounts(model, user);
     rehydrateBlueskyDpopKeys(model, user);
+    rehydrateWooCommerceCredentials(model, user);
   } catch (error) {
     lastPersistence = { driver: "supabase", ok: false, message: `provider token rehydrate failed: ${error.message}` };
     console.warn(JSON.stringify({
@@ -8159,6 +8227,7 @@ function isRealConnectedAccount(account) {
   if (account.platform === "x") return account.oauthProvider === "x" && hasStoredToken(account) && identityVerified;
   if (account.platform === "bluesky") return account.oauthProvider === "bluesky" && hasStoredToken(account) && identityVerified;
   if (account.platform === "mastodon") return account.oauthProvider === "mastodon" && hasStoredToken(account) && identityVerified;
+  if (account.platform === "woocommerce") return account.oauthProvider === "woocommerce" && hasStoredToken(account) && Boolean(account.refreshCredential) && identityVerified;
   return hasStoredToken(account) && identityVerified;
 }
 
@@ -8494,7 +8563,8 @@ const externalSignedPostPaths = new Set([
   "/api/patreon/webhook",
   "/api/linkedin/webhook",
   "/api/billing/webhook",
-  "/api/shopify/webhooks"
+  "/api/shopify/webhooks",
+  "/api/oauth/woocommerce/callback"
 ]);
 
 const anonymousApiGetPaths = new Set([
@@ -11196,6 +11266,170 @@ async function issueMastodonOAuth({ model, session, url }) {
       codeChallenge: pkce.challenge
     })
   };
+}
+
+function woocommercePublicOrigin() {
+  return configuredPublicBaseUrl(publicAppUrl);
+}
+
+function woocommerceCallbackUri() {
+  return `${woocommercePublicOrigin()}/api/oauth/woocommerce/callback`;
+}
+
+function woocommerceReturnUri(returnToken = "") {
+  const url = new URL("/api/oauth/woocommerce/return", `${woocommercePublicOrigin()}/`);
+  if (returnToken) url.searchParams.set("state", returnToken);
+  return url.href;
+}
+
+function woocommerceCredentialRegistry(model = {}) {
+  if (!model.woocommerceCredentials || typeof model.woocommerceCredentials !== "object" || Array.isArray(model.woocommerceCredentials)) {
+    model.woocommerceCredentials = {};
+  }
+  return model.woocommerceCredentials;
+}
+
+function woocommerceCredentialRegistryId(user = {}, account = {}) {
+  const workspaceId = account.workspaceId || workspaceIdForUser(user) || "";
+  const accountId = String(account.providerAccountId || account.id || "");
+  return workspaceId && accountId ? `${workspaceId}:${accountId}` : "";
+}
+
+function storeWooCommerceCredentials(model, user, account) {
+  const id = woocommerceCredentialRegistryId(user, account);
+  if (!id || !account?.credential || !account?.refreshCredential) return;
+  woocommerceCredentialRegistry(model)[id] = {
+    storeUrl: account.storeUrl || account.providerAccountId || "",
+    consumerKey: cloneJson(account.credential),
+    consumerSecret: cloneJson(account.refreshCredential),
+    keyId: account.keyId || "",
+    keyPermissions: account.scopes?.[0] || WOOCOMMERCE_DEFAULT_SCOPE,
+    updatedAt: new Date().toISOString()
+  };
+}
+
+function clearWooCommerceCredentials(model, user, account = {}) {
+  const registry = woocommerceCredentialRegistry(model);
+  const workspaceId = workspaceIdForUser(user) || account.workspaceId || "";
+  const exactId = woocommerceCredentialRegistryId(user, account);
+  if (exactId) delete registry[exactId];
+  if (!workspaceId) return;
+  for (const key of Object.keys(registry)) {
+    if (key.startsWith(`${workspaceId}:`)) delete registry[key];
+  }
+}
+
+function rehydrateWooCommerceCredentials(model = {}, user = {}) {
+  const registry = model.woocommerceCredentials && typeof model.woocommerceCredentials === "object" ? model.woocommerceCredentials : {};
+  for (const account of model.connectedAccounts || []) {
+    if (account?.platform !== "woocommerce") continue;
+    const id = woocommerceCredentialRegistryId(user, account);
+    const stored = id ? registry[id] : null;
+    if (!stored) continue;
+    if (!account.credential && stored.consumerKey) account.credential = cloneJson(stored.consumerKey);
+    if (!account.refreshCredential && stored.consumerSecret) account.refreshCredential = cloneJson(stored.consumerSecret);
+    if (!account.storeUrl && stored.storeUrl) account.storeUrl = stored.storeUrl;
+  }
+  return model;
+}
+
+function woocommerceCredentialsForAccount(account, model = null, user = {}) {
+  const consumerKey = decryptedToken(account?.credential);
+  const consumerSecret = decryptedToken(account?.refreshCredential);
+  if (consumerKey && consumerSecret) {
+    return { consumerKey, consumerSecret, storeUrl: account.storeUrl || account.providerAccountId || "" };
+  }
+  if (!model) return null;
+  const registry = model.woocommerceCredentials && typeof model.woocommerceCredentials === "object" ? model.woocommerceCredentials : {};
+  const stored = registry[woocommerceCredentialRegistryId(user, account)] || null;
+  if (!stored) return null;
+  return {
+    consumerKey: decryptedToken(stored.consumerKey),
+    consumerSecret: decryptedToken(stored.consumerSecret),
+    storeUrl: stored.storeUrl || account?.storeUrl || account?.providerAccountId || ""
+  };
+}
+
+function pruneWooCommerceOAuthStates(model = {}) {
+  model.woocommerceOAuthStates = pruneOAuthLedger(model.woocommerceOAuthStates);
+  return model.woocommerceOAuthStates;
+}
+
+function consumeWooCommerceOAuthState(model, token, { kind = "callback" } = {}) {
+  pruneWooCommerceOAuthStates(model);
+  const field = kind === "return" ? "returnToken" : "userIdToken";
+  const states = Array.isArray(model.woocommerceOAuthStates) ? model.woocommerceOAuthStates : [];
+  const index = states.findIndex(item => item?.[field] === token);
+  if (index < 0) {
+    const consumed = (model.oauthConsumedStates || []).some(item => item.provider === "woocommerce" && item.state === token);
+    return { ok: false, status: consumed ? 400 : 401, error: consumed ? "WooCommerce auth state was already used." : "WooCommerce auth state is missing or invalid." };
+  }
+  const [pending] = states.splice(index, 1);
+  model.woocommerceOAuthStates = states;
+  rememberConsumedOAuthState(model, "woocommerce", token, pending.expiresAt);
+  if (woocommerceStateExpired(pending)) {
+    return { ok: false, status: 401, error: "WooCommerce auth state expired. Start the connection again." };
+  }
+  return { ok: true, pending };
+}
+
+async function issueWooCommerceOAuth({ model, session, storeUrl, scope }) {
+  if (!session?.user?.id) {
+    const error = new Error("Sign in before connecting WooCommerce.");
+    error.status = 401;
+    throw error;
+  }
+  const normalizedStore = await normalizeWooCommerceStoreUrl(storeUrl);
+  const safeScope = normalizeWooCommerceScope(scope);
+  const userIdToken = createWooCommerceStateToken();
+  const returnToken = createWooCommerceReturnToken();
+  const owner = oauthOwnerFields(session);
+  pruneWooCommerceOAuthStates(model);
+  model.woocommerceOAuthStates.push({
+    id: userIdToken,
+    provider: "woocommerce",
+    userIdToken,
+    returnToken,
+    workspaceId: owner.workspaceId,
+    userId: owner.userId,
+    ownerUserId: owner.ownerUserId,
+    ownerEmail: owner.ownerEmail,
+    storeUrl: normalizedStore,
+    scope: safeScope,
+    expiresAt: new Date(Date.now() + WOOCOMMERCE_STATE_TTL_MS).toISOString()
+  });
+  return {
+    storeUrl: normalizedStore,
+    scope: safeScope,
+    userIdToken,
+    returnToken,
+    authorizationUrl: woocommerceAuthorizationUrl({
+      storeUrl: normalizedStore,
+      scope: safeScope,
+      userId: userIdToken,
+      returnUrl: woocommerceReturnUri(returnToken),
+      callbackUrl: woocommerceCallbackUri()
+    })
+  };
+}
+
+async function readWooCommerceStartInput(req, url) {
+  if (req.method === "POST") {
+    const body = await bodyJson(req);
+    return {
+      storeUrl: body.storeUrl || body.store || body.url || url.searchParams.get("store") || url.searchParams.get("storeUrl") || "",
+      scope: body.scope || url.searchParams.get("scope") || WOOCOMMERCE_DEFAULT_SCOPE
+    };
+  }
+  return {
+    storeUrl: url.searchParams.get("store") || url.searchParams.get("storeUrl") || url.searchParams.get("url") || "",
+    scope: url.searchParams.get("scope") || WOOCOMMERCE_DEFAULT_SCOPE
+  };
+}
+
+async function usableWooCommerceAccount(model, options = {}) {
+  rehydrateWooCommerceCredentials(model, options.user || {});
+  return usableProviderAccount(model, "woocommerce", { user: options.user || null });
 }
 
 const heygenOAuthClient = createHeyGenOAuthClient({
@@ -17901,7 +18135,8 @@ const sensitivePublicAccountKeys = new Set([
   "encryptedtoken", "encryptedcredential", "encryptedrefreshtoken", "clientsecret", "appsecret", "codeverifier",
   "password", "sessiontoken", "sessiontokenhash", "authorization", "cookie",
   "webhooksecret", "encryptedwebhooksecret", "patreonwebhooksecret",
-  "xusage", "dpopprivatejwk", "dpopjwk", "mastodonclientsecret"
+  "xusage", "dpopprivatejwk", "dpopjwk", "mastodonclientsecret",
+  "consumerkey", "consumersecret", "woocommercesecret"
 ]);
 
 function scrubPublicAccountValue(value) {
@@ -18824,6 +19059,8 @@ function publicModel(model, session = null) {
   delete safe.blueskyDpopKeys;
   delete safe.mastodonOAuthStates;
   delete safe.mastodonOAuthClients;
+  delete safe.woocommerceOAuthStates;
+  delete safe.woocommerceCredentials;
   delete safe.oauthEvents;
   if (Array.isArray(safe.metaDeletionRequests)) {
     safe.metaDeletionRequests = safe.metaDeletionRequests.map(item => ({
@@ -18858,7 +19095,7 @@ function publicMetaHealth(health) {
 
 function mergeServerOnlyAccountFields(incoming, existing) {
   const merged = { ...incoming };
-  for (const key of ["credential", "refreshCredential", "token", "accessToken", "refreshToken", "oauthCode", "tokenType", "tokenExpiresAt", "webhookSecret", "dpopPrivateJwk", "pdsUrl", "authServerIssuer", "tokenEndpoint", "instanceOrigin"]) {
+  for (const key of ["credential", "refreshCredential", "token", "accessToken", "refreshToken", "oauthCode", "tokenType", "tokenExpiresAt", "webhookSecret", "dpopPrivateJwk", "pdsUrl", "authServerIssuer", "tokenEndpoint", "instanceOrigin", "storeUrl", "consumerKey", "consumerSecret"]) {
     if (existing?.[key] && !merged[key]) merged[key] = existing[key];
   }
   // X Pay-Per-Use counters are server-owned. A browser save must never zero or rewrite them.
@@ -23234,6 +23471,7 @@ function platformCopy(platform, campaign, profile, brandKit = {}) {
     pinterest: `Evergreen Pin concept:\n\n${brief}\n\nCreate a visual discovery angle, board fit, search phrase, and save-worthy promise that can keep working after launch day.`,
     shopify: `Campaign context: ${brief}\n\nConnect product links, offers, UTM tags, and proof signals so social activity can connect back to business outcomes.`,
     etsy: `Marketplace campaign angle:\n\n${brief}\n\nShape this around shop/listing context, buyer intent, handmade or product proof, and a clear reason to click through.`,
+    woocommerce: `Store campaign context:\n\n${brief}\n\nUse WooCommerce product and order signal so social activity can connect back to the self-hosted storefront.`,
     discord: `Community announcement:\n\n${brief}\n\nTurn this into a server-ready post with a short update, one useful behind-the-scenes detail, and a clear prompt for member replies. Keep it conversational, not broadcast-only.`
   };
   const brandLayers = [
@@ -24555,6 +24793,28 @@ async function route(req, res) {
       connectPath: "/api/oauth/mastodon/start",
       defaultInstance: "mastodon.social",
       scopes: ["read", "write:statuses"],
+      zeroPortalRegistration: true
+    });
+  }
+
+  if (url.pathname === "/api/oauth/woocommerce/status" && req.method === "GET") {
+    const sharedModel = await getModel();
+    const session = await sessionFromRequest(sharedModel, req);
+    const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    const account = session?.user ? await usableWooCommerceAccount(model, { user: session.user }) : null;
+    const connectionState = providerAccountConnectionState(account);
+    return json(res, 200, {
+      ok: true,
+      configured: true,
+      connected: connectionState.connected,
+      account: account ? publicAccount(account) : null,
+      connectionState,
+      redirectUri: woocommerceCallbackUri(),
+      returnUri: woocommerceReturnUri(),
+      connectPath: "/api/oauth/woocommerce/start",
+      scopes: ["read", "read_write"],
+      defaultScope: WOOCOMMERCE_DEFAULT_SCOPE,
+      appName: WOOCOMMERCE_APP_NAME,
       zeroPortalRegistration: true
     });
   }
@@ -26274,6 +26534,21 @@ async function route(req, res) {
         const failure = sanitizeMastodonOAuthError(error);
         return json(res, failure.status, failure);
       }
+    } else if (provider === "woocommerce") {
+      if (!session?.user) return json(res, 401, { ok: false, error: "Sign in before connecting WooCommerce." });
+      try {
+        const started = await issueWooCommerceOAuth({
+          model,
+          session,
+          storeUrl: url.searchParams.get("store") || url.searchParams.get("storeUrl") || url.searchParams.get("url") || "",
+          scope: url.searchParams.get("scope") || WOOCOMMERCE_DEFAULT_SCOPE
+        });
+        await saveModel(model);
+        return json(res, 200, { ok: true, url: started.authorizationUrl, storeUrl: started.storeUrl, scope: started.scope });
+      } catch (error) {
+        const failure = sanitizeWooCommerceOAuthError(error);
+        return json(res, error.status || failure.status, { ...failure, error: error.status === 401 ? error.message : failure.error });
+      }
     } else if (provider === "opusclip") {
       if (!session?.user) return json(res, 401, { ok: false, error: "Sign in before connecting OpusClip." });
       if (!hasActiveAppAccess(session.user)) return json(res, 402, { ok: false, error: "An active Social Cues subscription is required before using OpusClip." });
@@ -26697,6 +26972,171 @@ async function route(req, res) {
       provider: "mastodon",
       status: exchangeSucceeded ? "connected" : "error",
       title: exchangeSucceeded ? "Mastodon connected" : "Mastodon connection failed"
+    }), "/app");
+  }
+
+  if (url.pathname === "/api/oauth/woocommerce/start" && (req.method === "GET" || req.method === "POST")) {
+    const model = await getModel();
+    const session = await oauthStartSession(model, req);
+    if (!session?.user) {
+      if (req.method === "POST") return json(res, 401, { ok: false, error: "Sign in before connecting WooCommerce." });
+      return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then connect WooCommerce from inside the app.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    try {
+      const input = await readWooCommerceStartInput(req, url);
+      const started = await issueWooCommerceOAuth({ model, session, storeUrl: input.storeUrl, scope: input.scope });
+      await saveModel(model);
+      if (req.method === "POST") {
+        return json(res, 200, { ok: true, url: started.authorizationUrl, storeUrl: started.storeUrl, scope: started.scope });
+      }
+      res.writeHead(302, { Location: started.authorizationUrl });
+      return res.end();
+    } catch (error) {
+      const failure = sanitizeWooCommerceOAuthError(error);
+      if (req.method === "POST") return json(res, failure.status, failure);
+      return html(res, failure.status, `<h1>WooCommerce connection could not start</h1><p>${escapeHtml(failure.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+  }
+
+  if (url.pathname === "/api/oauth/woocommerce/callback" && req.method === "GET") {
+    return json(res, 405, { ok: false, error: "WooCommerce delivers store keys with a server-to-server POST." });
+  }
+
+  if (url.pathname === "/api/oauth/woocommerce/callback" && req.method === "POST") {
+    const sharedModel = await getModel();
+    let payload;
+    try {
+      payload = parseWooCommerceCallbackPayload(await bodyJson(req));
+    } catch (error) {
+      const failure = sanitizeWooCommerceOAuthError(error);
+      return json(res, failure.status, failure);
+    }
+    const stateCheck = consumeWooCommerceOAuthState(sharedModel, payload.userId, { kind: "callback" });
+    if (!stateCheck.ok) {
+      return json(res, stateCheck.status, { ok: false, error: stateCheck.error });
+    }
+    const pending = stateCheck.pending;
+    const owner = userFromOAuthRecord(sharedModel, pending, null);
+    if (!owner?.id) {
+      return json(res, 400, { ok: false, error: "WooCommerce workspace could not be recovered. Start the connection again." });
+    }
+    if (localWorkspacePersistence && requestModelContext.getStore()) {
+      requestModelContext.getStore().localActor = owner;
+    }
+    const model = await modelForSession({ user: owner }, sharedModel);
+    const ownerPatch = accountOwnerPatch(owner);
+    model.connectedAccounts = model.connectedAccounts || [];
+    let account = model.connectedAccounts.find(item => item.platform === "woocommerce" && ownedByUser(item, owner.id));
+    if (!account) {
+      account = { id: uid("acct"), platform: "woocommerce", name: "WooCommerce", handle: "", status: "not connected", connectedAt: null, ...ownerPatch };
+      model.connectedAccounts.push(account);
+    }
+    model.integrations = model.integrations || {};
+    let connected = false;
+    try {
+      const verified = await verifyWooCommerceCredentials({
+        storeUrl: pending.storeUrl,
+        consumerKey: payload.consumerKey,
+        consumerSecret: payload.consumerSecret,
+        fetchImpl: (...args) => fetch(...args)
+      });
+      const storeHost = new URL(verified.storeUrl).host;
+      account.status = "connected";
+      account.handle = storeHost;
+      account.name = storeHost || "WooCommerce";
+      account.displayName = storeHost || "WooCommerce";
+      account.connectedAt = new Date().toISOString();
+      account.oauthProvider = "woocommerce";
+      Object.assign(account, ownerPatch);
+      account.providerAccountId = verified.storeUrl;
+      account.storeUrl = verified.storeUrl;
+      account.scopes = [payload.keyPermissions || pending.scope || WOOCOMMERCE_DEFAULT_SCOPE];
+      account.credential = encryptedToken(payload.consumerKey);
+      account.refreshCredential = encryptedToken(payload.consumerSecret);
+      account.keyId = payload.keyId || "";
+      account.tokenType = "Basic";
+      account.connectionEvidence = `WooCommerce store keys verified for ${verified.storeUrl}.`;
+      clearProviderTokenErrors(account);
+      storeWooCommerceCredentials(sharedModel, owner, account);
+      storeWooCommerceCredentials(model, owner, account);
+      model.activeProviderAccounts = { ...(model.activeProviderAccounts || {}), woocommerce: account.providerAccountId };
+      model.integrations.woocommerce = "WooCommerce connected and store keys stored";
+      pending.connected = true;
+      pending.providerAccountId = account.providerAccountId;
+      connected = true;
+    } catch (exchangeError) {
+      account.status = "not connected";
+      account.connectedAt = null;
+      account.oauthProvider = "woocommerce";
+      Object.assign(account, ownerPatch);
+      account.connectionEvidence = "WooCommerce credential verification failed.";
+      model.integrations.woocommerce = account.connectionEvidence;
+      pending.connected = false;
+      pending.error = sanitizeWooCommerceClientError(exchangeError).error;
+    }
+    pruneWooCommerceOAuthStates(sharedModel);
+    sharedModel.woocommerceOAuthStates.push({
+      ...pending,
+      userIdToken: "",
+      callbackConsumedAt: new Date().toISOString()
+    });
+    if (owner && model !== sharedModel) {
+      model.woocommerceOAuthStates = cloneJson(sharedModel.woocommerceOAuthStates || []);
+      model.woocommerceCredentials = cloneJson(sharedModel.woocommerceCredentials || {});
+      model.oauthConsumedStates = cloneJson(sharedModel.oauthConsumedStates || []);
+    }
+    if (!localWorkspacePersistence) await saveModel(sharedModel);
+    await saveModelForUser(model, owner);
+    if (connected && owner) {
+      await confirmPersistedProviderAccount(owner, "woocommerce", account.providerAccountId, sharedModel, account);
+    }
+    if (!localWorkspacePersistence) await saveModel(sharedModel);
+    if (!connected) return json(res, 502, { ok: false, error: "WooCommerce store credentials could not be verified." });
+    return json(res, 200, { ok: true, connected: true });
+  }
+
+  if (url.pathname === "/api/oauth/woocommerce/return" && req.method === "GET") {
+    const sharedModel = await getModel();
+    const session = await sessionFromRequest(sharedModel, req);
+    if (!session?.user) {
+      return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then finish the WooCommerce connection from Accounts.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    const returnToken = url.searchParams.get("state") || "";
+    const success = url.searchParams.get("success");
+    const stateCheck = consumeWooCommerceOAuthState(sharedModel, returnToken, { kind: "return" });
+    if (!stateCheck.ok) {
+      if (!localWorkspacePersistence) await saveModel(sharedModel);
+      else await saveModelForUser(sharedModel, session.user);
+      return html(res, 400, oauthReturnBody("WooCommerce", stateCheck.error, {
+        provider: "woocommerce",
+        status: "error",
+        title: "WooCommerce return rejected"
+      }), "/app");
+    }
+    const pending = stateCheck.pending;
+    if (String(pending.userId || pending.ownerUserId || "") !== String(session.user.id)) {
+      if (!localWorkspacePersistence) await saveModel(sharedModel);
+      else await saveModelForUser(sharedModel, session.user);
+      return html(res, 403, oauthReturnBody("WooCommerce", "This WooCommerce return does not belong to the signed-in workspace.", {
+        provider: "woocommerce",
+        status: "error",
+        title: "WooCommerce return rejected"
+      }), "/app");
+    }
+    const model = await modelForSession(session, sharedModel);
+    if (model !== sharedModel) {
+      model.woocommerceOAuthStates = cloneJson(sharedModel.woocommerceOAuthStates || []);
+      model.oauthConsumedStates = cloneJson(sharedModel.oauthConsumedStates || []);
+    }
+    const account = await usableWooCommerceAccount(model, { user: session.user });
+    const connected = Boolean(account && providerAccountConnectionState(account).connected && success !== "0");
+    renewOAuthReturnSession(res, sharedModel, model, session.user, pending, req, session);
+    if (!localWorkspacePersistence) await saveModel(sharedModel);
+    else await saveModelForUser(model, session.user);
+    return html(res, 200, oauthReturnBody("WooCommerce", connected ? "WooCommerce store connected." : (pending.error || "WooCommerce did not finish connecting this store."), {
+      provider: "woocommerce",
+      status: connected ? "connected" : "error",
+      title: connected ? "WooCommerce connected" : "WooCommerce connection failed"
     }), "/app");
   }
 
@@ -33082,6 +33522,109 @@ async function route(req, res) {
     return json(res, 200, { ok: true, account: publicAccount(account), shop, listings: listings.results || listings });
   }
 
+  if (url.pathname === "/api/woocommerce/readiness" && req.method === "GET") {
+    const sharedModel = await getModel();
+    const session = await sessionFromRequest(sharedModel, req);
+    const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    const account = session?.user ? await usableWooCommerceAccount(model, { user: session.user }) : null;
+    const connectionState = providerAccountConnectionState(account);
+    return json(res, 200, {
+      ok: true,
+      ready: connectionState.connected,
+      configured: true,
+      connected: connectionState.connected,
+      account: account ? publicAccount(account) : null,
+      connectionState,
+      redirectUri: woocommerceCallbackUri(),
+      returnUri: woocommerceReturnUri(),
+      scopes: ["read", "read_write"],
+      defaultScope: WOOCOMMERCE_DEFAULT_SCOPE,
+      allowedUse: ["read product catalog", "read order signal", "build store summary for campaign context"],
+      portalStatus: "No WooCommerce developer portal registration is required.",
+      connectRoute: "/api/oauth/woocommerce/start",
+      missingEnv: [],
+      zeroPortalRegistration: true,
+      routes: ["/api/woocommerce/products", "/api/woocommerce/orders", "/api/woocommerce/store-summary"]
+    });
+  }
+
+  if (url.pathname === "/api/woocommerce/products" && req.method === "GET") {
+    const sharedModel = await getModel();
+    const session = await entitledSessionFromRequest(sharedModel, req);
+    if (runtimeMode === "vercel" && !session) return appAccessRequiredResponse(res);
+    if (!session?.user) return json(res, 401, { ok: false, error: "Sign in before reading WooCommerce products." });
+    const model = await modelForSession(session, sharedModel);
+    const account = await usableWooCommerceAccount(model, { user: session.user });
+    const credentials = woocommerceCredentialsForAccount(account, model, session.user) || woocommerceCredentialsForAccount(account, sharedModel, session.user);
+    if (!account || !isRealConnectedAccount(account) || !credentials?.consumerKey || !credentials?.consumerSecret) {
+      return json(res, 409, { ok: false, error: "Connect WooCommerce before Social Cues can read products.", connectRoute: "/api/oauth/woocommerce/start" });
+    }
+    try {
+      const result = await fetchWooCommerceProducts({
+        storeUrl: credentials.storeUrl || account.storeUrl || account.providerAccountId,
+        consumerKey: credentials.consumerKey,
+        consumerSecret: credentials.consumerSecret,
+        perPage: url.searchParams.get("per_page") || 20,
+        fetchImpl: (...args) => fetch(...args)
+      });
+      return json(res, 200, { ok: true, account: publicAccount(account), storeUrl: result.storeUrl, products: result.products });
+    } catch (error) {
+      const failure = sanitizeWooCommerceClientError(error);
+      return json(res, failure.status === 400 ? 502 : failure.status, { ok: false, error: failure.error });
+    }
+  }
+
+  if (url.pathname === "/api/woocommerce/orders" && req.method === "GET") {
+    const sharedModel = await getModel();
+    const session = await entitledSessionFromRequest(sharedModel, req);
+    if (runtimeMode === "vercel" && !session) return appAccessRequiredResponse(res);
+    if (!session?.user) return json(res, 401, { ok: false, error: "Sign in before reading WooCommerce orders." });
+    const model = await modelForSession(session, sharedModel);
+    const account = await usableWooCommerceAccount(model, { user: session.user });
+    const credentials = woocommerceCredentialsForAccount(account, model, session.user) || woocommerceCredentialsForAccount(account, sharedModel, session.user);
+    if (!account || !isRealConnectedAccount(account) || !credentials?.consumerKey || !credentials?.consumerSecret) {
+      return json(res, 409, { ok: false, error: "Connect WooCommerce before Social Cues can read orders.", connectRoute: "/api/oauth/woocommerce/start" });
+    }
+    try {
+      const result = await fetchWooCommerceOrders({
+        storeUrl: credentials.storeUrl || account.storeUrl || account.providerAccountId,
+        consumerKey: credentials.consumerKey,
+        consumerSecret: credentials.consumerSecret,
+        perPage: url.searchParams.get("per_page") || 20,
+        fetchImpl: (...args) => fetch(...args)
+      });
+      return json(res, 200, { ok: true, account: publicAccount(account), storeUrl: result.storeUrl, orders: result.orders });
+    } catch (error) {
+      const failure = sanitizeWooCommerceClientError(error);
+      return json(res, failure.status === 400 ? 502 : failure.status, { ok: false, error: failure.error });
+    }
+  }
+
+  if (url.pathname === "/api/woocommerce/store-summary" && req.method === "GET") {
+    const sharedModel = await getModel();
+    const session = await entitledSessionFromRequest(sharedModel, req);
+    if (runtimeMode === "vercel" && !session) return appAccessRequiredResponse(res);
+    if (!session?.user) return json(res, 401, { ok: false, error: "Sign in before reading the WooCommerce store summary." });
+    const model = await modelForSession(session, sharedModel);
+    const account = await usableWooCommerceAccount(model, { user: session.user });
+    const credentials = woocommerceCredentialsForAccount(account, model, session.user) || woocommerceCredentialsForAccount(account, sharedModel, session.user);
+    if (!account || !isRealConnectedAccount(account) || !credentials?.consumerKey || !credentials?.consumerSecret) {
+      return json(res, 409, { ok: false, error: "Connect WooCommerce before Social Cues can read the store summary.", connectRoute: "/api/oauth/woocommerce/start" });
+    }
+    try {
+      const summary = await fetchWooCommerceStoreSummary({
+        storeUrl: credentials.storeUrl || account.storeUrl || account.providerAccountId,
+        consumerKey: credentials.consumerKey,
+        consumerSecret: credentials.consumerSecret,
+        fetchImpl: (...args) => fetch(...args)
+      });
+      return json(res, 200, { ok: true, account: publicAccount(account), summary });
+    } catch (error) {
+      const failure = sanitizeWooCommerceClientError(error);
+      return json(res, failure.status === 400 ? 502 : failure.status, { ok: false, error: failure.error });
+    }
+  }
+
   if (url.pathname === "/api/etsy/receipts" && req.method === "GET") {
     const sharedModel = await getModel();
     const session = await entitledSessionFromRequest(sharedModel, req);
@@ -35116,6 +35659,28 @@ async function route(req, res) {
     }
   }
 
+  if (url.pathname === "/api/woocommerce/disconnect" && req.method === "POST") {
+    const sharedModel = await getModel();
+    const session = await hostedWriteRequiresSession(req, sharedModel);
+    if (!session) return json(res, 401, { ok: false, error: "Sign in before disconnecting a social account." });
+    const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    const matches = (model.connectedAccounts || []).filter(item => item.platform === "woocommerce" && (!session?.user || ownedByUser(item, session.user.id)));
+    for (const item of matches) {
+      clearWooCommerceCredentials(model, session.user, item);
+      clearWooCommerceCredentials(sharedModel, session.user, item);
+      item.status = "not connected";
+      item.connectedAt = null;
+      item.connected = false;
+      item.connectionEvidence = "disconnected by user";
+      for (const key of ["credential", "refreshCredential", "providerAccountId", "storeUrl", "scopes", "profile", "keyId", "consumerKey", "consumerSecret"]) delete item[key];
+    }
+    if (!matches.length) clearWooCommerceCredentials(sharedModel, session.user, {});
+    if (!localWorkspacePersistence) await saveModel(sharedModel);
+    await saveModelForUser(model, session.user);
+    const normalizedCleanup = session?.user ? await clearNormalizedProviderRowsForPlatform(session.user, "woocommerce") : null;
+    return json(res, 200, { ok: true, connected: false, account: matches[0] ? publicAccount(matches[0]) : null, normalizedCleanup });
+  }
+
   if ((url.pathname === "/api/bluesky/disconnect" || url.pathname === "/api/mastodon/disconnect") && req.method === "POST") {
     const platform = url.pathname.includes("bluesky") ? "bluesky" : "mastodon";
     const sharedModel = await getModel();
@@ -35672,11 +36237,15 @@ async function route(req, res) {
     }
     if (input.status === "not connected" || input.disconnect === true) {
       const matches = model.connectedAccounts.filter(item => item.platform === platform && (!session?.user || ownedByUser(item, session.user.id) || !hasOwnerMarker(item)));
-      const clearKeys = ["credential", "refreshCredential", "token", "accessToken", "refreshToken", "oauthCode", "providerAccountId", "tokenType", "tokenExpiresAt", "refreshTokenExpiresAt", "profile", "scopes", "tokenStored", "connected", "needsReconnect", "lastTokenError", "refreshError", "tiktokPublishReceipts", "publicPostId", "postId", "providerPostId", "publishedUrl", "dpopPrivateJwk", "pdsUrl", "authServerIssuer", "tokenEndpoint", "instanceOrigin"];
+      const clearKeys = ["credential", "refreshCredential", "token", "accessToken", "refreshToken", "oauthCode", "providerAccountId", "tokenType", "tokenExpiresAt", "refreshTokenExpiresAt", "profile", "scopes", "tokenStored", "connected", "needsReconnect", "lastTokenError", "refreshError", "tiktokPublishReceipts", "publicPostId", "postId", "providerPostId", "publishedUrl", "dpopPrivateJwk", "pdsUrl", "authServerIssuer", "tokenEndpoint", "instanceOrigin", "storeUrl", "keyId", "consumerKey", "consumerSecret"];
       for (const item of matches.length ? matches : [account]) {
         if (platform === "bluesky") {
           clearBlueskyDpopKey(model, session?.user || {}, item);
           clearBlueskyDpopKey(sharedModel, session?.user || {}, item);
+        }
+        if (platform === "woocommerce") {
+          clearWooCommerceCredentials(model, session?.user || {}, item);
+          clearWooCommerceCredentials(sharedModel, session?.user || {}, item);
         }
         item.status = "not connected";
         item.connectedAt = null;
@@ -35689,9 +36258,9 @@ async function route(req, res) {
           delete item[key];
         }
       }
-      if (platform === "bluesky" && !localWorkspacePersistence) await saveModel(sharedModel);
+      if ((platform === "bluesky" || platform === "woocommerce") && !localWorkspacePersistence) await saveModel(sharedModel);
       const cleanup = input.disabled ? clearProviderWorkspaceCache(model, session?.user || null, platform) : null;
-      const normalizedCleanup = input.disabled && session?.user ? await clearNormalizedProviderRowsForPlatform(session.user, platform) : null;
+      const normalizedCleanup = (input.disabled || platform === "woocommerce") && session?.user ? await clearNormalizedProviderRowsForPlatform(session.user, platform) : null;
       await saveModelForUser(model, session?.user || null);
       return json(res, 200, { ok: true, account: publicAccount(account), cleanup, normalizedCleanup });
     }
@@ -35712,7 +36281,8 @@ async function route(req, res) {
         pinterest: "/api/oauth/pinterest/start",
         canva: "/api/oauth/canva/start",
         etsy: "/api/oauth/etsy/start",
-        shopify: "/api/oauth/shopify/start"
+        shopify: "/api/oauth/shopify/start",
+        woocommerce: "/api/oauth/woocommerce/start"
       }
     });
   }

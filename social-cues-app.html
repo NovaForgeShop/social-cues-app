@@ -2991,6 +2991,7 @@
       { id: "canva", name: "Canva", accent: "#00c4cc", bestTime: "Creative review", connector: "Canva Connect API", fit: "Brand assets, designs, folders, comments, exports, imports, and creative handoff", tags: ["designs", "brand assets", "folders", "creative handoff"] },
       { id: "shopify", name: "Shopify", accent: "#95bf47", bestTime: "2:20 PM", connector: "Shopify Admin API", fit: "Products, offers, marketing events, and storefront outcomes", tags: ["products", "marketing events", "UTM", "conversion signal"] },
       { id: "etsy", name: "Etsy", accent: "#f56400", bestTime: "3:40 PM", connector: "Etsy Open API", fit: "Shop/listing signal for maker commerce campaigns", tags: ["shops", "listings", "maker commerce", "marketplace"] },
+      { id: "woocommerce", name: "WooCommerce", accent: "#7f54b3", bestTime: "2:50 PM", connector: "WooCommerce REST API", fit: "Self-hosted store products, orders, and commerce signal", tags: ["products", "orders", "storefront", "woocommerce"] },
       { id: "linkedin", name: "LinkedIn", accent: "#0a66c2", bestTime: "9:15 AM", connector: "LinkedIn OpenID / Community APIs", fit: "Member identity, Company authority, professional community, and B2B signal", tags: ["member identity", "company page", "professional community", "B2B"] },
       { id: "patreon", name: "Patreon", accent: "#f96854", bestTime: "Member-led", connector: "Patreon API v2", fit: "Membership, tier, retention, and creator-post intelligence", tags: ["members", "tiers", "retention", "creator posts"] },
       { id: "twitch", name: "Twitch", accent: "#9146ff", bestTime: "7:00 PM", connector: "Twitch API", fit: "Livestream moments, clips, creator community, and channel signal", tags: ["clips", "creator channel", "stream moments", "community"] },
@@ -3021,6 +3022,7 @@
       { id: "google_growth", account: "Google Account with access to the intended business properties", prepare: "Confirm access to the correct GA4 property, Search Console site, Google Ads account, and YouTube channel. Each Google product has its own property or account selection and API approval.", actsAs: "The selected Google properties", linkage: "One Google login can expose several unrelated properties; each must be bound explicitly." },
       { id: "shopify", account: "The Shopify store owner or authorized staff account", prepare: "Enter the exact store domain and authorize installation with an account allowed to approve app access. Select the store that owns the products, customers, and marketing events for this workspace.", actsAs: "The selected Shopify store", linkage: "A Shopify partner login is not the customer store; each store authorizes its own installation." },
       { id: "etsy", account: "Etsy seller account that owns the shop", prepare: "Authorize the member account that owns the intended Etsy shop. Listing management needs listing scopes, while orders and receipts require transaction access.", actsAs: "The selected Etsy shop", linkage: "The Etsy member signs in; the shop ID is the commerce asset Social Cues uses." },
+      { id: "woocommerce", account: "WooCommerce store administrator on the creator's own WordPress site", prepare: "Enter the store URL, then approve Social Cues on the WooCommerce authorize screen. No WooCommerce developer portal registration is required.", actsAs: "The selected WooCommerce store", linkage: "The store owner approves 1-click auth; Social Cues stores the returned REST keys on the server only." },
       { id: "canva", account: "Canva account that owns the brand designs and folders", prepare: "Authorize the account or team containing the intended brand assets, templates, folders, and exports. Select the correct Canva team when the user belongs to more than one.", actsAs: "The authorized Canva user or team asset library", linkage: "Canva Connect account access is separate from the Social Cues Canva developer application." },
       { id: "comment_to_dm", account: "Facebook Page or Instagram professional account already connected by Meta or Instagram Login", prepare: "Connect the Page or Instagram account that should send Private Replies. No ManyChat API key is required.", actsAs: "The selected Facebook Page or Instagram professional account", linkage: "Comment-to-DM uses the existing Meta / Instagram OAuth tokens stored for this workspace." },
       { id: "elevenlabs", account: "Platform-funded Social Cues voiceovers; no customer ElevenLabs key is required", prepare: "Open Campaign Studio and generate an approval-gated voiceover. Advanced: Use your own ElevenLabs API key only if this workspace wants a separate customer-owned restricted API key.", actsAs: "The Social Cues platform voice workspace, or the customer's ElevenLabs workspace when an optional own key is connected", linkage: "Monthly character metering stays server-owned. Social Cues never needs an ElevenLabs password." },
@@ -3129,6 +3131,7 @@
         publishingQueue: "Supabase queue ready",
         shopify: "Partner app setup pending",
         etsy: "Developer app setup pending",
+        woocommerce: "1-click store auth ready",
         linkedin: "OpenID Connect product approval pending",
         patreon: "Developer client setup pending",
         snapchat: "Approval-gated backlog",
@@ -3322,6 +3325,15 @@
         backend: "ETSY_CLIENT_ID, ETSY_CLIENT_SECRET",
         endpoint: "/api/etsy/readiness",
         firstUse: "Use listing/shop data to shape marketplace-ready social campaigns."
+      },
+      {
+        id: "woocommerce",
+        name: "WooCommerce",
+        accent: "#7f54b3",
+        role: "1-click store authorization, product context, order signal, and self-hosted commerce campaign context.",
+        backend: "No portal registration. Store URL + /wc-auth/v1/authorize",
+        endpoint: "/api/woocommerce/readiness",
+        firstUse: "Enter a WooCommerce store URL, approve Social Cues, then read products and orders."
       },
       {
         id: "linkedin",
@@ -3591,6 +3603,20 @@
         ]
       },
       {
+        id: "woocommerce",
+        name: "WooCommerce",
+        accent: "#7f54b3",
+        description: "1-click store auth, product catalog, orders, and store summary.",
+        connectRoute: "/api/oauth/woocommerce/start",
+        checks: [
+          { label: "OAuth status", route: "/api/oauth/woocommerce/status" },
+          { label: "Readiness", route: "/api/woocommerce/readiness" },
+          { label: "Products", route: "/api/woocommerce/products" },
+          { label: "Orders", route: "/api/woocommerce/orders" },
+          { label: "Store summary", route: "/api/woocommerce/store-summary" }
+        ]
+      },
+      {
         id: "linkedin",
         name: "LinkedIn",
         accent: "#0a66c2",
@@ -3731,7 +3757,7 @@
     ];
 
     let model = loadModel();
-    let metaState = { loading: SERVER_MODE, error: "", capabilities: [], accounts: [], providerAccounts: null, metaConnection: null, diagnostic: null, xAccount: null, tiktokAccount: null, youtubeAccount: null, twitchAccount: null, pinterestStatus: null, canvaStatus: null, shopifyStatus: null, etsyStatus: null, linkedinStatus: null, linkedinPosts: null, linkedinComments: null, linkedinAnalytics: null, linkedinWebhook: null, patreonStatus: null, patreonIdentity: null, patreonCampaigns: null, patreonMembers: null, patreonPosts: null, patreonWebhook: null, manychatStatus: null, elevenlabsStatus: null, heygenStatus: null, heygenJobs: null, heygenVersions: null, opusclipStatus: null, vizardStatus: null, redditStatus: null, adsFundingStatus: null, threadsStatus: null, googleSuite: null, googleBusinessStatus: null, discordStatus: null, discordBotStatus: null, discordCommandsStatus: null, discordCommands: null, discordPreflight: null, services: [], integrationsStatus: null, providerTruth: null, acceptanceLedger: null, connectionLog: null, ownershipQueue: null, providerState: null, publishQueue: null, analyticsSnapshots: null, automationStatus: null, securityAudit: null, capabilityDepth: null, setupFields: null, testPanel: null };
+    let metaState = { loading: SERVER_MODE, error: "", capabilities: [], accounts: [], providerAccounts: null, metaConnection: null, diagnostic: null, xAccount: null, tiktokAccount: null, youtubeAccount: null, twitchAccount: null, pinterestStatus: null, canvaStatus: null, shopifyStatus: null, etsyStatus: null, woocommerceStatus: null, linkedinStatus: null, linkedinPosts: null, linkedinComments: null, linkedinAnalytics: null, linkedinWebhook: null, patreonStatus: null, patreonIdentity: null, patreonCampaigns: null, patreonMembers: null, patreonPosts: null, patreonWebhook: null, manychatStatus: null, elevenlabsStatus: null, heygenStatus: null, heygenJobs: null, heygenVersions: null, opusclipStatus: null, vizardStatus: null, redditStatus: null, adsFundingStatus: null, threadsStatus: null, googleSuite: null, googleBusinessStatus: null, discordStatus: null, discordBotStatus: null, discordCommandsStatus: null, discordCommands: null, discordPreflight: null, services: [], integrationsStatus: null, providerTruth: null, acceptanceLedger: null, connectionLog: null, ownershipQueue: null, providerState: null, publishQueue: null, analyticsSnapshots: null, automationStatus: null, securityAudit: null, capabilityDepth: null, setupFields: null, testPanel: null };
     let onboardingEditMode = false;
     let onboardingFormHydrated = false;
     let onboardingRequirementsSignature = "";
@@ -3828,6 +3854,7 @@
         { id: "heygen-versions", name: "HeyGen video versions", provider: "HeyGen", route: "/api/heygen/versions", readinessRoute: "/api/heygen/readiness", connectPlatform: "heygen", detail: "Immutable generated-video versions and lineage for this workspace." },
         { id: "shopify-products", name: "Shopify products", provider: "Shopify", route: "/api/shopify/products", readinessRoute: "/api/shopify/readiness", connectPlatform: "shopify", detail: "Store products available as campaign sources." },
         { id: "etsy-listings", name: "Etsy listings", provider: "Etsy", route: "/api/etsy/listings", readinessRoute: "/api/etsy/readiness", connectPlatform: "etsy", detail: "Marketplace listings available as campaign sources." },
+        { id: "woocommerce-products", name: "WooCommerce products", provider: "WooCommerce", route: "/api/woocommerce/products", readinessRoute: "/api/woocommerce/readiness", connectPlatform: "woocommerce", detail: "Self-hosted store products available as campaign sources." },
         { id: "google-business", name: "Google Business Profile", provider: "Google", route: "/api/google/business/readiness", readinessRoute: "/api/google/business/readiness", connectPlatform: "google_business", detail: "Managed locations and the currently available Business Profile lanes." },
         { id: "launch-assets", name: "Social Cues launch media", provider: "Social Cues", route: "/api/media/public-assets", detail: "Approved public launch assets available for campaigns." }
       ],
@@ -3850,6 +3877,9 @@
         { id: "etsy-shops", name: "Etsy shops", provider: "Etsy", route: "/api/etsy/shops", detail: "Shops connected to the selected Etsy identity." },
         { id: "etsy-listings", name: "Etsy listings", provider: "Etsy", route: "/api/etsy/listings", detail: "Listing details for marketplace campaigns." },
         { id: "etsy-receipts", name: "Etsy receipts", provider: "Etsy", route: "/api/etsy/receipts", detail: "Order signal available through the granted Etsy scopes." },
+        { id: "woocommerce-products", name: "WooCommerce products", provider: "WooCommerce", route: "/api/woocommerce/products", detail: "Products available from the connected WooCommerce store." },
+        { id: "woocommerce-orders", name: "WooCommerce orders", provider: "WooCommerce", route: "/api/woocommerce/orders", detail: "Order signal available through the granted WooCommerce keys." },
+        { id: "woocommerce-summary", name: "WooCommerce store summary", provider: "WooCommerce", route: "/api/woocommerce/store-summary", detail: "Store identity and commerce metrics for campaign context." },
         { id: "meta-business", name: "Meta business assets", provider: "Meta", route: "/api/meta/business/assets", detail: "Businesses and commercial assets permitted by Meta." },
         { id: "meta-leads", name: "Meta leads", provider: "Meta", route: "/api/meta/leads", detail: "Lead Ads data when leads_retrieval is approved." },
         { id: "meta-catalog", name: "Meta catalog", provider: "Meta", route: "/api/meta/catalog/readiness", detail: "Catalog and Instagram Shopping readiness." },
@@ -3941,7 +3971,7 @@
       const hasAny = values => values.some(value => selected.has(value));
       return {
         automation: hasAny(["comment_to_dm", "instagram", "facebook", "discord", "reddit"]) || ["community", "leads", "support"].some(value => goals.has(value)),
-        commerce: hasAny(["shopify", "etsy", "patreon"]),
+        commerce: hasAny(["shopify", "etsy", "woocommerce", "patreon"]),
         ads: hasAny(["facebook", "instagram", "x", "tiktok", "youtube", "linkedin", "pinterest"]) && ["awareness", "leads", "sales"].some(value => goals.has(value)),
         responses: hasAny(["facebook", "instagram", "threads", "x", "youtube", "tiktok", "linkedin", "discord", "reddit", "comment_to_dm", "instagram", "facebook"]) || ["community", "support"].some(value => goals.has(value))
       };
@@ -4024,6 +4054,7 @@
       next.integrations.resend = next.integrations.resend || "Needed for signup email";
       next.integrations.shopify = next.integrations.shopify || "Partner app setup pending";
       next.integrations.etsy = next.integrations.etsy || "Developer app setup pending";
+      next.integrations.woocommerce = next.integrations.woocommerce || "1-click store auth ready";
       next.integrations.linkedin = next.integrations.linkedin || "Company Page verification pending";
       next.integrations.snapchat = "Approval-gated backlog";
       next.integrations.twitch = next.integrations.twitch || "Developer app setup pending";
@@ -4670,7 +4701,8 @@
         twitch: value => /^\d{5,}$/.test(value),
         discord: value => /^\d{5,}$/.test(value),
         etsy: value => /^\d{5,}$/.test(value),
-        shopify: value => /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/i.test(value)
+        shopify: value => /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/i.test(value),
+        woocommerce: value => /^https:\/\/[a-z0-9][a-z0-9.-]*[a-z0-9](?::\d+)?$/i.test(value) || /^[a-z0-9][a-z0-9.-]*[a-z0-9]$/i.test(value)
       };
       const verified = validators[platform] ? validators[platform](providerAccountId) : true;
       return { verified, reason: verified ? "verified-provider-identity" : "invalid-provider-identity", platform, providerAccountId };
@@ -4731,6 +4763,7 @@
         source.canvaStatus?.account,
         source.shopifyStatus?.account,
         source.etsyStatus?.account,
+        source.woocommerceStatus?.account,
         source.linkedinStatus?.account,
         source.patreonStatus?.account,
         source.manychatStatus?.profileAccount,
@@ -7354,6 +7387,39 @@
       saveModel("Saved appearance and language.");
     }
 
+    async function startWooCommerceOAuth() {
+      try {
+        const input = document.querySelector("[data-woocommerce-connect] input[name='storeUrl']");
+        const storeUrl = String(input?.value || metaState.woocommerceStatus?.account?.storeUrl || "").trim();
+        if (!storeUrl) throw new Error("Enter the WooCommerce store URL before connecting.");
+        const response = await authedFetch(`/api/oauth/connect-url?provider=woocommerce&store=${encodeURIComponent(storeUrl)}`);
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || data.ok === false) throw new Error(data.error || "WooCommerce did not return a connect URL.");
+        if (data.url) {
+          window.location.assign(data.url);
+          return;
+        }
+        throw new Error("WooCommerce did not return a connect URL.");
+      } catch (error) {
+        alert(error.message || "Sign in before connecting WooCommerce.");
+      }
+    }
+
+    async function disconnectWooCommerceAccount() {
+      try {
+        const response = await authedFetch("/api/woocommerce/disconnect", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}"
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || data.ok === false) throw new Error(data.error || "WooCommerce could not be disconnected.");
+        await refreshMetaState();
+      } catch (error) {
+        alert(error.message || "Sign in before disconnecting WooCommerce.");
+      }
+    }
+
     async function startProviderOAuth(provider, platform = provider) {
       try {
         const response = await authedFetch(`/api/oauth/connect-url?provider=${encodeURIComponent(provider)}&platform=${encodeURIComponent(platform)}`);
@@ -7412,6 +7478,10 @@
       }
       if (SERVER_MODE && platform === "shopify") {
         startProviderOAuth("shopify", "shopify");
+        return;
+      }
+      if (SERVER_MODE && platform === "woocommerce") {
+        startWooCommerceOAuth();
         return;
       }
       if (SERVER_MODE && ["linkedin", "patreon"].includes(platform)) {
@@ -8201,7 +8271,7 @@
     const quickPostDistributionPlatformIds = [
       "facebook", "instagram", "threads", "youtube", "tiktok", "x", "bluesky", "mastodon",
       "reddit", "patreon", "linkedin", "pinterest", "discord",
-      "google_business", "shopify", "etsy", "twitch"
+      "google_business", "shopify", "etsy", "woocommerce", "twitch"
     ];
 
     const quickPostNativeQueuePlatformIds = new Set([
@@ -9000,7 +9070,7 @@
         const assets = healthResponse.ok
           ? await healthResponse.json()
           : await authedFetch("/api/meta/assets").then(response => response.json());
-        const [diagnosticResponse, metaOAuthResponse, instagramAssetsResponse, threadsResponse, xResponse, blueskyResponse, mastodonResponse, tiktokResponse, youtubeResponse, pinterestResponse, canvaResponse, shopifyResponse, etsyResponse, linkedinResponse, linkedinPostsResponse, linkedinCommentsResponse, linkedinAnalyticsResponse, linkedinWebhookResponse, patreonResponse, patreonIdentityResponse, patreonCampaignsResponse, patreonMembersResponse, patreonPostsResponse, patreonWebhookResponse, twitchResponse, discordResponse, discordBotResponse, discordCommandsStatusResponse, discordCommandsResponse, discordPreflightResponse, manychatResponse, elevenlabsResponse, heygenResponse, heygenJobsResponse, heygenVersionsResponse, opusclipResponse, redditResponse, googleSuiteResponse, googleBusinessResponse, providerTruthResponse, acceptanceLedgerResponse, providerAssetMapResponse, providerAccountsResponse, connectionLogResponse, oauthDebugLogResponse, ownershipQueueResponse, providerStateResponse, publishQueueResponse, analyticsSnapshotsResponse, automationResponse, integrationsResponse, securityResponse, capabilityDepthResponse, setupFieldsResponse, testPanelResponse, metaCommentsResponse, metaMessagesResponse, youtubeCommentsResponse, threadsReactionsResponse, threadsInsightsResponse, xEngagementResponse, xEngagementLiveResponse, discordCommunityResponse, discordMessagesResponse, renderJobsResponse, adsFundingResponse] = await Promise.all([
+        const [diagnosticResponse, metaOAuthResponse, instagramAssetsResponse, threadsResponse, xResponse, blueskyResponse, mastodonResponse, tiktokResponse, youtubeResponse, pinterestResponse, canvaResponse, shopifyResponse, etsyResponse, woocommerceResponse, linkedinResponse, linkedinPostsResponse, linkedinCommentsResponse, linkedinAnalyticsResponse, linkedinWebhookResponse, patreonResponse, patreonIdentityResponse, patreonCampaignsResponse, patreonMembersResponse, patreonPostsResponse, patreonWebhookResponse, twitchResponse, discordResponse, discordBotResponse, discordCommandsStatusResponse, discordCommandsResponse, discordPreflightResponse, manychatResponse, elevenlabsResponse, heygenResponse, heygenJobsResponse, heygenVersionsResponse, opusclipResponse, redditResponse, googleSuiteResponse, googleBusinessResponse, providerTruthResponse, acceptanceLedgerResponse, providerAssetMapResponse, providerAccountsResponse, connectionLogResponse, oauthDebugLogResponse, ownershipQueueResponse, providerStateResponse, publishQueueResponse, analyticsSnapshotsResponse, automationResponse, integrationsResponse, securityResponse, capabilityDepthResponse, setupFieldsResponse, testPanelResponse, metaCommentsResponse, metaMessagesResponse, youtubeCommentsResponse, threadsReactionsResponse, threadsInsightsResponse, xEngagementResponse, xEngagementLiveResponse, discordCommunityResponse, discordMessagesResponse, renderJobsResponse, adsFundingResponse] = await Promise.all([
           authedFetch("/api/meta/diagnostic-agent"),
           authedFetch("/api/oauth/meta/status"),
           authedFetch("/api/meta/instagram/accounts"),
@@ -9014,6 +9084,7 @@
           authedFetch("/api/canva/readiness"),
           authedFetch("/api/shopify/readiness"),
           authedFetch("/api/etsy/readiness"),
+          authedFetch("/api/woocommerce/readiness"),
           authedFetch("/api/linkedin/readiness"),
           authedFetch("/api/linkedin/posts"),
           authedFetch("/api/linkedin/comments"),
@@ -9087,6 +9158,7 @@
         const canvaStatus = await readRouteJson(canvaResponse);
         const shopifyStatus = await readRouteJson(shopifyResponse);
         const etsyStatus = await readRouteJson(etsyResponse);
+        const woocommerceStatus = await readRouteJson(woocommerceResponse);
         const linkedinStatus = await readRouteJson(linkedinResponse);
         const linkedinPosts = await readRouteJson(linkedinPostsResponse);
         const linkedinComments = await readRouteJson(linkedinCommentsResponse);
@@ -9170,6 +9242,7 @@
           canvaStatus,
           shopifyStatus,
           etsyStatus,
+          woocommerceStatus,
           linkedinStatus,
           linkedinPosts,
           linkedinComments,
@@ -14627,7 +14700,7 @@
 
     const customerAccountPlatformIds = new Set([
       "facebook", "instagram", "threads", "youtube", "x", "bluesky", "mastodon", "tiktok",
-      "google_growth", "google_business", "pinterest", "canva", "shopify", "etsy", "linkedin", "patreon", "twitch", "discord", "comment_to_dm", "elevenlabs", "heygen", "opusclip", "reddit"
+      "google_growth", "google_business", "pinterest", "canva", "shopify", "etsy", "woocommerce", "linkedin", "patreon", "twitch", "discord", "comment_to_dm", "elevenlabs", "heygen", "opusclip", "reddit"
     ]);
 
     function providerCustomerSummary(platform = {}, account = null, truth = {}, connection = {}, readiness = {}) {
@@ -14917,6 +14990,16 @@
         const manychatConnectForm = "";
         const manychatProfileForm = "";
         const manychatSetupHint = platform.id === "comment_to_dm" ? `<div class="notice"><strong>Uses existing Meta / Instagram Login.</strong> Connect Facebook or Instagram in Accounts, then add keyword rules in Responses. No ManyChat API key is required.</div>` : "";
+        const woocommerceConnectForm = platform.id === "woocommerce" ? `
+          <form data-woocommerce-connect>
+            <label>
+              <span>WooCommerce store URL</span>
+              <input name="storeUrl" type="text" autocomplete="off" spellcheck="false" required placeholder="https://mystore.com">
+            </label>
+            <button type="submit" class="primary">Connect WooCommerce</button>
+            ${connected ? `<button type="button" data-woocommerce-disconnect>Disconnect</button>` : ""}
+          </form>
+        ` : "";
         const elevenlabsConnectForm = platform.id === "elevenlabs" ? `
           <details class="manychat-connect-form">
             <summary>Advanced: Use your own ElevenLabs API key</summary>
@@ -14943,11 +15026,12 @@
           ${manychatConnectForm}
           ${manychatProfileForm}
           ${elevenlabsConnectForm}
+          ${woocommerceConnectForm}
           <div class="variant-tools">
-            ${primaryAction.route ? `<button class="connector-route" data-route="${escapeHtml(primaryAction.route)}">${escapeHtml(primaryAction.label)}</button>` : ""}
+            ${primaryAction.route && platform.id !== "woocommerce" ? `<button class="connector-route" data-route="${escapeHtml(primaryAction.route)}">${escapeHtml(primaryAction.label)}</button>` : ""}
             ${primaryAction.gateLabel ? `<span class="tag">${escapeHtml(primaryAction.gateLabel)}</span>` : ""}
             ${readiness.statusRoute && readiness.statusRoute !== primaryAction.route ? `<button class="connector-route" data-route="${escapeHtml(readiness.statusRoute)}">Refresh status</button>` : ""}
-            ${connected && ["youtube", "facebook", "instagram", "x", "tiktok", "pinterest", "linkedin", "patreon", "twitch", "discord", "etsy", "shopify", "canva"].includes(platform.id) ? `<button data-account-action="connect" data-platform="${escapeHtml(platform.id)}">${addLabel}</button>` : ""}
+            ${connected && ["youtube", "facebook", "instagram", "x", "tiktok", "pinterest", "linkedin", "patreon", "twitch", "discord", "etsy", "shopify", "woocommerce", "canva"].includes(platform.id) ? `<button data-account-action="connect" data-platform="${escapeHtml(platform.id)}">${addLabel}</button>` : ""}
             ${known ? `<button class="toggle-button" aria-pressed="${laneActive ? "true" : "false"}" data-account-action="toggle" data-platform="${escapeHtml(actionPlatform)}" title="Turning this account off clears its cached data and stored token evidence from this workspace.">${laneActive ? "Active" : "Off"}</button>` : ""}
           </div>
         </article>`;
@@ -15037,6 +15121,13 @@
       }
 
       const accountSetupPlatforms = [...availablePlatforms, ...setupGatedPlatforms];
+      const wooCommerceSetup = accountSetupPlatforms.find(platform => platform.id === "woocommerce");
+      if (wooCommerceSetup) {
+        const withoutWooCommerce = accountSetupPlatforms.filter(platform => platform.id !== "woocommerce");
+        const etsyIndex = withoutWooCommerce.findIndex(platform => platform.id === "etsy");
+        withoutWooCommerce.splice(etsyIndex >= 0 ? etsyIndex + 1 : withoutWooCommerce.length, 0, wooCommerceSetup);
+        accountSetupPlatforms.splice(0, accountSetupPlatforms.length, ...withoutWooCommerce);
+      }
       const availableConnections = accountSetupPlatforms.length ? `
         <details class="account-available">
           <summary><strong>Add or set up accounts</strong><span>${escapeHtml(`${availablePlatforms.length} connectable, ${setupGatedPlatforms.length} setup gated`)}</span></summary>
@@ -15383,6 +15474,7 @@
         canva: metaState.canvaStatus,
         shopify: metaState.shopifyStatus,
         etsy: metaState.etsyStatus,
+        woocommerce: metaState.woocommerceStatus,
         linkedin: metaState.linkedinStatus,
         patreon: metaState.patreonStatus,
         twitch: metaState.twitchStatus,
@@ -15993,6 +16085,28 @@
         };
       }
 
+      if (platform.id === "woocommerce") {
+        const woocommerceAccount = metaState.woocommerceStatus?.connected === false ? null : (metaState.woocommerceStatus?.account || account);
+        if (woocommerceAccount && (woocommerceAccount.connected || isRealConnectedAccount(woocommerceAccount))) {
+          return {
+            label: "connected",
+            pill: "published",
+            detail: `${woocommerceAccount.handle || woocommerceAccount.name || "WooCommerce store"} is connected. Social Cues can read products, orders, and store summary for campaign context.`,
+            tags: ["1-click store auth", "REST keys stored", woocommerceAccount.storeUrl || woocommerceAccount.providerAccountId || "store"],
+            connectRoute: "/api/oauth/woocommerce/start",
+            statusRoute: "/api/woocommerce/readiness"
+          };
+        }
+        return {
+          label: "needs store",
+          pill: "draft",
+          detail: "Enter the WooCommerce store URL and approve Social Cues. No developer portal registration is required.",
+          tags: ["1-click store auth", "/wc-auth/v1/authorize"],
+          connectRoute: "/api/oauth/woocommerce/start",
+          statusRoute: "/api/woocommerce/readiness"
+        };
+      }
+
       if (platform.id === "etsy") {
         const etsyAccount = account;
         const etsyLanes = metaState.etsyStatus?.capabilityLanes || [];
@@ -16214,6 +16328,7 @@
         "/api/canva/readiness": "canvaStatus",
         "/api/shopify/readiness": "shopifyStatus",
         "/api/etsy/readiness": "etsyStatus",
+        "/api/woocommerce/readiness": "woocommerceStatus",
         "/api/linkedin/readiness": "linkedinStatus",
         "/api/patreon/readiness": "patreonStatus",
         "/api/twitch/readiness": "twitchStatus",
@@ -16391,6 +16506,7 @@
         canva: ["/api/canva/readiness", "/api/oauth/canva/status"],
         shopify: ["/api/shopify/readiness", "/api/oauth/shopify/status"],
         etsy: ["/api/etsy/readiness", "/api/oauth/etsy/status"],
+        woocommerce: ["/api/woocommerce/readiness", "/api/oauth/woocommerce/status"],
         linkedin: ["/api/linkedin/readiness", "/api/oauth/linkedin/status"],
         patreon: ["/api/patreon/readiness", "/api/oauth/patreon/status"],
         twitch: ["/api/twitch/readiness", "/api/oauth/twitch/status"],
@@ -16414,6 +16530,7 @@
       if (key === "canva") return { canvaStatus: data };
       if (key === "shopify") return { shopifyStatus: data };
       if (key === "etsy") return { etsyStatus: data };
+      if (key === "woocommerce") return { woocommerceStatus: data };
       if (key === "linkedin") return { linkedinStatus: data };
       if (key === "patreon") return { patreonStatus: data };
       if (key === "twitch") return { twitchAccount: data.account || null, twitchStatus: data };
@@ -17079,6 +17196,17 @@
     document.addEventListener("input", event => {
       if (event.target.matches("[data-copy]")) syncCopy(event.target.dataset.copy);
       if (event.target.matches("[data-quick-copy]")) syncQuickPostCopy(event.target.dataset.quickCopy, event.target.value);
+    });
+    document.addEventListener("submit", event => {
+      const woocommerceForm = event.target.closest("[data-woocommerce-connect]");
+      if (woocommerceForm) {
+        event.preventDefault();
+        startWooCommerceOAuth();
+      }
+    });
+    document.addEventListener("click", event => {
+      const woocommerceDisconnect = event.target.closest("[data-woocommerce-disconnect]");
+      if (woocommerceDisconnect) disconnectWooCommerceAccount();
     });
     document.addEventListener("change", event => {
       if (event.target.matches("[data-media-input]")) attachMedia(event.target.dataset.mediaInput, event.target);

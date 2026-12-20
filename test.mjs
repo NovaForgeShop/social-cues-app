@@ -6401,7 +6401,7 @@ try {
   for (const quickPostContract of ['data-studio-mode="post"', 'id="quickPostMediaInput"', 'id="prepareQuickPostOne"', 'id="prepareQuickPostEverywhere"', "function prepareQuickPost", "function quickPostDescription", "function renderQuickPosts"]) {
     if (!appHtml.includes(quickPostContract)) throw new Error(`quick post foreground contract missing: ${quickPostContract}`);
   }
-  for (const quickPostDestination of ['"reddit"', '"patreon"', '"tiktok"', '"x"', '"linkedin"', '"pinterest"', '"discord"', '"google_business"', '"shopify"', '"etsy"', '"twitch"']) {
+  for (const quickPostDestination of ['"reddit"', '"patreon"', '"tiktok"', '"x"', '"linkedin"', '"pinterest"', '"discord"', '"google_business"', '"shopify"', '"etsy"', '"woocommerce"', '"twitch"']) {
     if (!appHtml.includes("quickPostDistributionPlatformIds") || !appHtml.includes(quickPostDestination)) {
       throw new Error(`quick post everywhere destination missing: ${quickPostDestination}`);
     }
@@ -6449,7 +6449,7 @@ try {
     "/api/oauth/youtube/start", "/api/oauth/meta/start", "/api/oauth/x/start",
     "/api/oauth/bluesky/start", "/api/oauth/mastodon/start",
     "/api/oauth/pinterest/start", "/api/oauth/canva/start", "/api/oauth/shopify/start",
-    "/api/oauth/etsy/start", "/api/oauth/linkedin/start", "/api/oauth/patreon/start", "/api/oauth/twitch/start",
+    "/api/oauth/etsy/start", "/api/oauth/woocommerce/start", "/api/oauth/linkedin/start", "/api/oauth/patreon/start", "/api/oauth/twitch/start",
     "/api/oauth/discord/start"
   ];
   const missingCustomerOAuthHandlers = customerOAuthStartRoutes.filter(route => !implementedRoutes.has(route));
@@ -6754,7 +6754,7 @@ try {
   if (/function renewOAuthReturnSession[\s\S]*?!hasActiveAppAccess\(owner\)/.test(serverSource)) throw new Error("OAuth return session renewal must not depend on active paid access; app access is enforced separately");
   if (!appHtml.includes("source.twitchStatus?.account")) throw new Error("Twitch readiness account evidence is not merged into the app account list");
   if (!appHtml.includes("source.twitchAccount")) throw new Error("Twitch OAuth account evidence should be merged as a first-class provider identity");
-  if (!appHtml.includes("customerAccountPlatformIds") || !appHtml.includes('"pinterest", "canva", "shopify", "etsy", "linkedin", "patreon", "twitch", "discord"')) throw new Error("customer account platform list should include real user identities such as LinkedIn, Patreon, Twitch, and Discord");
+  if (!appHtml.includes("customerAccountPlatformIds") || !appHtml.includes('"pinterest", "canva", "shopify", "etsy", "woocommerce", "linkedin", "patreon", "twitch", "discord"')) throw new Error("customer account platform list should include real user identities such as LinkedIn, Patreon, Twitch, and Discord");
   if (!appHtml.includes('platformIdentityHeading(platform, headingAccount)') || !appHtml.includes('Accounts and posting identities')) throw new Error("provider cards should label each platform with its posting identity without duplicate identity sections");
   if (!appHtml.includes('if (key === "twitch") return { twitchAccount: data.account || null, twitchStatus: data };')) throw new Error("Twitch OAuth return should patch twitchAccount instead of only generic readiness state");
   if (!appHtml.includes('twitchStatus.connectionState === "needs-reconnect"') || !appHtml.includes("const twitchAccount = twitchStatus.connected === false || twitchStatus.refreshError")) throw new Error("Twitch card should let live token validation failures override stale local account evidence");
@@ -6820,7 +6820,7 @@ try {
     const statusPattern = new RegExp(`url\\.pathname === "\\/api\\/oauth\\/${provider}\\/status"[\\s\\S]*?account: account \\? publicAccount\\(account\\) : null`);
     if (!statusPattern.test(serverSource)) throw new Error(`${provider} OAuth status must include signed-in account evidence after a successful handshake`);
   }
-  for (const marker of ["source.tiktokStatus?.account", "source.youtubeStatus?.account", "source.pinterestStatus?.account", "source.canvaStatus?.account", "source.shopifyStatus?.account", "source.etsyStatus?.account"]) {
+  for (const marker of ["source.tiktokStatus?.account", "source.youtubeStatus?.account", "source.pinterestStatus?.account", "source.canvaStatus?.account", "source.shopifyStatus?.account", "source.etsyStatus?.account", "source.woocommerceStatus?.account"]) {
     if (!appHtml.includes(marker)) throw new Error(`provider evidence merge missing ${marker}`);
   }
   if (!serverSource.includes("function buildProviderAssetMap") || !serverSource.includes('url.pathname === "/api/provider/asset-map"')) throw new Error("Provider asset map should expose one backend source for posting identity versus login identity");
@@ -6943,8 +6943,9 @@ try {
   const oauthReturnCallbacks = [...serverSource.matchAll(/url\.pathname === "\/api\/oauth\/([^/]+)\/callback"[\s\S]*?return html\(res, 200, oauthReturnBody\("([^"]+)"/g)]
     .map(match => ({ provider: match[1], block: match[0] }));
   const callbacksMissingSessionRenewal = oauthReturnCallbacks
-    .filter(item => !item.block.includes("renewOAuthReturnSession"))
+    .filter(item => item.provider !== "woocommerce" && !item.block.includes("renewOAuthReturnSession"))
     .map(item => item.provider);
+  if (!/url\.pathname === "\/api\/oauth\/woocommerce\/return"[\s\S]*?renewOAuthReturnSession\(/.test(serverSource)) throw new Error("WooCommerce browser return must renew the app session after the store callback");
   if (callbacksMissingSessionRenewal.length) throw new Error(`OAuth callbacks missing app-session renewal: ${callbacksMissingSessionRenewal.join(", ")}`);
   if (!serverSource.includes('media_type: "REELS"') || !serverSource.includes('video_url: videoUrl')) throw new Error("Instagram hosted video publish payload missing");
   if (!serverSource.includes("/videos") || !serverSource.includes("file_url: videoUrl")) throw new Error("Facebook hosted video publish payload missing");
@@ -8175,7 +8176,7 @@ try {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ campaign: { ...model.campaigns[0], destinationUrl: "https://socialcuesapp.com", destinationCta: "learn_more" }, contentLanguage: "es", locale: "es" })
   });
-  const expectedPlatforms = ["tiktok", "instagram", "threads", "youtube", "facebook", "x", "bluesky", "mastodon", "google_growth", "google_business", "pinterest", "canva", "shopify", "etsy", "linkedin", "patreon", "twitch", "discord", "comment_to_dm", "reddit"];
+  const expectedPlatforms = ["tiktok", "instagram", "threads", "youtube", "facebook", "x", "bluesky", "mastodon", "google_growth", "google_business", "pinterest", "canva", "shopify", "etsy", "woocommerce", "linkedin", "patreon", "twitch", "discord", "comment_to_dm", "reddit"];
   if (!generated.ok || generated.variants.length !== expectedPlatforms.length) throw new Error("generation failed");
   const generatedPlatforms = new Set(generated.variants.map(item => item.platform));
   if (expectedPlatforms.some(platform => !generatedPlatforms.has(platform))) throw new Error("generation missed an active platform");
