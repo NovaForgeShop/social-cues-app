@@ -551,6 +551,49 @@
     .campaign-button strong { display: block; font-size: 13px; margin-bottom: 3px; }
     .campaign-button span { color: var(--muted); font-size: 11px; }
 
+    .signal-score-card {
+      display: grid;
+      gap: 14px;
+      padding: 18px;
+      border-radius: 12px;
+      border: 1px solid var(--line);
+      background: linear-gradient(180deg, var(--signal-ghost), var(--surface));
+      color: var(--text);
+    }
+    .signal-score-card p { color: var(--muted); }
+    .signal-score-card h2,
+    .signal-score-card strong,
+    .signal-score-value { color: var(--text); }
+    .signal-score-hero {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .signal-score-value {
+      font-size: 56px;
+      line-height: 0.9;
+      font-weight: 800;
+      letter-spacing: -0.04em;
+    }
+    .signal-score-value span { font-size: 18px; color: var(--muted); font-weight: 600; }
+    .signal-pillar { display: grid; gap: 6px; }
+    .signal-pillar-head { display: flex; justify-content: space-between; gap: 10px; font-size: 13px; }
+    .signal-bar {
+      height: 8px;
+      border-radius: 999px;
+      background: var(--control-bg);
+      overflow: hidden;
+    }
+    .signal-bar > i {
+      display: block;
+      height: 100%;
+      width: 0;
+      background: linear-gradient(90deg, var(--signal), var(--lime));
+    }
+    .signal-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
     .variant {
       position: relative;
       overflow: hidden;
@@ -2061,6 +2104,22 @@
       </section>
 
       <section id="growth" class="section">
+        <div class="panel">
+          <div class="signal-score-card" id="signalScoreCard">
+            <div class="signal-score-hero">
+              <div>
+                <p class="small-label">Audience Cue Engine</p>
+                <h2>Signal Score</h2>
+                <p>Four live pillars, 0–100. Manual, computed, and placeholder counts never raise this score.</p>
+              </div>
+              <div class="signal-score-value" id="signalScoreValue">—<span>/100</span></div>
+            </div>
+            <div class="tags" id="signalScoreMeta"><span class="tag">Evidence tier loading</span></div>
+            <div class="stack" id="signalScorePillars"></div>
+            <div class="signal-actions" id="signalScoreActions"></div>
+          </div>
+        </div>
+        <div style="height:14px"></div>
         <div class="panel">
           <div class="row">
             <div>
@@ -3772,6 +3831,7 @@
     let customerSurfaceState = {
       openaiUsage: null,
       audienceBrief: model.audienceIntelligence || null,
+      signalScore: null,
       selectedLibrarySource: "",
       selectedGrowthSource: "",
       selectedCommerceSource: "",
@@ -10882,22 +10942,84 @@
       renderOpenaiUsage();
     }
 
+    function renderSignalScore(payload = customerSurfaceState.signalScore) {
+      const card = $("#signalScoreCard");
+      if (!card) return;
+      const signal = payload?.signal || payload || model.audienceIntelligence?.signal;
+      const score = Number(signal?.score ?? payload?.signalScore ?? model.audienceIntelligence?.signalScore);
+      $("#signalScoreValue").innerHTML = `${Number.isFinite(score) ? score : "—"}<span>/100</span>`;
+      const tier = signal?.evidenceTier || payload?.evidenceTier || "limited";
+      $("#signalScoreMeta").innerHTML = `<span class="tag">Evidence: ${escapeHtml(tier)}</span>${signal?.liveMetricCount != null ? `<span class="tag">${escapeHtml(signal.liveMetricCount)} live metrics</span>` : ""}${signal?.responseCount != null ? `<span class="tag">${escapeHtml(signal.responseCount)} responses / 7d</span>` : ""}`;
+      const pillars = signal?.pillars || {};
+      $("#signalScorePillars").innerHTML = ["platforms", "metrics", "responses", "responsiveness"].map(key => {
+        const pillar = pillars[key] || { label: key, score: 0, max: 25, hint: "Waiting for live evidence." };
+        const width = Math.max(0, Math.min(100, Math.round(((pillar.score || 0) / (pillar.max || 25)) * 100)));
+        return `<div class="signal-pillar"><div class="signal-pillar-head"><strong>${escapeHtml(pillar.label || key)}</strong><span>${escapeHtml(pillar.score || 0)}/${escapeHtml(pillar.max || 25)} · ${escapeHtml(pillar.count ?? 0)}</span></div><div class="signal-bar"><i style="width:${width}%"></i></div><p>${escapeHtml(pillar.hint || "")}</p></div>`;
+      }).join("");
+      const actions = signal?.actions || [];
+      $("#signalScoreActions").innerHTML = actions.map((item, index) => `<button class="secondary" data-cue-action="${index}">${escapeHtml(item.ctaLabel || item.action || "Act on this cue")}</button>`).join("");
+      $("#signalScoreActions").querySelectorAll("[data-cue-action]").forEach(button => {
+        button.addEventListener("click", () => actOnAudienceCue(actions[Number(button.dataset.cueAction)]));
+      });
+    }
+
+    async function loadSignalScore() {
+      try {
+        const response = await authedFetch("/api/intelligence/signal-score");
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok || payload.ok === false) throw new Error(payload.error || "Signal Score could not be loaded.");
+        customerSurfaceState.signalScore = payload;
+        if (payload.brief) customerSurfaceState.audienceBrief = payload.brief;
+        renderSignalScore(payload);
+        renderAudienceBrief();
+      } catch (error) {
+        $("#signalScoreMeta").innerHTML = `<span class="tag">${escapeHtml(error.message)}</span>`;
+      }
+    }
+
+    function actOnAudienceCue(move = {}) {
+      const actionType = move.actionType || "";
+      const prefill = move.prefill || {};
+      if (actionType === "review_replies") {
+        jump("responses");
+        return;
+      }
+      if (actionType === "setup_comment_to_dm") {
+        jump("responses");
+        if ($("#commentToDmKeywords") && prefill.keyword) $("#commentToDmKeywords").value = prefill.keyword;
+        if ($("#commentToDmPlatform") && prefill.platform) $("#commentToDmPlatform").value = prefill.platform;
+        $("#commentToDmKeywords")?.focus();
+        return;
+      }
+      if (actionType === "connect_platform") {
+        jump("accounts");
+        return;
+      }
+      jump("studio");
+      if ($("#quickPostCaptionInput") && prefill.text) $("#quickPostCaptionInput").value = prefill.text;
+      if ($("#quickPostPlatformInput") && prefill.platform) $("#quickPostPlatformInput").value = prefill.platform;
+      $("#quickPostCaptionInput")?.focus();
+    }
+
     function renderAudienceBrief() {
       const element = $("#audienceBrief");
       if (!element) return;
       const brief = customerSurfaceState.audienceBrief || model.audienceIntelligence;
       if (!brief) return;
       const signals = (brief.strongestSignals || []).map(item => `<article class="variant"><h3>${escapeHtml(item.signal)}</h3><p>${escapeHtml(item.evidence)}</p></article>`).join("");
-      const moves = (brief.nextMoves || []).map(item => `<article class="variant"><h3>${escapeHtml(item.action)}</h3><p>${escapeHtml(item.reason)}</p><div class="tags"><span class="tag">Measure: ${escapeHtml(item.measure)}</span></div></article>`).join("");
+      const moves = (brief.nextMoves || []).map((item, index) => `<article class="variant"><h3>${escapeHtml(item.action)}</h3><p>${escapeHtml(item.reason)}</p><div class="tags"><span class="tag">Measure: ${escapeHtml(item.measure)}</span></div>${item.ctaLabel ? `<div class="actions"><button class="primary" data-brief-cue="${index}">${escapeHtml(item.ctaLabel)}</button></div>` : ""}</article>`).join("");
       element.innerHTML = `
         <article class="variant" style="--accent:#28d7ee">
           <div class="variant-head"><div><h3>${escapeHtml(brief.headline || "Audience intelligence")}</h3><p>${escapeHtml(brief.summary || "")}</p></div><span class="pill ${brief.confidence === "high" ? "published" : brief.confidence === "medium" ? "approved" : "draft"}">${escapeHtml(brief.confidence || "low")} confidence</span></div>
-          <div class="tags"><span class="tag">Evidence: ${escapeHtml(brief.evidenceStatus || "limited")}</span><span class="tag">Audience mood: ${escapeHtml(brief.audienceMood || "Not enough evidence")}</span>${brief.generatedAt ? `<span class="tag">${escapeHtml(new Date(brief.generatedAt).toLocaleString())}</span>` : ""}</div>
+          <div class="tags"><span class="tag">Signal Score: ${escapeHtml(brief.signalScore ?? "—")}/100</span><span class="tag">Evidence: ${escapeHtml(brief.evidenceStatus || "limited")}</span><span class="tag">Audience mood: ${escapeHtml(brief.audienceMood || "Not enough evidence")}</span>${brief.cached ? `<span class="tag">Cached</span>` : ""}${brief.generatedAt ? `<span class="tag">${escapeHtml(new Date(brief.generatedAt).toLocaleString())}</span>` : ""}</div>
         </article>
         ${signals}
         ${(brief.risks || []).length ? `<article class="variant"><h3>Risks</h3><div class="tags">${brief.risks.map(item => `<span class="tag">${escapeHtml(item)}</span>`).join("")}</div></article>` : ""}
         ${moves}
       `;
+      element.querySelectorAll("[data-brief-cue]").forEach(button => {
+        button.addEventListener("click", () => actOnAudienceCue((brief.nextMoves || [])[Number(button.dataset.briefCue)]));
+      });
     }
 
     async function buildAudienceBrief() {
@@ -10910,7 +11032,9 @@
         const payload = await response.json().catch(() => ({}));
         if (!response.ok || payload.ok === false) throw new Error(payload.error || "The audience brief could not be built.");
         customerSurfaceState.audienceBrief = payload.brief;
+        customerSurfaceState.signalScore = payload.signal ? { signal: payload.signal, signalScore: payload.signal.score, evidenceTier: payload.signal.evidenceTier, brief: payload.brief } : customerSurfaceState.signalScore;
         customerSurfaceState.openaiUsage = payload.usage?.allowance ? { configured: true, usage: payload.usage.allowance } : customerSurfaceState.openaiUsage;
+        renderSignalScore(customerSurfaceState.signalScore);
         renderAudienceBrief();
         renderOpenaiUsage();
       } catch (error) {
@@ -16654,7 +16778,7 @@
       $$("#nav button").forEach(b => b.classList.toggle("active", b.dataset.view === view));
       $$(".section").forEach(s => s.classList.toggle("active", s.id === view));
       if ($("#mobileViewSelect")) $("#mobileViewSelect").value = view;
-      if (view === "growth") loadOpenaiUsage();
+      if (view === "growth") { loadOpenaiUsage(); loadSignalScore(); }
       if (view === "approvals" && SERVER_MODE) refreshPublishQueueState().catch(() => null);
       if (view === "responses") loadCommentToDmRules();
       if (view === "ads" && !customerSurfaceState.adDrafts.length) loadAdDrafts();

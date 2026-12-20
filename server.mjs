@@ -16,6 +16,36 @@ import {
   platformVariantOutputSchema
 } from "./openai-response-schemas.mjs";
 import {
+  CUE_ENGINE_MODEL,
+  attachCueEngineFields,
+  buildAudienceVoiceDigest,
+  buildLocalCueEngineBrief,
+  cachedBriefIsFresh,
+  computeEvidenceHash,
+  computeSignalScore,
+  cueEngineOpenaiInput,
+  emptyGlobalOpenaiSpend,
+  emptyOpenaiCueSpend,
+  estimateOpenaiCostMicroUsd,
+  isSparseEvidence,
+  liveTimestampedMetrics,
+  normalizeGlobalOpenaiSpend,
+  normalizeOpenaiCueSpend,
+  publicOpenaiCueSpend,
+  publicAudienceIntelligence,
+  recordGlobalOpenaiSpend,
+  recordOpenaiCueSpend,
+  reserveOpenaiCueSpend,
+  retainServerOwnedAnalytics,
+  retainServerOwnedAudienceIntelligence,
+  retainServerOwnedOpenaiCueSpend,
+  settleGlobalOpenaiSpend,
+  settleOpenaiCueSpend,
+  shouldUseDeepCueModel,
+  workspaceCuePlanTier,
+  workspaceProfileFromModel
+} from "./audience-cue-engine.mjs";
+import {
   requireWorkspaceManagementAccess as authorizeWorkspaceManagement
 } from "./workspace-management-authorization.mjs";
 import {
@@ -459,16 +489,23 @@ const openaiApiKey = process.env.OPENAI_API_KEY || "";
 const openaiProjectId = process.env.OPENAI_PROJECT_ID || "";
 const openaiOrgId = process.env.OPENAI_ORG_ID || "";
 const openaiModel = process.env.OPENAI_MODEL || "gpt-4.1-mini";
+const openaiApiBaseUrl = String(process.env.OPENAI_API_BASE_URL || "https://api.openai.com").replace(/\/$/, "");
+const openaiCueFastModel = process.env.OPENAI_CUE_FAST_MODEL || "gpt-4.1-mini";
+const openaiCueDeepModel = process.env.OPENAI_CUE_DEEP_MODEL || openaiModel || "gpt-4.1-mini";
 const openaiImageModel = process.env.OPENAI_IMAGE_MODEL || "gpt-image-1";
 const openaiVideoModel = process.env.OPENAI_VIDEO_MODEL || "";
 const openaiDailyRequestLimit = Math.max(1, Number(process.env.OPENAI_DAILY_REQUEST_LIMIT || 40));
 const openaiMonthlyRequestLimit = Math.max(openaiDailyRequestLimit, Number(process.env.OPENAI_MONTHLY_REQUEST_LIMIT || 500));
 const openaiMonthlyTokenLimit = Math.max(10000, Number(process.env.OPENAI_MONTHLY_TOKEN_LIMIT || 1500000));
+const openaiMonthlyCostLimitOverride = Number(process.env.OPENAI_MONTHLY_COST_LIMIT_MICROUSD || 0);
+const openaiGlobalDailyCostCapMicroUsd = Math.max(0, Number(process.env.OPENAI_GLOBAL_DAILY_COST_CAP_MICROUSD || 0));
+const openaiGlobalMonthlyCostCapMicroUsd = Math.max(0, Number(process.env.OPENAI_GLOBAL_MONTHLY_COST_CAP_MICROUSD || 0));
 const openaiDefaultCostAccounting = openaiModel === OPENAI_COST_ACCOUNTING_DEFAULTS.model
   ? OPENAI_COST_ACCOUNTING_DEFAULTS
   : { inputCostPerMillionMicroUsd: 0, outputCostPerMillionMicroUsd: 0 };
 const openaiInputCostPerMillionMicrousd = Math.max(0, Number(process.env.OPENAI_INPUT_COST_PER_MILLION_MICROUSD || openaiDefaultCostAccounting.inputCostPerMillionMicroUsd));
 const openaiOutputCostPerMillionMicrousd = Math.max(0, Number(process.env.OPENAI_OUTPUT_COST_PER_MILLION_MICROUSD || openaiDefaultCostAccounting.outputCostPerMillionMicroUsd));
+const openaiCueSpendKey = "openaiCueSpend";
 const stripeBillingConfiguration = resolveStripeBillingConfiguration(process.env);
 const stripeWebhookSecret = stripeBillingConfiguration.internal?.gatewayConfiguration?.webhookSecret || "";
 const discordPublicAppUrl = (process.env.DISCORD_PUBLIC_APP_URL || publicAppUrl).replace(/\/$/, "");
@@ -1068,7 +1105,7 @@ const coreServiceStack = [
     name: "OpenAI",
     purpose: "Generation, scoring, image prompts, AI editor planning, and translated growth analysis.",
     env: ["OPENAI_API_KEY"],
-    optionalEnv: ["OPENAI_PROJECT_ID", "OPENAI_ORG_ID", "OPENAI_MODEL", "OPENAI_IMAGE_MODEL", "OPENAI_VIDEO_MODEL"],
+    optionalEnv: ["OPENAI_PROJECT_ID", "OPENAI_ORG_ID", "OPENAI_MODEL", "OPENAI_API_BASE_URL", "OPENAI_IMAGE_MODEL", "OPENAI_VIDEO_MODEL", "OPENAI_CUE_FAST_MODEL", "OPENAI_CUE_DEEP_MODEL", "OPENAI_MONTHLY_COST_LIMIT_MICROUSD", "OPENAI_GLOBAL_DAILY_COST_CAP_MICROUSD", "OPENAI_GLOBAL_MONTHLY_COST_CAP_MICROUSD"],
     configured: () => Boolean(openaiApiKey),
     firstUse: "/api/media/editor/readiness and server-side generation routes"
   },
@@ -5858,13 +5895,13 @@ async function completeDurableOpenaiUsage(claim = {}, result = {}, error = null)
   return Array.isArray(rows) ? rows[0] || null : null;
 }
 
-async function openaiStructuredResponse({ name, schema, instructions, input, maxOutputTokens = 9000 }) {
+async function openaiStructuredResponse({ name, schema, instructions, input, maxOutputTokens = 9000, model = openaiModel }) {
   if (!openaiApiKey) throw Object.assign(new Error("OpenAI is not configured for server-side generation."), { status: 503 });
-  const response = await fetch("https://api.openai.com/v1/responses", {
+  const response = await fetch(`${openaiApiBaseUrl}/v1/responses`, {
     method: "POST",
     headers: openaiRequestHeaders(),
     body: JSON.stringify({
-      model: openaiModel,
+      model: model || openaiModel,
       store: false,
       instructions,
       input,
@@ -7198,7 +7235,17 @@ function safeWorkspaceSnapshot(model, user = {}) {
   // from the owner-scoped device_sessions table for every authenticated request.
   safe.deviceSessions = [];
   safe.billing = publicBilling(model.billing || {});
-  safe.analytics = buildGrowthAnalytics(safe);
+  const compiledAnalytics = buildGrowthAnalytics(safe);
+  const storedLiveMetrics = liveTimestampedMetrics(model.analytics?.metrics || []);
+  safe.analytics = storedLiveMetrics.length
+    ? {
+        ...compiledAnalytics,
+        metrics: [
+          ...storedLiveMetrics,
+          ...(compiledAnalytics.metrics || []).filter(metric => !storedLiveMetrics.some(live => live.label === metric.label && live.source === metric.source && live.observedAt === metric.observedAt))
+        ]
+      }
+    : compiledAnalytics;
   delete safe.authUsers;
   delete safe.authPromoClaims;
   delete safe.oauthStates;
@@ -10209,106 +10256,26 @@ async function processAnalyticsCollectionWorkerJob(job, registry) {
   };
 }
 
-const audienceBriefStopWords = new Set([
-  "about", "after", "again", "also", "been", "before", "being", "could", "from", "have", "into", "just", "more",
-  "most", "only", "other", "over", "really", "should", "some", "than", "that", "their", "them", "then", "there",
-  "these", "they", "this", "through", "very", "want", "what", "when", "where", "which", "while", "with", "would",
-  "your", "youre", "https", "social", "cues"
-]);
-
-function repeatedAudienceTerms(events = []) {
-  const counts = new Map();
-  for (const event of events) {
-    const words = String(event.body_text || "").toLowerCase().match(/[a-z0-9][a-z0-9'-]{2,}/g) || [];
-    for (const word of words) {
-      if (audienceBriefStopWords.has(word) || /^\d+$/.test(word)) continue;
-      counts.set(word, (counts.get(word) || 0) + 1);
-    }
-  }
-  return [...counts.entries()]
-    .filter(([, count]) => count >= 2)
-    .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
-    .slice(0, 5)
-    .map(([term, count]) => ({ term, count }));
+function workspaceAnalyticsMetrics(model = {}) {
+  const stored = Array.isArray(model.analytics?.metrics) ? model.analytics.metrics : [];
+  const compiled = buildGrowthAnalytics(model).metrics || [];
+  const liveStored = liveTimestampedMetrics(stored);
+  if (!liveStored.length) return compiled.length ? compiled : stored;
+  const seen = new Set(liveStored.map(metric => `${metric.label}|${metric.source}|${metric.observedAt}`));
+  return [
+    ...stored,
+    ...compiled.filter(metric => !seen.has(`${metric.label}|${metric.source}|${metric.observedAt}`))
+  ];
 }
 
 function localAudienceBrief(model = {}, events = [], briefDate = "") {
-  const analytics = model.analytics || buildGrowthAnalytics(model);
-  const liveMetrics = (analytics.metrics || []).filter(metric => metric.kind === "live" && metric.observedAt);
-  const terms = repeatedAudienceTerms(events);
-  const providerCount = new Set(events.map(event => event.provider).filter(Boolean)).size;
-  const replyNeeded = events.filter(event => ["unread", "needs_reply", "drafted"].includes(event.status)).length;
-  const enoughEvidence = events.length >= 8 && providerCount >= 2 && liveMetrics.length >= 2;
-  const someEvidence = events.length >= 3 || liveMetrics.length >= 2;
-  const confidence = enoughEvidence ? "medium" : "low";
-  const evidenceStatus = enoughEvidence ? "mixed" : someEvidence ? "mixed" : "limited";
-  const topTerms = terms.map(item => `${item.term} (${item.count})`).join(", ");
-  const strongestSignals = [];
-  if (events.length) {
-    strongestSignals.push({
-      signal: `${events.length} audience response${events.length === 1 ? "" : "s"} observed in the last 7 days`,
-      evidence: `${providerCount || 1} connected provider${providerCount === 1 ? "" : "s"}; ${replyNeeded} response${replyNeeded === 1 ? "" : "s"} currently need review or follow-up.`
-    });
-  }
-  if (terms.length) {
-    strongestSignals.push({
-      signal: `Repeated audience language: ${topTerms}`,
-      evidence: "Terms are counted only from provider-returned response text and require at least two occurrences."
-    });
-  }
-  if (liveMetrics.length) {
-    strongestSignals.push({
-      signal: `${liveMetrics.length} timestamped provider metric${liveMetrics.length === 1 ? "" : "s"} available`,
-      evidence: liveMetrics.slice(0, 4).map(metric => `${metric.label}: ${metric.value} (${metric.source})`).join("; ")
-    });
-  }
-  if (!strongestSignals.length) {
-    strongestSignals.push({
-      signal: "Audience evidence is not established yet",
-      evidence: "No recent provider responses or timestamped audience metrics were available for this workspace."
-    });
-  }
-  const nextMoves = [];
-  if (replyNeeded) {
-    nextMoves.push({
-      action: `Review ${replyNeeded} response${replyNeeded === 1 ? "" : "s"} that need attention`,
-      reason: "Fast, relevant replies create the next measurable audience signal.",
-      measure: "Resolved responses and reply turnaround time"
-    });
-  }
-  if (terms.length) {
-    nextMoves.push({
-      action: `Build one follow-up around “${terms[0].term}”`,
-      reason: "It is the most repeated term in recent provider-returned audience language.",
-      measure: "Replies, saves, and click-through versus the previous post"
-    });
-  }
-  nextMoves.push({
-    action: someEvidence ? "Publish one controlled follow-up and compare the next snapshot" : "Publish a baseline post on one connected platform",
-    reason: someEvidence ? "A single-variable follow-up makes the next result easier to interpret." : "The audience intelligence layer needs real traffic before it can make behavioral claims.",
-    measure: "Reach, replies, saves, clicks, and follower change after 24 hours"
+  return buildLocalCueEngineBrief({
+    model,
+    events,
+    metrics: workspaceAnalyticsMetrics(model),
+    accounts: model.connectedAccounts || [],
+    briefDate
   });
-  return {
-    headline: events.length ? "Your audience response brief" : "Build the first audience signal",
-    summary: events.length
-      ? `${events.length} recent response${events.length === 1 ? " is" : "s are"} available. ${terms.length ? `Repeated language points toward ${terms.map(item => item.term).join(", ")}.` : "There is not yet enough repeated language to call a durable theme."}`
-      : "Social Cues has connected capability evidence, but not enough recent audience behavior to infer what people want today.",
-    audienceMood: events.length >= 5 ? "Active, with sentiment intentionally unclassified until response analysis has stronger evidence" : "Not enough evidence",
-    evidenceStatus,
-    confidence,
-    strongestSignals,
-    risks: [
-      ...(confidence === "low" ? ["Sparse evidence can make one comment or one metric look more important than it is."] : []),
-      ...(replyNeeded ? [`${replyNeeded} response${replyNeeded === 1 ? " is" : "s are"} still awaiting a decision.`] : [])
-    ],
-    nextMoves: nextMoves.slice(0, 3),
-    generatedAt: new Date().toISOString(),
-    briefDate,
-    liveMetricCount: liveMetrics.length,
-    responseCount: events.length,
-    providerCount,
-    model: "social-cues-evidence-rules-v1"
-  };
 }
 
 async function processAudienceBriefWorkerJob(job, registry) {
@@ -10321,8 +10288,8 @@ async function processAudienceBriefWorkerJob(job, registry) {
   const model = await modelForSession({ user }, registry);
   model.analytics = model.analytics || buildGrowthAnalytics(model);
   const evidenceFrom = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-  const rows = await optionalSupabaseRequest(`/response_events?workspace_id=eq.${encodeURIComponent(workspaceId)}&user_id=eq.${encodeURIComponent(userId)}&observed_at=gte.${encodeURIComponent(evidenceFrom)}&select=provider,status,body_text,observed_at&order=observed_at.desc&limit=500`);
-  const events = Array.isArray(rows) ? rows : [];
+  const rows = await optionalSupabaseRequest(`/response_events?workspace_id=eq.${encodeURIComponent(workspaceId)}&user_id=eq.${encodeURIComponent(userId)}&observed_at=gte.${encodeURIComponent(evidenceFrom)}&select=provider,platform,provider_event_id,status,body_text,observed_at&order=observed_at.desc&limit=500`);
+  const events = Array.isArray(rows) ? rows : (Array.isArray(model.responseEvents) ? model.responseEvents : []);
   const briefDate = String(job.payload?.briefDate || new Date().toISOString().slice(0, 10));
   const brief = localAudienceBrief(model, events, briefDate);
   model.audienceIntelligence = brief;
@@ -13791,38 +13758,298 @@ function elevenlabsTtsWorkspaceKey(user = {}, model = {}) {
   return workspaceModelIdForUser(user) || workspaceIdForUser(user) || model?.workspace?.id || "local";
 }
 
-async function readDedicatedElevenlabsTtsUsage(workspaceId = "") {
-  if (!supabaseEnabled || !workspaceId) return null;
+async function readDedicatedAppStateRecord(stateId = "") {
+  if (!supabaseEnabled || !stateId) return null;
   const rows = await optionalSupabaseRequest(
-    `/app_state?id=eq.${encodeURIComponent(elevenlabsTtsUsageStateId(workspaceId))}&select=id,model,updated_at&limit=1`
+    `/app_state?id=eq.${encodeURIComponent(stateId)}&select=id,model,updated_at&limit=1`
   );
   return Array.isArray(rows) ? rows[0] || null : null;
 }
 
-async function writeDedicatedElevenlabsTtsUsage(workspaceId, usage, expectedUpdatedAt = null) {
-  const now = new Date().toISOString();
-  const payload = {
-    id: elevenlabsTtsUsageStateId(workspaceId),
-    model: { workspaceId, usage: normalizeElevenlabsTtsUsage(usage) },
-    updated_at: now
-  };
+async function writeDedicatedAppStateRecord(stateId, model, expectedUpdatedAt = null) {
+  const stampedAt = new Date().toISOString();
+  const row = { id: stateId, model, updated_at: stampedAt };
   if (!expectedUpdatedAt) {
     const inserted = await supabaseRequest("/app_state?on_conflict=id", {
       method: "POST",
       headers: { Prefer: "resolution=ignore-duplicates,return=representation" },
-      body: JSON.stringify([payload])
+      body: JSON.stringify([row])
     });
     return Array.isArray(inserted) && inserted[0] ? inserted[0] : null;
   }
-  const updated = await supabaseRequest(
-    `/app_state?id=eq.${encodeURIComponent(payload.id)}&updated_at=eq.${encodeURIComponent(expectedUpdatedAt)}`,
+  const patched = await supabaseRequest(
+    `/app_state?id=eq.${encodeURIComponent(stateId)}&updated_at=eq.${encodeURIComponent(expectedUpdatedAt)}`,
     {
       method: "PATCH",
       headers: { Prefer: "return=representation" },
-      body: JSON.stringify({ model: payload.model, updated_at: now })
+      body: JSON.stringify({ model: row.model, updated_at: stampedAt })
     }
   );
-  return Array.isArray(updated) && updated[0] ? updated[0] : null;
+  return Array.isArray(patched) && patched[0] ? patched[0] : null;
+}
+
+async function readDedicatedElevenlabsTtsUsage(workspaceId = "") {
+  if (!workspaceId) return null;
+  return readDedicatedAppStateRecord(elevenlabsTtsUsageStateId(workspaceId));
+}
+
+async function writeDedicatedElevenlabsTtsUsage(workspaceId, usage, expectedUpdatedAt = null) {
+  return writeDedicatedAppStateRecord(
+    elevenlabsTtsUsageStateId(workspaceId),
+    { workspaceId, usage: normalizeElevenlabsTtsUsage(usage) },
+    expectedUpdatedAt
+  );
+}
+
+const openaiCueSpendLocks = new Map();
+const localGlobalOpenaiSpend = new Map();
+const localWorkspaceOpenaiSpend = new Map();
+
+async function withOpenaiCueSpendLock(key, fn) {
+  const lockKey = String(key || "local");
+  const previous = openaiCueSpendLocks.get(lockKey) || Promise.resolve();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const tail = previous.then(() => gate);
+  openaiCueSpendLocks.set(lockKey, tail);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (openaiCueSpendLocks.get(lockKey) === tail) openaiCueSpendLocks.delete(lockKey);
+  }
+}
+
+function openaiGlobalSpendStateId(period = "") {
+  return `openai-global-spend:${String(period || "").trim()}`;
+}
+
+async function readDedicatedGlobalOpenaiSpend(period = "") {
+  if (!period) return null;
+  if (!supabaseEnabled) {
+    const current = localGlobalOpenaiSpend.get(period);
+    return current ? { id: openaiGlobalSpendStateId(period), model: { spend: current }, updated_at: current.updatedAt } : null;
+  }
+  return readDedicatedAppStateRecord(openaiGlobalSpendStateId(period));
+}
+
+async function writeDedicatedGlobalOpenaiSpend(period, spend, expectedUpdatedAt = null) {
+  const now = new Date().toISOString();
+  const payload = {
+    id: openaiGlobalSpendStateId(period),
+    model: { period, spend: normalizeGlobalOpenaiSpend(spend, period) },
+    updated_at: now
+  };
+  if (!supabaseEnabled) {
+    const current = localGlobalOpenaiSpend.get(period);
+    if (expectedUpdatedAt && current && current.updatedAt !== expectedUpdatedAt) return null;
+    if (!expectedUpdatedAt && current) return null;
+    localGlobalOpenaiSpend.set(period, { ...payload.model.spend, updatedAt: now });
+    return { ...payload, updated_at: now };
+  }
+  return writeDedicatedAppStateRecord(payload.id, payload.model, expectedUpdatedAt);
+}
+
+async function casUpdateDedicatedGlobalOpenaiSpend(period, mutator) {
+  return withOpenaiCueSpendLock(`global:${period}`, async () => {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const current = await readDedicatedGlobalOpenaiSpend(period);
+      const previousSpend = current?.model?.spend || emptyGlobalOpenaiSpend(period);
+      const next = await mutator(normalizeGlobalOpenaiSpend(previousSpend, period), current);
+      if (next?.skipWrite) return next;
+      const written = await writeDedicatedGlobalOpenaiSpend(period, next.spend, current?.updated_at || null);
+      if (written) return { ...next, record: written };
+    }
+    const error = new Error("Global OpenAI spend could not be reserved because another write won the race.");
+    error.status = 409;
+    throw error;
+  });
+}
+
+async function readGlobalOpenaiSpendSnapshot(now = Date.now()) {
+  const day = new Date(now).toISOString().slice(0, 10);
+  const month = new Date(now).toISOString().slice(0, 7);
+  const [dailyRow, monthlyRow] = await Promise.all([
+    readDedicatedGlobalOpenaiSpend(day),
+    readDedicatedGlobalOpenaiSpend(month)
+  ]);
+  return {
+    day: normalizeGlobalOpenaiSpend(dailyRow?.model?.spend, day),
+    month: normalizeGlobalOpenaiSpend(monthlyRow?.model?.spend, month)
+  };
+}
+
+function workspaceCueCostCap(session = null) {
+  const tier = workspaceCuePlanTier(session?.user || {});
+  return publicOpenaiCueSpend({}, {
+    tier,
+    capOverride: Number.isFinite(openaiMonthlyCostLimitOverride) && openaiMonthlyCostLimitOverride > 0 ? openaiMonthlyCostLimitOverride : null
+  }).monthlyCostLimitMicroUsd;
+}
+
+function openaiCueSpendStateId(workspaceId = "") {
+  return `openai-cue-spend:${String(workspaceId || "").trim()}`;
+}
+
+function cueEngineWorkspaceKey(session = null, model = {}) {
+  return session?.user?.id || workspaceIdForUser(session?.user || {}) || model?.workspace?.id || "local";
+}
+
+async function loadCueSpendModel(session = null, fallbackModel = {}) {
+  if (!session?.user) return fallbackModel;
+  const shared = await getModel();
+  return modelForSession(session, shared);
+}
+
+async function readDedicatedCueSpendRow(workspaceId = "") {
+  if (!workspaceId) return null;
+  if (!supabaseEnabled) {
+    const current = localWorkspaceOpenaiSpend.get(workspaceId);
+    return current ? { id: openaiCueSpendStateId(workspaceId), model: { workspaceId, spend: current }, updated_at: current.updatedAt } : null;
+  }
+  return readDedicatedAppStateRecord(openaiCueSpendStateId(workspaceId));
+}
+
+async function writeDedicatedCueSpendRow(workspaceId, spend, expectedUpdatedAt = null) {
+  const normalized = normalizeOpenaiCueSpend(spend);
+  if (!supabaseEnabled) {
+    const current = localWorkspaceOpenaiSpend.get(workspaceId);
+    if (expectedUpdatedAt && current && current.updatedAt !== expectedUpdatedAt) return null;
+    if (!expectedUpdatedAt && current) return null;
+    localWorkspaceOpenaiSpend.set(workspaceId, normalized);
+    return { id: openaiCueSpendStateId(workspaceId), model: { workspaceId, spend: normalized }, updated_at: normalized.updatedAt };
+  }
+  return writeDedicatedAppStateRecord(
+    openaiCueSpendStateId(workspaceId),
+    { workspaceId, spend: normalized },
+    expectedUpdatedAt
+  );
+}
+
+async function casUpdateDedicatedCueSpend(workspaceId, mutator) {
+  const run = async () => {
+    for (let attempt = 0; attempt < 16; attempt += 1) {
+      const current = await readDedicatedCueSpendRow(workspaceId);
+      const previousSpend = current?.model?.spend || emptyOpenaiCueSpend();
+      const next = await mutator(normalizeOpenaiCueSpend(previousSpend), current);
+      if (next?.skipWrite) return next;
+      const written = await writeDedicatedCueSpendRow(workspaceId, next.spend, current?.updated_at || null);
+      if (written) return { ...next, record: written };
+    }
+    const error = new Error("Workspace OpenAI spend could not be reserved because another write won the race.");
+    error.status = 409;
+    throw error;
+  };
+  if (!supabaseEnabled) return withOpenaiCueSpendLock(`workspace:${workspaceId}`, run);
+  return run();
+}
+
+async function readAuthoritativeCueSpend(workspaceId = "", model = {}, session = null) {
+  if (workspaceId) {
+    const row = await readDedicatedCueSpendRow(workspaceId);
+    if (row?.model?.spend) return normalizeOpenaiCueSpend(row.model.spend);
+  }
+  const liveModel = await loadCueSpendModel(session, model);
+  return normalizeOpenaiCueSpend(liveModel[openaiCueSpendKey] || model[openaiCueSpendKey]);
+}
+
+async function reserveCueEngineSpend(model = {}, session = null, reserveMicroUsd = 0) {
+  const workspaceId = cueEngineWorkspaceKey(session, model);
+  const now = Date.now();
+  const cap = workspaceCueCostCap(session);
+  const reserve = Math.max(0, Math.floor(Number(reserveMicroUsd || 0)));
+  const reserved = await casUpdateDedicatedCueSpend(workspaceId, spend => {
+    if (spend.costMicroUsd + reserve > cap) {
+      return { skipWrite: true, allowed: false, reason: "workspace_monthly_cost_cap", spend, cap, reservedMicroUsd: 0 };
+    }
+    return { allowed: true, spend: reserveOpenaiCueSpend(spend, reserve, now), cap, reservedMicroUsd: reserve };
+  });
+  if (!reserved.allowed) return reserved;
+  model[openaiCueSpendKey] = reserved.spend;
+  const day = new Date(now).toISOString().slice(0, 10);
+  const month = new Date(now).toISOString().slice(0, 7);
+  try {
+    const daily = await casUpdateDedicatedGlobalOpenaiSpend(day, current => {
+      if (openaiGlobalDailyCostCapMicroUsd > 0 && current.costMicroUsd + reserve > openaiGlobalDailyCostCapMicroUsd) {
+        return { skipWrite: true, allowed: false, reason: "global_daily_cost_cap", spend: current };
+      }
+      return { allowed: true, spend: recordGlobalOpenaiSpend(current, reserve, day) };
+    });
+    if (daily?.allowed === false) {
+      await casUpdateDedicatedCueSpend(workspaceId, spend => ({
+        spend: settleOpenaiCueSpend(spend, reserve, 0, { failed: true }, now)
+      }));
+      return { allowed: false, reason: "global_daily_cost_cap", spend: reserved.spend, cap, reservedMicroUsd: 0 };
+    }
+    const monthly = await casUpdateDedicatedGlobalOpenaiSpend(month, current => {
+      if (openaiGlobalMonthlyCostCapMicroUsd > 0 && current.costMicroUsd + reserve > openaiGlobalMonthlyCostCapMicroUsd) {
+        return { skipWrite: true, allowed: false, reason: "global_monthly_cost_cap", spend: current };
+      }
+      return { allowed: true, spend: recordGlobalOpenaiSpend(current, reserve, month) };
+    });
+    if (monthly?.allowed === false) {
+      await casUpdateDedicatedGlobalOpenaiSpend(day, current => ({
+        spend: settleGlobalOpenaiSpend(current, reserve, 0, { failed: true }, day)
+      }));
+      await casUpdateDedicatedCueSpend(workspaceId, spend => ({
+        spend: settleOpenaiCueSpend(spend, reserve, 0, { failed: true }, now)
+      }));
+      return { allowed: false, reason: "global_monthly_cost_cap", spend: reserved.spend, cap, reservedMicroUsd: 0 };
+    }
+  } catch (error) {
+    await casUpdateDedicatedCueSpend(workspaceId, spend => ({
+      spend: settleOpenaiCueSpend(spend, reserve, 0, { failed: true }, now)
+    })).catch(() => null);
+    throw error;
+  }
+  return { allowed: true, spend: reserved.spend, cap, reservedMicroUsd: reserve, day, month, workspaceId };
+}
+
+async function settleCueEngineSpend(model = {}, session = null, reservation = {}, actualMicroUsd = 0, { failed = false } = {}) {
+  if (!reservation?.allowed || !reservation.reservedMicroUsd) return model[openaiCueSpendKey];
+  const workspaceId = reservation.workspaceId || cueEngineWorkspaceKey(session, model);
+  const settled = await casUpdateDedicatedCueSpend(workspaceId, spend => ({
+    spend: settleOpenaiCueSpend(spend, reservation.reservedMicroUsd, actualMicroUsd, { failed })
+  }));
+  model[openaiCueSpendKey] = settled.spend;
+  if (reservation.day) {
+    await casUpdateDedicatedGlobalOpenaiSpend(reservation.day, spend => ({
+      spend: settleGlobalOpenaiSpend(spend, reservation.reservedMicroUsd, actualMicroUsd, { failed }, reservation.day)
+    }));
+  }
+  if (reservation.month) {
+    await casUpdateDedicatedGlobalOpenaiSpend(reservation.month, spend => ({
+      spend: settleGlobalOpenaiSpend(spend, reservation.reservedMicroUsd, actualMicroUsd, { failed }, reservation.month)
+    }));
+  }
+  return settled.spend;
+}
+
+async function loadCueEngineEvents(model = {}, session = null) {
+  const evidenceFrom = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+  const user = session?.user;
+  const workspaceId = workspaceModelIdForUser(user || {});
+  const userId = supabaseUserIdForUser(user || {});
+  if (supabaseEnabled && isUuid(workspaceId) && isUuid(userId)) {
+    const rows = await optionalSupabaseRequest(`/response_events?workspace_id=eq.${encodeURIComponent(workspaceId)}&user_id=eq.${encodeURIComponent(userId)}&observed_at=gte.${encodeURIComponent(evidenceFrom)}&select=id,provider,platform,provider_event_id,status,body_text,observed_at&order=observed_at.desc&limit=500`);
+    if (Array.isArray(rows)) return rows;
+  }
+  return Array.isArray(model.responseEvents) ? model.responseEvents.slice(0, 500) : [];
+}
+
+function cueEngineContext(model = {}, events = []) {
+  const metrics = workspaceAnalyticsMetrics(model);
+  const liveMetrics = liveTimestampedMetrics(metrics);
+  const signal = computeSignalScore({
+    accounts: model.connectedAccounts || [],
+    metrics,
+    events
+  });
+  const digest = signal.digest || buildAudienceVoiceDigest(events);
+  const profile = workspaceProfileFromModel(model);
+  const evidenceHash = computeEvidenceHash({ profile, liveMetrics, digest });
+  return { metrics, liveMetrics, signal, digest, profile, evidenceHash };
 }
 
 async function casUpdateDedicatedElevenlabsTtsUsage(workspaceId, mutator) {
@@ -19077,6 +19304,13 @@ function publicModel(model, session = null) {
   safe[serverOwnedElevenlabsTtsUsageKey] = publicElevenlabsTtsUsage(model[serverOwnedElevenlabsTtsUsageKey], {
     tier: workspaceElevenlabsTtsTier(sessionUser || model.currentUser || {})
   });
+  safe[openaiCueSpendKey] = publicOpenaiCueSpend(model[openaiCueSpendKey], {
+    tier: workspaceCuePlanTier(sessionUser || model.currentUser || {}),
+    capOverride: Number.isFinite(openaiMonthlyCostLimitOverride) && openaiMonthlyCostLimitOverride > 0 ? openaiMonthlyCostLimitOverride : null
+  });
+  if (safe.audienceIntelligence && typeof safe.audienceIntelligence === "object") {
+    delete safe.audienceIntelligence.usageRecordId;
+  }
   return safe;
 }
 
@@ -19268,6 +19502,21 @@ function mergePublicModelUpdate(incoming, existing, user = null) {
     incoming[serverOwnedElevenlabsTtsUsageKey],
     existing[serverOwnedElevenlabsTtsUsageKey]
   );
+  merged[openaiCueSpendKey] = retainServerOwnedOpenaiCueSpend(
+    incoming[openaiCueSpendKey],
+    existing[openaiCueSpendKey]
+  );
+  merged.audienceIntelligence = retainServerOwnedAudienceIntelligence(
+    incoming.audienceIntelligence,
+    existing.audienceIntelligence
+  );
+  if (!merged.audienceIntelligence) delete merged.audienceIntelligence;
+  merged.analytics = retainServerOwnedAnalytics(incoming.analytics, existing.analytics);
+  if (!merged.analytics) delete merged.analytics;
+  if (Array.isArray(existing.openaiUsage)) merged.openaiUsage = existing.openaiUsage;
+  else delete merged.openaiUsage;
+  if (Array.isArray(existing.responseEvents)) merged.responseEvents = existing.responseEvents;
+  else delete merged.responseEvents;
   normalizeLegacyManychatWorkspace(merged);
   return merged;
 }
@@ -24578,7 +24827,7 @@ async function route(req, res) {
       providerCacheCleanup: ui.includes("function clearProviderCacheLocally") && ui.includes("Server cache cleared too"),
       foregroundLibrary: ui.includes('data-view="library"') && ui.includes("function loadCustomerSource"),
       foregroundCommerce: ui.includes('data-view="commerce"') && ui.includes("function recordCommerceSignal"),
-      audienceIntelligence: ui.includes("function buildAudienceBrief") && ui.includes("function runListeningSearch"),
+      audienceIntelligence: ui.includes("function buildAudienceBrief") && ui.includes("function runListeningSearch") && ui.includes("id=\"signalScoreCard\"") && ui.includes("/api/intelligence/signal-score"),
       guardedAdDrafts: ui.includes("function saveAdDraft") && ui.includes("function loadAdDrafts"),
       customerBilling: ui.includes("function loadBillingStatus") && ui.includes("function manageSubscription"),
       mobileViewMenu: ui.includes('id="mobileViewSelect"') && ui.includes("Current workspace view"),
@@ -28867,6 +29116,7 @@ async function route(req, res) {
     }
     const model = await modelForSession(session, sharedModel);
     if (session?.user) await overlayAuthoritativeElevenlabsTtsUsage(model, session.user);
+    if (session?.user) model[openaiCueSpendKey] = await readAuthoritativeCueSpend(cueEngineWorkspaceKey(session, model), model, session);
     if (session?.user) {
       try {
         ensureUserWorkspace(model, session.user);
@@ -29804,61 +30054,57 @@ async function route(req, res) {
     });
   }
 
+  if (url.pathname === "/api/intelligence/signal-score" && req.method === "GET") {
+    const sharedModel = await getModel();
+    const session = await hostedWriteRequiresSession(req, sharedModel);
+    if (!session) return json(res, 401, { ok: false, error: "Sign in before loading the Audience Cue Engine Signal Score." });
+    const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    if (session?.user) ensureUserWorkspace(model, session.user);
+    const events = await loadCueEngineEvents(model, session);
+    const context = cueEngineContext(model, events);
+    refreshSessionCookieIfNeeded(res, session);
+    return json(res, 200, {
+      ok: true,
+      signalScore: context.signal.score,
+      evidenceTier: context.signal.evidenceTier,
+      signal: context.signal,
+      digest: {
+        repeatedTerms: context.digest.repeatedTerms,
+        audienceQuestions: context.digest.audienceQuestions,
+        providerBreakdown: context.digest.providerBreakdown,
+        replyNeeded: context.digest.replyNeeded,
+        eventCount: context.digest.eventCount
+      },
+      evidenceHash: context.evidenceHash,
+      brief: publicAudienceIntelligence(model.audienceIntelligence) || null
+    });
+  }
+
   if (url.pathname === "/api/intelligence/brief" && req.method === "POST") {
     const sharedModel = await getModel();
     const session = await hostedWriteRequiresSession(req, sharedModel);
     if (!session) return json(res, 401, { ok: false, error: "Sign in before building an audience intelligence brief." });
-    const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    const previewModel = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    if (session?.user) ensureUserWorkspace(previewModel, session.user);
+    const briefLockKey = `brief:${session?.user?.id || cueEngineWorkspaceKey(session, previewModel)}`;
+    return withOpenaiCueSpendLock(briefLockKey, async () => {
+    const requestContext = requestModelContext.getStore();
+    if (requestContext) requestContext.modelPromise = null;
+    const freshShared = await getModel();
+    const model = session?.user ? await modelForSession(session, freshShared) : freshShared;
     if (session?.user) ensureUserWorkspace(model, session.user);
-    const allowance = openaiUsageSummary(model, session);
-    if (!allowance.allowed) return json(res, 429, { ok: false, error: "This workspace has reached its Social Cues AI allowance for the current period.", usage: allowance });
-    const durableAllowance = await claimDurableOpenaiAllowance(
-      session,
-      "audience-brief",
-      `openai:audience-brief:${req.socialCuesRequestId || uid("request")}`
-    );
-    if (!durableAllowance.allowed) return json(res, 429, { ok: false, error: "This workspace has reached its durable Social Cues AI allowance for the current period.", usage: durableAllowance });
-    const analytics = model.analytics || {};
-    const metrics = (analytics.metrics || []).filter(metric => metric.kind !== "manual").slice(0, 80).map(metric => ({
-      label: String(metric.label || "").slice(0, 200),
-      value: String(metric.value ?? "").slice(0, 400),
-      kind: String(metric.kind || "computed").slice(0, 40),
-      source: String(metric.source || "").slice(0, 300),
-      signal: String(metric.signal || "").slice(0, 600),
-      observedAt: metric.observedAt || null
-    }));
-    const liveMetricCount = metrics.filter(metric => metric.kind === "live" && metric.source).length;
-    try {
-      const generated = await openaiStructuredResponse({
-        name: "social_cues_audience_brief",
-        schema: audienceBriefOutputSchema(),
-        maxOutputTokens: 5000,
-        instructions: "You are the Social Cues audience intelligence analyst. Translate supplied evidence into a concise operator brief. Every claimed signal must name supplied evidence. Never present connection readiness, placeholders, plans, or computed capability counts as audience behavior. When live evidence is sparse, say so, keep confidence low, and recommend measurements instead of inventing conclusions.",
-        input: JSON.stringify({
-          workspace: {
-            business: String(model.onboarding?.businessName || model.workspace?.name || "").slice(0, 300),
-            audience: String(model.onboarding?.audience || "").slice(0, 1200),
-            offer: String(model.onboarding?.offer || "").slice(0, 1200),
-            goal: String(model.profile?.outcome || "").slice(0, 300)
-          },
-          evidence: {
-            liveMetricCount,
-            metrics,
-            translatedAnalysis: (analytics.translatedAnalysis || []).slice(0, 30).map(item => String(item || "").slice(0, 800)),
-            sources: (analytics.sourceBreakdown || []).slice(0, 30),
-            observedAt: analytics.lastCompiledAt || null
-          }
-        })
-      });
-      const usageRecord = recordOpenaiUsage(model, session, "audience-brief", generated.result);
-      await completeDurableOpenaiUsage(durableAllowance, generated.result);
-      model.audienceIntelligence = {
-        ...generated.data,
-        generatedAt: new Date().toISOString(),
-        liveMetricCount,
-        model: generated.result.model || openaiModel,
-        usageRecordId: usageRecord.id
-      };
+    model[openaiCueSpendKey] = await readAuthoritativeCueSpend(cueEngineWorkspaceKey(session, model), model, session);
+    const input = await bodyJson(req).catch(() => ({}));
+    const events = await loadCueEngineEvents(model, session);
+    const context = cueEngineContext(model, events);
+    const localBrief = () => buildLocalCueEngineBrief({
+      model,
+      events,
+      metrics: context.metrics,
+      accounts: model.connectedAccounts || []
+    });
+    const persistBrief = async (brief) => {
+      model.audienceIntelligence = brief;
       if (session?.user && isUuid(workspaceModelIdForUser(session.user)) && isUuid(supabaseUserIdForUser(session.user))) {
         const now = new Date().toISOString();
         await optionalSupabaseRequest("/audience_briefs?on_conflict=workspace_id,brief_date", {
@@ -29868,26 +30114,143 @@ async function route(req, res) {
             workspace_id: workspaceModelIdForUser(session.user),
             user_id: supabaseUserIdForUser(session.user),
             brief_date: now.slice(0, 10),
-            evidence_from: metrics.map(item => item.observedAt).filter(Boolean).sort()[0] || null,
-            evidence_to: analytics.lastCompiledAt || now,
+            evidence_from: context.liveMetrics.map(item => item.observedAt).filter(Boolean).sort()[0] || null,
+            evidence_to: now,
             status: "ready",
             brief: model.audienceIntelligence,
-            model: generated.result.model || openaiModel,
+            model: brief.model || CUE_ENGINE_MODEL,
             last_error: null,
             updated_at: now
           }])
         });
       }
       await saveModelForUser(model, session?.user || null);
+    };
+    const fallbackResponse = async (reason, extra = {}) => {
+      const brief = {
+        ...localBrief(),
+        ...extra,
+        fallbackReason: reason,
+        aiSkippedReason: extra.aiSkippedReason || reason,
+        estimatedCostMicroUsd: 0,
+        cached: false,
+        model: CUE_ENGINE_MODEL
+      };
+      await persistBrief(brief);
       return json(res, 200, {
         ok: true,
-        brief: model.audienceIntelligence,
-        usage: { record: usageRecord, allowance: openaiUsageSummary(model, session) }
+        brief,
+        signal: context.signal,
+        usage: { allowance: openaiUsageSummary(model, session), spend: publicOpenaiCueSpend(model[openaiCueSpendKey], { tier: workspaceCuePlanTier(session.user || {}) }) }
+      });
+    };
+
+    const wantsDeep = shouldUseDeepCueModel({ signalScore: context.signal.score, mode: input?.mode });
+    const cachedRoute = String(model.audienceIntelligence?.cueRoute || "");
+    const deepUpgrade = wantsDeep && cachedRoute !== "deep";
+    if (cachedBriefIsFresh(model.audienceIntelligence, context.evidenceHash) && !deepUpgrade) {
+      const brief = {
+        ...publicAudienceIntelligence(model.audienceIntelligence),
+        cached: true,
+        estimatedCostMicroUsd: 0,
+        signalScore: context.signal.score,
+        signal: context.signal
+      };
+      return json(res, 200, {
+        ok: true,
+        brief,
+        cached: true,
+        signal: context.signal,
+        usage: { allowance: openaiUsageSummary(model, session), spend: publicOpenaiCueSpend(model[openaiCueSpendKey], { tier: workspaceCuePlanTier(session.user || {}) }) }
+      });
+    }
+
+    const sparse = isSparseEvidence({ liveMetricCount: context.liveMetrics.length, responseCount: context.signal.responseCount });
+    if (sparse) {
+      return fallbackResponse("sparse_evidence", { aiSkippedReason: "sparse_evidence" });
+    }
+    if (!openaiApiKey) {
+      return fallbackResponse("openai_unconfigured", { aiSkippedReason: "openai_unconfigured" });
+    }
+    const allowance = openaiUsageSummary(model, session);
+    if (!allowance.allowed) {
+      return fallbackResponse("workspace_request_allowance", { aiSkippedReason: "workspace_request_allowance" });
+    }
+    const estimatedReserve = estimateOpenaiCostMicroUsd({ input_tokens: 2500, output_tokens: 1200 }, {
+      inputCostPerMillionMicroUsd: openaiInputCostPerMillionMicrousd,
+      outputCostPerMillionMicroUsd: openaiOutputCostPerMillionMicrousd
+    });
+    const reservation = await reserveCueEngineSpend(model, session, estimatedReserve);
+    if (!reservation.allowed) {
+      return fallbackResponse(reservation.reason, { aiSkippedReason: reservation.reason });
+    }
+    const durableAllowance = await claimDurableOpenaiAllowance(
+      session,
+      "audience-brief",
+      `openai:audience-brief:${req.socialCuesRequestId || uid("request")}`
+    );
+    if (!durableAllowance.allowed) {
+      await settleCueEngineSpend(model, session, reservation, 0, { failed: true }).catch(() => null);
+      return fallbackResponse("durable_allowance", { aiSkippedReason: "durable_allowance" });
+    }
+    const cueModel = wantsDeep ? openaiCueDeepModel : openaiCueFastModel;
+    try {
+      const generated = await openaiStructuredResponse({
+        name: "social_cues_audience_brief",
+        schema: audienceBriefOutputSchema(),
+        maxOutputTokens: 5000,
+        model: cueModel,
+        instructions: "You are the Social Cues Audience Cue Engine. Translate the supplied Signal Score, live timestamped metrics, and sanitized audience voice digest into a concise operator brief. Every claimed signal must name supplied evidence. Never present connection readiness, placeholders, plans, computed capability counts, or raw personal data as audience behavior. When live evidence is sparse, say so, keep confidence low, and recommend measurements instead of inventing conclusions. Each nextMoves item must include actionType, ctaLabel, and prefill so the operator can act in one click.",
+        input: JSON.stringify(cueEngineOpenaiInput({
+          profile: context.profile,
+          liveMetrics: context.liveMetrics,
+          digest: context.digest,
+          signal: context.signal
+        }))
+      });
+      const usageRecord = recordOpenaiUsage(model, session, "audience-brief", generated.result);
+      const actualCost = estimateOpenaiCostMicroUsd(generated.result.usage || {}, {
+        inputCostPerMillionMicroUsd: openaiInputCostPerMillionMicrousd,
+        outputCostPerMillionMicroUsd: openaiOutputCostPerMillionMicrousd
+      });
+      await settleCueEngineSpend(model, session, reservation, actualCost);
+      await completeDurableOpenaiUsage(durableAllowance, generated.result);
+      const brief = attachCueEngineFields(generated.data, context.signal, {
+        generatedAt: new Date().toISOString(),
+        liveMetricCount: context.liveMetrics.length,
+        responseCount: context.signal.responseCount,
+        evidenceHash: context.evidenceHash,
+        digest: {
+          repeatedTerms: context.digest.repeatedTerms,
+          audienceQuestions: context.digest.audienceQuestions,
+          providerBreakdown: context.digest.providerBreakdown,
+          replyNeeded: context.digest.replyNeeded,
+          eventCount: context.digest.eventCount
+        },
+        model: generated.result.model || cueModel,
+        usageRecordId: usageRecord.id,
+        estimatedCostMicroUsd: actualCost,
+        cached: false,
+        cueRoute: cueModel === openaiCueDeepModel ? "deep" : "fast"
+      });
+      await persistBrief(brief);
+      return json(res, 200, {
+        ok: true,
+        brief: publicAudienceIntelligence(model.audienceIntelligence),
+        signal: context.signal,
+        usage: { record: usageRecord, allowance: openaiUsageSummary(model, session), spend: publicOpenaiCueSpend(model[openaiCueSpendKey], { tier: workspaceCuePlanTier(session.user || {}) }) }
       });
     } catch (error) {
+      await settleCueEngineSpend(model, session, reservation, 0, { failed: true }).catch(() => null);
       await completeDurableOpenaiUsage(durableAllowance, {}, error).catch(() => null);
-      return json(res, error.status || 502, { ok: false, error: error.message || "Audience intelligence generation failed.", requestId: error.requestId || "" });
+      runtimeRequestLog("warning", "openai_audience_brief_fallback", req, {
+        providerRequestId: error.requestId || "",
+        status: error.status || 502,
+        message: String(error.message || "Audience intelligence generation failed.").slice(0, 240)
+      });
+      return fallbackResponse("openai_unavailable", { aiSkippedReason: "openai_unavailable" });
     }
+    });
   }
 
   if (url.pathname === "/api/publish/social-cues/queue" && req.method === "POST") {
