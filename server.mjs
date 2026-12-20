@@ -7894,6 +7894,10 @@ async function clearNormalizedProviderRowsForPlatform(user = {}, platform = "") 
       headers: { Prefer: "return=minimal" }
     });
   }
+  await optionalSupabaseRequest(`/provider_tokens?workspace_id=eq.${encodeURIComponent(workspaceId)}&user_id=eq.${encodeURIComponent(ownerUserId)}&provider=eq.${encodeURIComponent(platform)}`, {
+    method: "DELETE",
+    headers: { Prefer: "return=minimal" }
+  });
   await optionalSupabaseRequest(`/connected_accounts?workspace_id=eq.${encodeURIComponent(workspaceId)}&user_id=eq.${encodeURIComponent(ownerUserId)}&platform=eq.${encodeURIComponent(platform)}`, {
     method: "DELETE",
     headers: { Prefer: "return=minimal" }
@@ -11029,12 +11033,6 @@ function clearBlueskyDpopKey(model, user, account = {}) {
   const registry = blueskyDpopRegistry(model);
   const id = blueskyDpopRegistryId(user, account);
   if (id) delete registry[id];
-  const providerAccountId = String(account.providerAccountId || "");
-  if (providerAccountId) {
-    for (const key of Object.keys(registry)) {
-      if (key.endsWith(`:${providerAccountId}`)) delete registry[key];
-    }
-  }
 }
 
 function rehydrateBlueskyDpopKeys(model = {}, user = {}) {
@@ -11042,26 +11040,23 @@ function rehydrateBlueskyDpopKeys(model = {}, user = {}) {
   for (const account of model.connectedAccounts || []) {
     if (account?.platform !== "bluesky" || account.dpopPrivateJwk || !account.providerAccountId) continue;
     const id = blueskyDpopRegistryId(user, account);
-    const stored = (id && registry[id])
-      || Object.entries(registry).find(([key]) => key.endsWith(`:${account.providerAccountId}`))?.[1];
+    const stored = id ? registry[id] : null;
     if (stored) account.dpopPrivateJwk = cloneJson(stored);
   }
   return model;
 }
 
-function dpopKeyForBlueskyAccount(account, model = null) {
+function dpopKeyForBlueskyAccount(account, model = null, user = {}) {
   const direct = decryptedJson(account?.dpopPrivateJwk);
   if (direct) return direct;
   if (!model || !account?.providerAccountId) return null;
   const registry = model.blueskyDpopKeys && typeof model.blueskyDpopKeys === "object" ? model.blueskyDpopKeys : {};
-  const stored = registry[blueskyDpopRegistryId({}, account)]
-    || Object.entries(registry).find(([key]) => key.endsWith(`:${account.providerAccountId}`))?.[1];
-  return decryptedJson(stored);
+  return decryptedJson(registry[blueskyDpopRegistryId(user, account)]);
 }
 
 async function refreshBlueskyAccount(model, account, user = null) {
   const refreshToken = decryptedToken(account?.refreshCredential);
-  const privateJwk = dpopKeyForBlueskyAccount(account, model);
+  const privateJwk = dpopKeyForBlueskyAccount(account, model, user || {});
   if (!refreshToken || !privateJwk || !account?.tokenEndpoint) throw new Error("Bluesky refresh material is missing.");
   const token = await refreshBlueskyAccessToken({
     tokenEndpoint: account.tokenEndpoint,
@@ -23800,7 +23795,7 @@ async function attemptQueuedVariantPublish(model, item, options = {}) {
         pdsUrl: account.pdsUrl,
         did: account.providerAccountId,
         accessToken: tokenForBlueskyAccount(account),
-        privateJwk: dpopKeyForBlueskyAccount(account, model),
+        privateJwk: dpopKeyForBlueskyAccount(account, model, options.user || {}),
         text: textValue,
         fetchImpl: (...args) => fetch(...args)
       });
@@ -35093,7 +35088,7 @@ async function route(req, res) {
           pdsUrl: account.pdsUrl,
           did: account.providerAccountId,
           accessToken: tokenForBlueskyAccount(account),
-          privateJwk: dpopKeyForBlueskyAccount(account, model),
+          privateJwk: dpopKeyForBlueskyAccount(account, model, session.user || {}),
           text: textValue,
           fetchImpl: (...args) => fetch(...args)
         });
@@ -35141,7 +35136,8 @@ async function route(req, res) {
     }
     if (platform === "bluesky" && !localWorkspacePersistence) await saveModel(sharedModel);
     await saveModelForUser(model, session.user);
-    return json(res, 200, { ok: true, account: matches[0] ? publicAccount(matches[0]) : null });
+    const normalizedCleanup = session?.user ? await clearNormalizedProviderRowsForPlatform(session.user, platform) : null;
+    return json(res, 200, { ok: true, account: matches[0] ? publicAccount(matches[0]) : null, normalizedCleanup });
   }
 
   if (url.pathname === "/api/meta/catalog/readiness" && req.method === "GET") {

@@ -694,7 +694,7 @@ globalThis.fetch = async (input, init = {}) => {
       SOCIAL_CUES_DATA_DIR: dataDir,
       SOCIAL_CUES_PROMO_CODES: "[]",
       SENTRY_DSN: "",
-      ACCOUNT_SIGNUP_OWNER_EMAILS: "barton.cory.m+bluesky-hosted-e2e@gmail.com"
+      ACCOUNT_SIGNUP_OWNER_EMAILS: "barton.cory.m+bluesky-hosted-e2e@gmail.com,barton.cory.m+bluesky-hosted-e2e-b@gmail.com"
     },
     stdio: ["ignore", "pipe", "pipe", "ipc"]
   });
@@ -776,10 +776,50 @@ globalThis.fetch = async (input, init = {}) => {
     const snapshot = (mockState.tables.get("workspace_models") || [])[0]?.model || {};
     assert.equal(JSON.stringify(snapshot).includes("dpopPrivateJwk"), false);
 
+    const secondSignup = await fetch(`${base}/api/auth/signup`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...originHeaders },
+      body: JSON.stringify({
+        name: "Bluesky Hosted E2E B",
+        email: "barton.cory.m+bluesky-hosted-e2e-b@gmail.com",
+        password: "bluesky-hosted-e2e-password-2026",
+        workspaceName: "Bluesky Hosted E2E B",
+        device: { deviceId: "bluesky-hosted-e2e-device-b" }
+      })
+    });
+    const secondSignupBody = await secondSignup.json();
+    assert.equal(secondSignup.status, 200, JSON.stringify(secondSignupBody) + output.text);
+    const secondToken = secondSignupBody.session?.token || [...mockState.accessTokens.keys()].find(value => value !== token);
+    const secondHeaders = { Authorization: `Bearer ${secondToken}`, "Content-Type": "application/json", Origin: "https://socialcuesapp.com" };
+    const secondStart = await fetch(`${base}/api/oauth/bluesky/start?handle=${encodeURIComponent(HANDLE)}`, { redirect: "manual", headers: secondHeaders });
+    assert.equal(secondStart.status, 302, `${await secondStart.text()} ${output.text}`);
+    const secondPending = ((mockState.tables.get("app_state") || []).find(row => row.id === "primary")?.model || {}).blueskyOAuthStates || [];
+    const secondState = secondPending[secondPending.length - 1].state;
+    const secondCallback = await fetch(`${base}/api/oauth/bluesky/callback?code=bsky-ok&state=${encodeURIComponent(secondState)}&iss=${encodeURIComponent("https://bsky.social")}`, { headers: secondHeaders });
+    assert.equal(secondCallback.status, 200, `${await secondCallback.text()} ${output.text}`);
+    const keysBefore = Object.keys(((mockState.tables.get("app_state") || []).find(row => row.id === "primary")?.model || {}).blueskyDpopKeys || {});
+    assert.equal(keysBefore.length, 2, JSON.stringify(keysBefore));
+    const firstWorkspaceId = loadedBody.workspace?.id || signupBody.user?.id || signupBody.session?.user?.id;
+    const secondModel = await (await fetch(`${base}/api/model`, { headers: secondHeaders })).json();
+    const secondWorkspaceId = secondModel.workspace?.id;
+    assert.ok(firstWorkspaceId && secondWorkspaceId && firstWorkspaceId !== secondWorkspaceId);
+
     const disconnect = await fetch(`${base}/api/bluesky/disconnect`, { method: "POST", headers: authHeaders, body: "{}" });
     assert.equal(disconnect.status, 200, JSON.stringify(await disconnect.json()) + output.text);
     const after = (mockState.tables.get("app_state") || []).find(row => row.id === "primary")?.model || {};
-    assert.equal(Object.keys(after.blueskyDpopKeys || {}).length, 0);
+    const remainingKeys = Object.keys(after.blueskyDpopKeys || {});
+    assert.equal(remainingKeys.some(key => key.startsWith(`${firstWorkspaceId}:`)), false, JSON.stringify(remainingKeys));
+    assert.equal(remainingKeys.some(key => key.startsWith(`${secondWorkspaceId}:`) && key.endsWith(`:${DID}`)), true, JSON.stringify(remainingKeys));
+    const disconnectedStatus = await fetch(`${base}/api/oauth/bluesky/status`, { headers: authHeaders });
+    const disconnectedBody = await disconnectedStatus.json();
+    assert.equal(disconnectedStatus.status, 200, JSON.stringify(disconnectedBody) + output.text);
+    assert.equal(disconnectedBody.connected, false);
+    const firstUserId = signupBody.user?.id || signupBody.session?.user?.id || firstWorkspaceId;
+    assert.equal((mockState.tables.get("provider_tokens") || []).filter(row => row.user_id === firstUserId || row.workspace_id === firstWorkspaceId).length, 0);
+    assert.equal((mockState.tables.get("connected_accounts") || []).filter(row => row.platform === "bluesky" && row.status === "connected" && (row.user_id === firstUserId || row.workspace_id === firstWorkspaceId)).length, 0);
+    const secondStatus = await fetch(`${base}/api/oauth/bluesky/status`, { headers: secondHeaders });
+    const secondStatusBody = await secondStatus.json();
+    assert.equal(secondStatusBody.connected, true, JSON.stringify(secondStatusBody) + output.text);
   } finally {
     await stopChild(child);
     mock.close();
