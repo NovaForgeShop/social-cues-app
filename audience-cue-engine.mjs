@@ -54,9 +54,11 @@ const QUESTION_STARTERS = /^(how|what|when|where|why|who|which|can|could|do|does
 const PENDING_STATUSES = new Set(["unread", "needs_reply", "drafted"]);
 const HANDLED_STATUSES = new Set(["read", "approved", "replied", "moderated", "ignored"]);
 const EMAIL_RE = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
-const PHONE_RE = /(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{3}\)?[\s.-]?)\d{3}[\s.-]?\d{4}\b/g;
+const OBFUSCATED_EMAIL_RE = /\b[A-Z0-9._%+-]+\s*(?:\[at\]|\(at\)|\sat\s)\s*[A-Z0-9.-]+\s*(?:\[dot\]|\(dot\)|\sdot\s|\.)\s*[A-Z]{2,}\b/gi;
+const PHONE_RE = /(?:\+|00)\d{1,3}(?:[\s.-]?\(?\d{1,4}\)?){2,6}\d|\b(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{3}\)?[\s.-]?)\d{3}[\s.-]?\d{4}\b/g;
 const URL_RE = /\b(?:https?:\/\/|www\.)[^\s]+/gi;
-const TOKEN_RE = /\b(?:sk-|pk_|rk_|Bearer\s+)[A-Za-z0-9._\-]{8,}\b/gi;
+const BARE_DOMAIN_RE = /\b(?:[a-z0-9-]+\.)+[a-z]{2,}(?:\/[^\s]*)?/gi;
+const TOKEN_RE = /\b(?:sk-|sk_|pk_|rk_|ghp_|gho_|github_pat_|xoxb-|xoxp-|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|Bearer\s+[A-Za-z0-9._\-]{8,})[A-Za-z0-9._\-]*/gi;
 const CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
 
 export function utcMonthKey(now = Date.now()) {
@@ -163,6 +165,24 @@ export function recordOpenaiCueSpend(spend = {}, costMicroUsd = 0, now = Date.no
   };
 }
 
+export function reserveOpenaiCueSpend(spend = {}, reserveMicroUsd = 0, now = Date.now()) {
+  return recordOpenaiCueSpend(spend, reserveMicroUsd, now);
+}
+
+export function settleOpenaiCueSpend(spend = {}, reservedMicroUsd = 0, actualMicroUsd = 0, { failed = false } = {}, now = Date.now()) {
+  const normalized = normalizeOpenaiCueSpend(spend, now);
+  const reserved = Math.max(0, Math.floor(Number(reservedMicroUsd || 0)));
+  const actual = failed ? 0 : Math.max(0, Math.floor(Number(actualMicroUsd || 0)));
+  return {
+    ...normalized,
+    costMicroUsd: Math.max(0, normalized.costMicroUsd - reserved + actual),
+    requestCount: failed ? Math.max(0, normalized.requestCount - 1) : normalized.requestCount,
+    lastGeneratedAt: failed ? normalized.lastGeneratedAt : new Date(now).toISOString(),
+    lastCostMicroUsd: failed ? normalized.lastCostMicroUsd : actual,
+    updatedAt: new Date(now).toISOString()
+  };
+}
+
 export function emptyGlobalOpenaiSpend(period = "") {
   return {
     period: String(period || ""),
@@ -194,12 +214,26 @@ export function recordGlobalOpenaiSpend(spend = {}, costMicroUsd = 0, period = "
   };
 }
 
+export function settleGlobalOpenaiSpend(spend = {}, reservedMicroUsd = 0, actualMicroUsd = 0, { failed = false } = {}, period = "") {
+  const normalized = normalizeGlobalOpenaiSpend(spend, period);
+  const reserved = Math.max(0, Math.floor(Number(reservedMicroUsd || 0)));
+  const actual = failed ? 0 : Math.max(0, Math.floor(Number(actualMicroUsd || 0)));
+  return {
+    ...normalized,
+    costMicroUsd: Math.max(0, normalized.costMicroUsd - reserved + actual),
+    requestCount: failed ? Math.max(0, normalized.requestCount - 1) : normalized.requestCount,
+    updatedAt: new Date().toISOString()
+  };
+}
+
 export function sanitizeAudienceText(value = "", { maxLength = 280 } = {}) {
   let text = String(value || "");
   text = text.replace(CONTROL_RE, " ");
   text = text.replace(EMAIL_RE, "[email]");
+  text = text.replace(OBFUSCATED_EMAIL_RE, "[email]");
   text = text.replace(PHONE_RE, "[phone]");
   text = text.replace(URL_RE, "[link]");
+  text = text.replace(BARE_DOMAIN_RE, "[link]");
   text = text.replace(TOKEN_RE, "[token]");
   text = text.replace(/\s+/g, " ").trim();
   if (text.length > maxLength) text = `${text.slice(0, Math.max(0, maxLength - 1)).trim()}…`;
@@ -257,26 +291,41 @@ export function connectedPlatformIds(accounts = []) {
   return [...ids].sort();
 }
 
+function platformAliases(platform = "") {
+  const id = String(platform || "").trim().toLowerCase();
+  if (id === "facebook" || id === "instagram" || id === "meta") return ["facebook", "instagram", "meta"];
+  if (id === "x" || id === "twitter") return ["x", "twitter"];
+  return id ? [id] : [];
+}
+
+function sourceNamesPlatform(source = "", platform = "") {
+  const haystack = String(source || "").toLowerCase();
+  return platformAliases(platform).some(alias => alias && haystack.includes(alias));
+}
+
+function eventMatchesConnectedPlatform(provider = "", connected = new Set()) {
+  const value = String(provider || "").trim().toLowerCase();
+  if (!value || !connected.size) return "";
+  if (connected.has(value)) return value;
+  for (const platform of connected) {
+    if (platformAliases(platform).includes(value) || platformAliases(value).includes(platform)) return platform;
+  }
+  return "";
+}
+
 function platformsProducingSignal({ accounts = [], liveMetrics = [], events = [] } = {}) {
   const connected = new Set(connectedPlatformIds(accounts));
   const producing = new Set();
+  if (!connected.size) return [];
   for (const metric of liveMetrics) {
-    const source = String(metric.source || metric.label || "").toLowerCase();
+    const source = `${metric.source || ""} ${metric.label || ""}`;
     for (const platform of connected) {
-      if (source.includes(platform) || (platform === "facebook" && source.includes("meta")) || (platform === "instagram" && source.includes("meta"))) {
-        producing.add(platform);
-      }
+      if (sourceNamesPlatform(source, platform)) producing.add(platform);
     }
   }
   for (const event of events) {
-    const provider = eventProvider(event);
-    if (!provider) continue;
-    if (!connected.size || connected.has(provider) || [...connected].some(platform => provider.includes(platform) || platform.includes(provider))) {
-      producing.add(provider);
-    }
-  }
-  if (!producing.size && liveMetrics.length && connected.size) {
-    for (const platform of connected) producing.add(platform);
+    const matched = eventMatchesConnectedPlatform(eventProvider(event), connected);
+    if (matched) producing.add(matched);
   }
   return [...producing].sort();
 }
@@ -298,7 +347,7 @@ export function sevenDayEvents(events = [], now = Date.now()) {
   return (Array.isArray(events) ? events : [])
     .filter(event => {
       const observed = Date.parse(eventObservedAt(event) || "");
-      return !Number.isFinite(observed) || observed >= cutoff;
+      return Number.isFinite(observed) && observed >= cutoff;
     })
     .slice(0, CUE_ENGINE_EVENT_LIMIT);
 }
@@ -413,7 +462,7 @@ export function computeSignalScore({
   const platformScore = scoreFromCount(producingPlatforms.length, { fullAt: 5 });
   const metricScore = scoreFromCount(liveMetrics.length, { fullAt: 6 });
   const responseScore = scoreFromCount(responseCount, { fullAt: 20 });
-  let responsivenessScore = 10;
+  let responsivenessScore = 0;
   let responsivenessHint = "No audience responses yet. Publish once, then reply quickly so Social Cues can measure turnaround.";
   if (responseCount > 0) {
     const ratio = handled / Math.max(1, handled + pending);
@@ -575,7 +624,8 @@ export function computeEvidenceHash({ profile = {}, liveMetrics = [], digest = {
       replyNeeded: digest.replyNeeded || 0,
       repeatedTerms: digest.repeatedTerms || [],
       audienceQuestions: digest.audienceQuestions || [],
-      providerBreakdown: digest.providerBreakdown || {}
+      providerBreakdown: digest.providerBreakdown || {},
+      snippets: digest.snippets || []
     }
   };
   return createHash("sha256").update(stableStringify(payload)).digest("hex");
@@ -592,6 +642,18 @@ export function cachedBriefIsFresh(brief = {}, evidenceHash = "", now = Date.now
 export function retainServerOwnedAudienceIntelligence(incomingBrief, existingBrief) {
   if (existingBrief && typeof existingBrief === "object") return existingBrief;
   return incomingBrief && typeof incomingBrief === "object" ? null : null;
+}
+
+export function retainServerOwnedAnalytics(incomingAnalytics, existingAnalytics) {
+  if (existingAnalytics && typeof existingAnalytics === "object") return existingAnalytics;
+  return null;
+}
+
+export function publicAudienceIntelligence(brief = null) {
+  if (!brief || typeof brief !== "object") return brief;
+  const safe = { ...brief };
+  delete safe.usageRecordId;
+  return safe;
 }
 
 export function workspaceProfileFromModel(model = {}) {

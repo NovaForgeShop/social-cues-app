@@ -14,9 +14,11 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import {
   buildAudienceVoiceDigest,
+  computeEvidenceHash,
   computeSignalScore,
   liveTimestampedMetrics,
-  sanitizeAudienceText
+  sanitizeAudienceText,
+  sevenDayEvents
 } from "./audience-cue-engine.mjs";
 
 const SESSION_SECRET = "audience-cue-engine-session-secret";
@@ -99,6 +101,9 @@ function startOpenaiMock() {
     const raw = Buffer.concat(chunks).toString("utf8");
     calls.push({ method: req.method, url: req.url, body: raw, authorization: req.headers.authorization || "" });
     if (req.method === "POST" && String(req.url || "").includes("/v1/responses")) {
+      if (Number(process.env.OPENAI_CUE_MOCK_DELAY_MS || 0) > 0) {
+        await new Promise(resolve => setTimeout(resolve, Number(process.env.OPENAI_CUE_MOCK_DELAY_MS)));
+      }
       const parsed = JSON.parse(raw || "{}");
       const brief = {
         headline: "Mock cue brief",
@@ -409,15 +414,25 @@ function createMockSupabase() {
 }
 
 test("cue engine sanitizes PII and scores only live timestamped metrics", () => {
-  const dirty = "Email buyer@example.com or call 415-555-0199 about https://secret.example/token and sk-abc123456789";
-  const clean = sanitizeAudienceText(dirty);
+  const dirty = "Email buyer@example.com or jane [at] example.com or jane(at)example dot com, call 415-555-0199 or +44 20 7946 0958, see https://secret.example/token and example.com/deal, keys sk-abc123456789 ghp_abc123456789 github_pat_abc123456789 AKIAIOSFODNN7EXAMPLE xoxb-abc-123 AIzaSyA-abcdefghijklmnopqrstuv";
+  const clean = sanitizeAudienceText(dirty, { maxLength: 500 });
   assert.equal(clean.includes("buyer@example.com"), false);
+  assert.equal(clean.includes("jane [at] example.com"), false);
+  assert.equal(clean.includes("jane(at)example dot com"), false);
   assert.equal(clean.includes("415-555-0199"), false);
+  assert.equal(clean.includes("+44 20 7946 0958"), false);
   assert.equal(clean.includes("https://secret.example/token"), false);
+  assert.equal(clean.includes("example.com/deal"), false);
   assert.equal(clean.includes("sk-abc123456789"), false);
+  assert.equal(clean.includes("ghp_abc123456789"), false);
+  assert.equal(clean.includes("github_pat_abc123456789"), false);
+  assert.equal(clean.includes("AKIAIOSFODNN7EXAMPLE"), false);
+  assert.equal(clean.includes("xoxb-abc-123"), false);
+  assert.equal(clean.includes("AIzaSyA-abcdefghijklmnopqrstuv"), false);
   assert.match(clean, /\[email\]/);
   assert.match(clean, /\[phone\]/);
   assert.match(clean, /\[link\]/);
+  assert.match(clean, /\[token\]/);
 
   const metrics = liveMetricsFixture();
   assert.equal(liveTimestampedMetrics(metrics).length, 2);
@@ -442,6 +457,39 @@ test("cue engine sanitizes PII and scores only live timestamped metrics", () => 
   assert.ok(digest.audienceQuestions.some(item => item.includes("How much")));
   assert.equal(JSON.stringify(digest).includes("buyer@example.com"), false);
   assert.equal(digest.replyNeeded >= 1, true);
+
+  const empty = computeSignalScore({ accounts: [], metrics: [], events: [] });
+  assert.equal(empty.score, 0);
+  assert.equal(empty.pillars.responsiveness.score, 0);
+
+  const unnamedMetric = computeSignalScore({
+    accounts: [{ platform: "instagram", status: "connected" }, { platform: "tiktok", status: "connected" }],
+    metrics: [{ label: "Reach", value: "10", kind: "live", source: "Provider insights", observedAt: new Date().toISOString() }],
+    events: []
+  });
+  assert.equal(unnamedMetric.pillars.platforms.count, 0);
+
+  const disconnected = computeSignalScore({
+    accounts: [],
+    metrics: [],
+    events: [{ provider: "instagram", status: "unread", body: "hello there", observedAt: new Date().toISOString() }]
+  });
+  assert.equal(disconnected.pillars.platforms.count, 0);
+
+  assert.equal(sevenDayEvents([{ body: "no timestamp", provider: "instagram" }]).length, 0);
+  assert.equal(sevenDayEvents([{ body: "bad timestamp", provider: "instagram", observedAt: "not-a-date" }]).length, 0);
+
+  const hashA = computeEvidenceHash({
+    profile: { business: "A" },
+    liveMetrics: liveTimestampedMetrics(metrics),
+    digest: { ...digest, snippets: ["first comment"] }
+  });
+  const hashB = computeEvidenceHash({
+    profile: { business: "A" },
+    liveMetrics: liveTimestampedMetrics(metrics),
+    digest: { ...digest, snippets: ["changed comment"] }
+  });
+  assert.notEqual(hashA, hashB);
 });
 
 test("local sparse workspace returns a $0 cue brief and Signal Score without OpenAI", async () => {
@@ -457,12 +505,24 @@ test("local sparse workspace returns a $0 cue brief and Signal Score without Ope
     assert.equal(typeof scoreBody.signalScore, "number");
     assert.ok(scoreBody.signal.pillars.platforms);
     assert.equal(scoreBody.signal.pillars.metrics.count, 0);
+    assert.equal(scoreBody.signalScore, 0);
+    assert.equal(scoreBody.brief?.usageRecordId, undefined);
 
     const brief = await fetch(`${app.base}/api/intelligence/brief`, { method: "POST", headers, body: "{}" });
     const briefBody = await brief.json();
     assert.equal(brief.status, 200, JSON.stringify(briefBody) + app.output.text);
     assert.equal(briefBody.brief.model, "social-cues-cue-engine-v2");
     assert.equal(briefBody.brief.aiSkippedReason, "sparse_evidence");
+
+    const forced = await fetch(`${app.base}/api/intelligence/brief`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ forceAi: true, paidForce: true, forceRefresh: true })
+    });
+    const forcedBody = await forced.json();
+    assert.equal(forced.status, 200, JSON.stringify(forcedBody) + app.output.text);
+    assert.equal(forcedBody.brief.aiSkippedReason, "sparse_evidence");
+    assert.equal(openai.calls.length, 0);
     assert.equal(briefBody.brief.estimatedCostMicroUsd, 0);
     assert.equal(openai.calls.length, 0);
     assert.equal(briefBody.brief.nextMoves[0].actionType.length > 0, true);
@@ -498,13 +558,18 @@ test("local evidence-hash cache skips OpenAI until metrics or responses change",
     assert.equal(firstBody.brief.nextMoves[0].actionType, "compose_post");
     assert.equal(firstBody.brief.cached, false);
 
-    const second = await fetch(`${app.base}/api/intelligence/brief`, { method: "POST", headers, body: "{}" });
+    const second = await fetch(`${app.base}/api/intelligence/brief`, { method: "POST", headers, body: JSON.stringify({ forceRefresh: true }) });
     const secondBody = await second.json();
     assert.equal(second.status, 200, JSON.stringify(secondBody) + app.output.text);
     assert.equal(secondBody.cached, true);
     assert.equal(secondBody.brief.cached, true);
     assert.equal(secondBody.brief.estimatedCostMicroUsd, 0);
     assert.equal(openai.calls.length, 1);
+    const scoreAfter = await fetch(`${app.base}/api/intelligence/signal-score`, { headers });
+    const scoreAfterBody = await scoreAfter.json();
+    assert.equal(scoreAfter.status, 200, JSON.stringify(scoreAfterBody) + app.output.text);
+    assert.equal(scoreAfterBody.brief?.usageRecordId, undefined);
+    assert.equal(JSON.stringify(scoreAfterBody).includes("usageRecordId"), false);
 
     const changedEvents = responseEventsFixture();
     changedEvents.push({
@@ -716,10 +781,13 @@ test("hosted cue engine covers signal score, digest, cache, caps, and model tamp
     assert.equal(JSON.parse(openai.calls[0].body).input.includes("buyer@example.com"), false);
     assert.equal(firstBody.brief.nextMoves[0].ctaLabel, "Draft this post");
 
-    const second = await fetch(`${app.base}/api/intelligence/brief`, { method: "POST", headers, body: "{}" });
+    const second = await fetch(`${app.base}/api/intelligence/brief`, { method: "POST", headers, body: JSON.stringify({ forceRefresh: true }) });
     const secondBody = await second.json();
     assert.equal(secondBody.cached, true);
     assert.equal(openai.calls.length, 1);
+    const hostedScore = await fetch(`${app.base}/api/intelligence/signal-score`, { headers });
+    const hostedScoreBody = await hostedScore.json();
+    assert.equal(hostedScoreBody.brief?.usageRecordId, undefined);
 
     const registry = tableRows(mock.state, "app_state").find(row => row.id === "primary")?.model || {};
     registry.heygenOAuthStates = [{ provider: "heygen", stateHash: "keep-heygen" }];
@@ -816,6 +884,86 @@ test("hosted workspace and global monthly caps fall back after the ledger is exh
   } finally {
     await stopChild(app.child);
     mock.server.close();
+    await openai.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("local POST /api/model cannot forge analytics.metrics to inflate Signal Score or unlock OpenAI", async () => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "cue-local-analytics-"));
+  const openai = await startOpenaiMock();
+  const app = await startApp({ dataDir, openaiBase: openai.base });
+  try {
+    const session = await signupLocal(app.base, `barton.cory.m+cue-analytics-${Date.now()}@gmail.com`);
+    const headers = { Authorization: `Bearer ${session.session.token}`, "Content-Type": "application/json" };
+    const loaded = await fetch(`${app.base}/api/model`, { headers });
+    const loadedBody = await loaded.json();
+    assert.equal(loaded.status, 200, JSON.stringify(loadedBody) + app.output.text);
+    const forged = await fetch(`${app.base}/api/model`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        operationId: `cue-analytics-${Date.now()}`,
+        expectedRevision: loadedBody.persistence?.revision,
+        kind: "model-save",
+        request: {
+          ...loadedBody,
+          analytics: { lastCompiledAt: new Date().toISOString(), metrics: liveMetricsFixture() }
+        }
+      })
+    });
+    assert.equal(forged.status, 200, await forged.text() + app.output.text);
+    const score = await fetch(`${app.base}/api/intelligence/signal-score`, { headers });
+    const scoreBody = await score.json();
+    assert.equal(score.status, 200, JSON.stringify(scoreBody) + app.output.text);
+    assert.equal(scoreBody.signal.pillars.metrics.count, 0);
+    assert.equal(scoreBody.signalScore, 0);
+    const brief = await fetch(`${app.base}/api/intelligence/brief`, { method: "POST", headers, body: JSON.stringify({ forceAi: true }) });
+    const briefBody = await brief.json();
+    assert.equal(briefBody.brief.aiSkippedReason, "sparse_evidence");
+    assert.equal(openai.calls.length, 0);
+  } finally {
+    await stopChild(app.child);
+    await openai.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("local parallel cue briefs reserve spend atomically and never exceed a tight workspace cap", async () => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "cue-local-race-"));
+  const openai = await startOpenaiMock();
+  process.env.OPENAI_CUE_MOCK_DELAY_MS = "80";
+  const app = await startApp({
+    dataDir,
+    openaiBase: openai.base,
+    extraEnv: { OPENAI_MONTHLY_COST_LIMIT_MICROUSD: "3000" }
+  });
+  try {
+    const session = await signupLocal(app.base, `barton.cory.m+cue-race-${Date.now()}@gmail.com`);
+    const headers = { Authorization: `Bearer ${session.session.token}`, "Content-Type": "application/json" };
+    await patchLocalWorkspace(dataDir, session.workspace.id, {
+      analytics: { lastCompiledAt: new Date().toISOString(), metrics: liveMetricsFixture() },
+      responseEvents: responseEventsFixture(),
+      connectedAccounts: [{ id: "acct-ig", platform: "instagram", status: "connected", workspaceId: session.workspace.id, ownerUserId: session.user.id }]
+    });
+    const responses = await Promise.all(Array.from({ length: 10 }, () =>
+      fetch(`${app.base}/api/intelligence/brief`, { method: "POST", headers, body: JSON.stringify({ forceRefresh: true }) }).then(async response => ({
+        status: response.status,
+        body: await response.json()
+      }))
+    ));
+    assert.equal(responses.every(item => item.status === 200), true, JSON.stringify(responses.map(item => ({ status: item.status, error: item.body?.error, reason: item.body?.brief?.fallbackReason, cached: item.body?.brief?.cached }))));
+    const actualCost = 800 * 400000 / 1_000_000 + 220 * 1600000 / 1_000_000;
+    assert.ok(openai.calls.length >= 1, app.output.text);
+    assert.ok(openai.calls.length * actualCost <= 3000, `OpenAI calls ${openai.calls.length} exceeded cap`);
+    const stored = JSON.parse(await readFile(path.join(dataDir, "model.json"), "utf8"));
+    const spend = stored.workspaces[session.workspace.id].content.openaiCueSpend || {};
+    assert.equal(spend.requestCount, openai.calls.length);
+    assert.equal(spend.costMicroUsd, openai.calls.length * actualCost);
+    assert.ok(spend.costMicroUsd <= 3000);
+  } finally {
+    delete process.env.OPENAI_CUE_MOCK_DELAY_MS;
+    await stopChild(app.child);
     await openai.close();
     await rm(dataDir, { recursive: true, force: true });
   }

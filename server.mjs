@@ -32,10 +32,15 @@ import {
   normalizeGlobalOpenaiSpend,
   normalizeOpenaiCueSpend,
   publicOpenaiCueSpend,
+  publicAudienceIntelligence,
   recordGlobalOpenaiSpend,
   recordOpenaiCueSpend,
+  reserveOpenaiCueSpend,
+  retainServerOwnedAnalytics,
   retainServerOwnedAudienceIntelligence,
   retainServerOwnedOpenaiCueSpend,
+  settleGlobalOpenaiSpend,
+  settleOpenaiCueSpend,
   shouldUseDeepCueModel,
   workspaceCuePlanTier,
   workspaceProfileFromModel
@@ -13753,42 +13758,52 @@ function elevenlabsTtsWorkspaceKey(user = {}, model = {}) {
   return workspaceModelIdForUser(user) || workspaceIdForUser(user) || model?.workspace?.id || "local";
 }
 
-async function readDedicatedElevenlabsTtsUsage(workspaceId = "") {
-  if (!supabaseEnabled || !workspaceId) return null;
+async function readDedicatedAppStateRecord(stateId = "") {
+  if (!supabaseEnabled || !stateId) return null;
   const rows = await optionalSupabaseRequest(
-    `/app_state?id=eq.${encodeURIComponent(elevenlabsTtsUsageStateId(workspaceId))}&select=id,model,updated_at&limit=1`
+    `/app_state?id=eq.${encodeURIComponent(stateId)}&select=id,model,updated_at&limit=1`
   );
   return Array.isArray(rows) ? rows[0] || null : null;
 }
 
-async function writeDedicatedElevenlabsTtsUsage(workspaceId, usage, expectedUpdatedAt = null) {
-  const now = new Date().toISOString();
-  const payload = {
-    id: elevenlabsTtsUsageStateId(workspaceId),
-    model: { workspaceId, usage: normalizeElevenlabsTtsUsage(usage) },
-    updated_at: now
-  };
+async function writeDedicatedAppStateRecord(stateId, model, expectedUpdatedAt = null) {
+  const stampedAt = new Date().toISOString();
+  const row = { id: stateId, model, updated_at: stampedAt };
   if (!expectedUpdatedAt) {
     const inserted = await supabaseRequest("/app_state?on_conflict=id", {
       method: "POST",
       headers: { Prefer: "resolution=ignore-duplicates,return=representation" },
-      body: JSON.stringify([payload])
+      body: JSON.stringify([row])
     });
     return Array.isArray(inserted) && inserted[0] ? inserted[0] : null;
   }
-  const updated = await supabaseRequest(
-    `/app_state?id=eq.${encodeURIComponent(payload.id)}&updated_at=eq.${encodeURIComponent(expectedUpdatedAt)}`,
+  const patched = await supabaseRequest(
+    `/app_state?id=eq.${encodeURIComponent(stateId)}&updated_at=eq.${encodeURIComponent(expectedUpdatedAt)}`,
     {
       method: "PATCH",
       headers: { Prefer: "return=representation" },
-      body: JSON.stringify({ model: payload.model, updated_at: now })
+      body: JSON.stringify({ model: row.model, updated_at: stampedAt })
     }
   );
-  return Array.isArray(updated) && updated[0] ? updated[0] : null;
+  return Array.isArray(patched) && patched[0] ? patched[0] : null;
+}
+
+async function readDedicatedElevenlabsTtsUsage(workspaceId = "") {
+  if (!workspaceId) return null;
+  return readDedicatedAppStateRecord(elevenlabsTtsUsageStateId(workspaceId));
+}
+
+async function writeDedicatedElevenlabsTtsUsage(workspaceId, usage, expectedUpdatedAt = null) {
+  return writeDedicatedAppStateRecord(
+    elevenlabsTtsUsageStateId(workspaceId),
+    { workspaceId, usage: normalizeElevenlabsTtsUsage(usage) },
+    expectedUpdatedAt
+  );
 }
 
 const openaiCueSpendLocks = new Map();
 const localGlobalOpenaiSpend = new Map();
+const localWorkspaceOpenaiSpend = new Map();
 
 async function withOpenaiCueSpendLock(key, fn) {
   const lockKey = String(key || "local");
@@ -13816,10 +13831,7 @@ async function readDedicatedGlobalOpenaiSpend(period = "") {
     const current = localGlobalOpenaiSpend.get(period);
     return current ? { id: openaiGlobalSpendStateId(period), model: { spend: current }, updated_at: current.updatedAt } : null;
   }
-  const rows = await optionalSupabaseRequest(
-    `/app_state?id=eq.${encodeURIComponent(openaiGlobalSpendStateId(period))}&select=id,model,updated_at&limit=1`
-  );
-  return Array.isArray(rows) ? rows[0] || null : null;
+  return readDedicatedAppStateRecord(openaiGlobalSpendStateId(period));
 }
 
 async function writeDedicatedGlobalOpenaiSpend(period, spend, expectedUpdatedAt = null) {
@@ -13836,23 +13848,7 @@ async function writeDedicatedGlobalOpenaiSpend(period, spend, expectedUpdatedAt 
     localGlobalOpenaiSpend.set(period, { ...payload.model.spend, updatedAt: now });
     return { ...payload, updated_at: now };
   }
-  if (!expectedUpdatedAt) {
-    const inserted = await supabaseRequest("/app_state?on_conflict=id", {
-      method: "POST",
-      headers: { Prefer: "resolution=ignore-duplicates,return=representation" },
-      body: JSON.stringify([payload])
-    });
-    return Array.isArray(inserted) && inserted[0] ? inserted[0] : null;
-  }
-  const updated = await supabaseRequest(
-    `/app_state?id=eq.${encodeURIComponent(payload.id)}&updated_at=eq.${encodeURIComponent(expectedUpdatedAt)}`,
-    {
-      method: "PATCH",
-      headers: { Prefer: "return=representation" },
-      body: JSON.stringify({ model: payload.model, updated_at: now })
-    }
-  );
-  return Array.isArray(updated) && updated[0] ? updated[0] : null;
+  return writeDedicatedAppStateRecord(payload.id, payload.model, expectedUpdatedAt);
 }
 
 async function casUpdateDedicatedGlobalOpenaiSpend(period, mutator) {
@@ -13892,31 +13888,105 @@ function workspaceCueCostCap(session = null) {
   }).monthlyCostLimitMicroUsd;
 }
 
-async function evaluateCueEngineSpendGates(model = {}, session = null, estimatedCostMicroUsd = 0) {
-  const now = Date.now();
-  const spend = normalizeOpenaiCueSpend(model[openaiCueSpendKey], now);
-  const cap = workspaceCueCostCap(session);
-  if (spend.costMicroUsd + Math.max(0, estimatedCostMicroUsd) > cap) {
-    return { allowed: false, reason: "workspace_monthly_cost_cap", spend, cap };
-  }
-  const global = await readGlobalOpenaiSpendSnapshot(now);
-  if (openaiGlobalDailyCostCapMicroUsd > 0 && global.day.costMicroUsd + Math.max(0, estimatedCostMicroUsd) > openaiGlobalDailyCostCapMicroUsd) {
-    return { allowed: false, reason: "global_daily_cost_cap", spend, cap, global };
-  }
-  if (openaiGlobalMonthlyCostCapMicroUsd > 0 && global.month.costMicroUsd + Math.max(0, estimatedCostMicroUsd) > openaiGlobalMonthlyCostCapMicroUsd) {
-    return { allowed: false, reason: "global_monthly_cost_cap", spend, cap, global };
-  }
-  return { allowed: true, spend, cap, global };
+function openaiCueSpendStateId(workspaceId = "") {
+  return `openai-cue-spend:${String(workspaceId || "").trim()}`;
 }
 
-async function recordCueEngineSpend(model = {}, costMicroUsd = 0) {
-  const now = Date.now();
-  model[openaiCueSpendKey] = recordOpenaiCueSpend(model[openaiCueSpendKey], costMicroUsd, now);
-  const day = new Date(now).toISOString().slice(0, 10);
-  const month = new Date(now).toISOString().slice(0, 7);
-  await casUpdateDedicatedGlobalOpenaiSpend(day, spend => ({ spend: recordGlobalOpenaiSpend(spend, costMicroUsd, day) }));
-  await casUpdateDedicatedGlobalOpenaiSpend(month, spend => ({ spend: recordGlobalOpenaiSpend(spend, costMicroUsd, month) }));
-  return model[openaiCueSpendKey];
+function cueEngineWorkspaceKey(session = null, model = {}) {
+  return session?.user?.id || workspaceIdForUser(session?.user || {}) || model?.workspace?.id || "local";
+}
+
+async function loadCueSpendModel(session = null, fallbackModel = {}) {
+  if (!session?.user) return fallbackModel;
+  const shared = await getModel();
+  return modelForSession(session, shared);
+}
+
+async function readAuthoritativeCueSpend(workspaceId = "", model = {}, session = null) {
+  if (supabaseEnabled && workspaceId) {
+    const row = await readDedicatedAppStateRecord(openaiCueSpendStateId(workspaceId));
+    if (row?.model?.spend) return normalizeOpenaiCueSpend(row.model.spend);
+  }
+  if (workspaceId && localWorkspaceOpenaiSpend.has(workspaceId)) {
+    return normalizeOpenaiCueSpend(localWorkspaceOpenaiSpend.get(workspaceId));
+  }
+  const liveModel = await loadCueSpendModel(session, model);
+  return normalizeOpenaiCueSpend(liveModel[openaiCueSpendKey] || model[openaiCueSpendKey]);
+}
+
+async function writeAuthoritativeCueSpend(workspaceId = "", spend = {}, model = {}, session = null) {
+  const normalized = normalizeOpenaiCueSpend(spend);
+  model[openaiCueSpendKey] = normalized;
+  if (workspaceId) localWorkspaceOpenaiSpend.set(workspaceId, normalized);
+  if (supabaseEnabled && workspaceId) {
+    await withOpenaiCueSpendLock(`workspace-cas:${workspaceId}`, async () => {
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const current = await readDedicatedAppStateRecord(openaiCueSpendStateId(workspaceId));
+        const written = await writeDedicatedAppStateRecord(
+          openaiCueSpendStateId(workspaceId),
+          { workspaceId, spend: normalized },
+          current?.updated_at || null
+        );
+        if (written) return written;
+      }
+      const error = new Error("Workspace OpenAI spend could not be reserved because another write won the race.");
+      error.status = 409;
+      throw error;
+    });
+  }
+  return normalized;
+}
+
+async function reserveCueEngineSpend(model = {}, session = null, reserveMicroUsd = 0) {
+  const workspaceId = cueEngineWorkspaceKey(session, model);
+  return (async () => {
+    const now = Date.now();
+    const liveModel = await loadCueSpendModel(session, model);
+    const spend = await readAuthoritativeCueSpend(workspaceId, liveModel, session);
+    const cap = workspaceCueCostCap(session);
+    const reserve = Math.max(0, Math.floor(Number(reserveMicroUsd || 0)));
+    if (spend.costMicroUsd + reserve > cap) {
+      return { allowed: false, reason: "workspace_monthly_cost_cap", spend, cap, reservedMicroUsd: 0 };
+    }
+    const day = new Date(now).toISOString().slice(0, 10);
+    const month = new Date(now).toISOString().slice(0, 7);
+    const global = await readGlobalOpenaiSpendSnapshot(now);
+    if (openaiGlobalDailyCostCapMicroUsd > 0 && global.day.costMicroUsd + reserve > openaiGlobalDailyCostCapMicroUsd) {
+      return { allowed: false, reason: "global_daily_cost_cap", spend, cap, global, reservedMicroUsd: 0 };
+    }
+    if (openaiGlobalMonthlyCostCapMicroUsd > 0 && global.month.costMicroUsd + reserve > openaiGlobalMonthlyCostCapMicroUsd) {
+      return { allowed: false, reason: "global_monthly_cost_cap", spend, cap, global, reservedMicroUsd: 0 };
+    }
+    const reservedSpend = reserveOpenaiCueSpend(spend, reserve, now);
+    model[openaiCueSpendKey] = reservedSpend;
+    await writeAuthoritativeCueSpend(workspaceId, reservedSpend, model, session);
+    await casUpdateDedicatedGlobalOpenaiSpend(day, current => ({ spend: recordGlobalOpenaiSpend(current, reserve, day) }));
+    await casUpdateDedicatedGlobalOpenaiSpend(month, current => ({ spend: recordGlobalOpenaiSpend(current, reserve, month) }));
+    return { allowed: true, spend: reservedSpend, cap, reservedMicroUsd: reserve, day, month, workspaceId };
+  })();
+}
+
+async function settleCueEngineSpend(model = {}, session = null, reservation = {}, actualMicroUsd = 0, { failed = false } = {}) {
+  if (!reservation?.allowed || !reservation.reservedMicroUsd) return model[openaiCueSpendKey];
+  const workspaceId = reservation.workspaceId || cueEngineWorkspaceKey(session, model);
+  return (async () => {
+    const liveModel = await loadCueSpendModel(session, model);
+    const current = await readAuthoritativeCueSpend(workspaceId, liveModel, session);
+    const settled = settleOpenaiCueSpend(current, reservation.reservedMicroUsd, actualMicroUsd, { failed });
+    model[openaiCueSpendKey] = settled;
+    await writeAuthoritativeCueSpend(workspaceId, settled, model, session);
+    if (reservation.day) {
+      await casUpdateDedicatedGlobalOpenaiSpend(reservation.day, spend => ({
+        spend: settleGlobalOpenaiSpend(spend, reservation.reservedMicroUsd, actualMicroUsd, { failed }, reservation.day)
+      }));
+    }
+    if (reservation.month) {
+      await casUpdateDedicatedGlobalOpenaiSpend(reservation.month, spend => ({
+        spend: settleGlobalOpenaiSpend(spend, reservation.reservedMicroUsd, actualMicroUsd, { failed }, reservation.month)
+      }));
+    }
+    return settled;
+  })();
 }
 
 async function loadCueEngineEvents(model = {}, session = null) {
@@ -19404,6 +19474,8 @@ function mergePublicModelUpdate(incoming, existing, user = null) {
     existing.audienceIntelligence
   );
   if (!merged.audienceIntelligence) delete merged.audienceIntelligence;
+  merged.analytics = retainServerOwnedAnalytics(incoming.analytics, existing.analytics);
+  if (!merged.analytics) delete merged.analytics;
   if (Array.isArray(existing.openaiUsage)) merged.openaiUsage = existing.openaiUsage;
   else delete merged.openaiUsage;
   if (Array.isArray(existing.responseEvents)) merged.responseEvents = existing.responseEvents;
@@ -29007,6 +29079,7 @@ async function route(req, res) {
     }
     const model = await modelForSession(session, sharedModel);
     if (session?.user) await overlayAuthoritativeElevenlabsTtsUsage(model, session.user);
+    if (session?.user) model[openaiCueSpendKey] = await readAuthoritativeCueSpend(cueEngineWorkspaceKey(session, model), model, session);
     if (session?.user) {
       try {
         ensureUserWorkspace(model, session.user);
@@ -29966,7 +30039,7 @@ async function route(req, res) {
         eventCount: context.digest.eventCount
       },
       evidenceHash: context.evidenceHash,
-      brief: model.audienceIntelligence || null
+      brief: publicAudienceIntelligence(model.audienceIntelligence) || null
     });
   }
 
@@ -29974,8 +30047,16 @@ async function route(req, res) {
     const sharedModel = await getModel();
     const session = await hostedWriteRequiresSession(req, sharedModel);
     if (!session) return json(res, 401, { ok: false, error: "Sign in before building an audience intelligence brief." });
-    const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    const previewModel = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    if (session?.user) ensureUserWorkspace(previewModel, session.user);
+    const briefLockKey = `brief:${session?.user?.id || cueEngineWorkspaceKey(session, previewModel)}`;
+    return withOpenaiCueSpendLock(briefLockKey, async () => {
+    const requestContext = requestModelContext.getStore();
+    if (requestContext) requestContext.modelPromise = null;
+    const freshShared = await getModel();
+    const model = session?.user ? await modelForSession(session, freshShared) : freshShared;
     if (session?.user) ensureUserWorkspace(model, session.user);
+    model[openaiCueSpendKey] = await readAuthoritativeCueSpend(cueEngineWorkspaceKey(session, model), model, session);
     const input = await bodyJson(req).catch(() => ({}));
     const events = await loadCueEngineEvents(model, session);
     const context = cueEngineContext(model, events);
@@ -30027,9 +30108,12 @@ async function route(req, res) {
       });
     };
 
-    if (!input?.forceRefresh && cachedBriefIsFresh(model.audienceIntelligence, context.evidenceHash)) {
+    const wantsDeep = shouldUseDeepCueModel({ signalScore: context.signal.score, mode: input?.mode });
+    const cachedRoute = String(model.audienceIntelligence?.cueRoute || "");
+    const deepUpgrade = wantsDeep && cachedRoute !== "deep";
+    if (cachedBriefIsFresh(model.audienceIntelligence, context.evidenceHash) && !deepUpgrade) {
       const brief = {
-        ...model.audienceIntelligence,
+        ...publicAudienceIntelligence(model.audienceIntelligence),
         cached: true,
         estimatedCostMicroUsd: 0,
         signalScore: context.signal.score,
@@ -30045,8 +30129,7 @@ async function route(req, res) {
     }
 
     const sparse = isSparseEvidence({ liveMetricCount: context.liveMetrics.length, responseCount: context.signal.responseCount });
-    const paidForce = Boolean(input?.forceAi || input?.paidForce);
-    if (sparse && !paidForce) {
+    if (sparse) {
       return fallbackResponse("sparse_evidence", { aiSkippedReason: "sparse_evidence" });
     }
     if (!openaiApiKey) {
@@ -30060,9 +30143,9 @@ async function route(req, res) {
       inputCostPerMillionMicroUsd: openaiInputCostPerMillionMicrousd,
       outputCostPerMillionMicroUsd: openaiOutputCostPerMillionMicrousd
     });
-    const spendGate = await evaluateCueEngineSpendGates(model, session, estimatedReserve);
-    if (!spendGate.allowed) {
-      return fallbackResponse(spendGate.reason, { aiSkippedReason: spendGate.reason });
+    const reservation = await reserveCueEngineSpend(model, session, estimatedReserve);
+    if (!reservation.allowed) {
+      return fallbackResponse(reservation.reason, { aiSkippedReason: reservation.reason });
     }
     const durableAllowance = await claimDurableOpenaiAllowance(
       session,
@@ -30070,11 +30153,10 @@ async function route(req, res) {
       `openai:audience-brief:${req.socialCuesRequestId || uid("request")}`
     );
     if (!durableAllowance.allowed) {
+      await settleCueEngineSpend(model, session, reservation, 0, { failed: true }).catch(() => null);
       return fallbackResponse("durable_allowance", { aiSkippedReason: "durable_allowance" });
     }
-    const cueModel = shouldUseDeepCueModel({ signalScore: context.signal.score, mode: input?.mode })
-      ? openaiCueDeepModel
-      : openaiCueFastModel;
+    const cueModel = wantsDeep ? openaiCueDeepModel : openaiCueFastModel;
     try {
       const generated = await openaiStructuredResponse({
         name: "social_cues_audience_brief",
@@ -30094,7 +30176,7 @@ async function route(req, res) {
         inputCostPerMillionMicroUsd: openaiInputCostPerMillionMicrousd,
         outputCostPerMillionMicroUsd: openaiOutputCostPerMillionMicrousd
       });
-      await recordCueEngineSpend(model, actualCost);
+      await settleCueEngineSpend(model, session, reservation, actualCost);
       await completeDurableOpenaiUsage(durableAllowance, generated.result);
       const brief = attachCueEngineFields(generated.data, context.signal, {
         generatedAt: new Date().toISOString(),
@@ -30122,6 +30204,7 @@ async function route(req, res) {
         usage: { record: usageRecord, allowance: openaiUsageSummary(model, session), spend: publicOpenaiCueSpend(model[openaiCueSpendKey], { tier: workspaceCuePlanTier(session.user || {}) }) }
       });
     } catch (error) {
+      await settleCueEngineSpend(model, session, reservation, 0, { failed: true }).catch(() => null);
       await completeDurableOpenaiUsage(durableAllowance, {}, error).catch(() => null);
       runtimeRequestLog("warning", "openai_audience_brief_fallback", req, {
         providerRequestId: error.requestId || "",
@@ -30130,6 +30213,7 @@ async function route(req, res) {
       });
       return fallbackResponse("openai_unavailable", { aiSkippedReason: "openai_unavailable" });
     }
+    });
   }
 
   if (url.pathname === "/api/publish/social-cues/queue" && req.method === "POST") {
