@@ -2984,6 +2984,7 @@
       { id: "manychat", name: "Manychat", accent: "#00b894", bestTime: "Always on", connector: "Manychat Public API", fit: "Conversation CRM, lead tags, fields, flows, growth tools, and template links", tags: ["CRM", "DM automation", "subscriber tags", "flows"] },
       { id: "elevenlabs", name: "ElevenLabs", accent: "#f2c94c", bestTime: "Creative production", connector: "ElevenAPI", fit: "Voiceovers, transcription, audio cleanup, dubbing, and campaign-ready sound", tags: ["voiceover", "speech", "audio", "dubbing"], accountOnly: true },
       { id: "heygen", name: "HeyGen", accent: "#15c7b6", bestTime: "Creative production", connector: "Remote MCP OAuth", fit: "Video Agent generation, revisions, avatars, voices, translation, and brand resources", tags: ["video agent", "avatars", "translation", "brand kits"], accountOnly: true },
+      { id: "opusclip", name: "OpusClip", accent: "#7c5cff", bestTime: "Creative production", connector: "Remote MCP OAuth", fit: "Long-to-short clipping, ranked viral clips, transcripts, captions, and aspect ratios", tags: ["clipping", "viral clips", "transcripts", "captions"], accountOnly: true },
       { id: "reddit", name: "Reddit", accent: "#ff4500", bestTime: "Community-led", connector: "Devvit / Reddit APIs", fit: "Installed-community moderation, app-attributed replies, and thread signals; Ads API remains separate", tags: ["Devvit", "moderation", "replies", "thread signals"] }
     ];
 
@@ -3007,7 +3008,8 @@
       { id: "canva", account: "Canva account that owns the brand designs and folders", prepare: "Authorize the account or team containing the intended brand assets, templates, folders, and exports. Select the correct Canva team when the user belongs to more than one.", actsAs: "The authorized Canva user or team asset library", linkage: "Canva Connect account access is separate from the Social Cues Canva developer application." },
       { id: "manychat", account: "Customer-owned Manychat account connected to the intended business channel", prepare: "Connect the correct Facebook Page, Instagram profile, WhatsApp, or other supported channel inside Manychat. Generate a Public API key on an eligible paid plan; use a separate Manychat account when the same channel type represents another business.", actsAs: "The selected Manychat account and connected channel", linkage: "Manychat profile login, Manychat account, connected business channel, and API key are distinct." },
       { id: "elevenlabs", account: "Customer-owned ElevenLabs workspace with a restricted API key", prepare: "Create a dedicated key with only the required voice and Text to Speech scopes plus a credit quota. Do not enter or share the ElevenLabs account password.", actsAs: "The customer's ElevenLabs workspace and selected voice", linkage: "The restricted key controls capability and spend; Social Cues never needs the customer password." },
-      { id: "heygen", account: "Customer-owned HeyGen account connected by OAuth", prepare: "Use the HeyGen account and plan that should supply this workspace's video capabilities and credits, then authorize from Social Cues.", actsAs: "The authenticated HeyGen account returned by the MCP current-user capability", linkage: "HeyGen bills the customer for their own plan and credits; Social Cues stores OAuth tokens server-side and never asks the customer for a HeyGen key." }
+      { id: "heygen", account: "Customer-owned HeyGen account connected by OAuth", prepare: "Use the HeyGen account and plan that should supply this workspace's video capabilities and credits, then authorize from Social Cues.", actsAs: "The authenticated HeyGen account returned by the MCP current-user capability", linkage: "HeyGen bills the customer for their own plan and credits; Social Cues stores OAuth tokens server-side and never asks the customer for a HeyGen key." },
+      { id: "opusclip", account: "Customer-owned OpusClip account connected by OAuth", prepare: "Use the OpusClip account and plan that should supply this workspace's clipping credits, then authorize from Social Cues.", actsAs: "The authenticated OpusClip organization returned by the MCP whoami capability", linkage: "OpusClip bills the customer for their own plan and credits; Social Cues stores OAuth tokens server-side and never asks the customer for an OpusClip key." }
     ];
 
     const growthPlan = [
@@ -3119,6 +3121,7 @@
         canva: "MFA / developer integration pending",
         elevenlabs: "Customer restricted API key pending",
         heygen: "Domain approval and MCP OAuth registration pending",
+        opusclip: "Remote MCP OAuth discovery pending",
         mediaEditor: "Needed",
         publishingPath: "Social Cues Queue first"
       },
@@ -3196,6 +3199,15 @@
         backend: "HEYGEN_DOMAIN_WHITELISTED, HEYGEN_OAUTH_CLIENT_ID, optional HEYGEN_OAUTH_CLIENT_SECRET, OAUTH_TOKEN_ENCRYPTION_KEY",
         endpoint: "/api/heygen/readiness",
         firstUse: "Connect an entitled workspace by OAuth, verify current-user identity and credits, then use only the MCP tools HeyGen advertises."
+      },
+      {
+        id: "opusclip",
+        name: "OpusClip Remote MCP",
+        accent: "#7c5cff",
+        role: "Customer-owned long-to-short clipping, ranked viral clips, transcripts, captions, and aspect ratios.",
+        backend: "optional OPUSCLIP_OAUTH_CLIENT_ID, optional OPUSCLIP_OAUTH_CLIENT_SECRET, optional OPUSCLIP_MCP_URL, OAUTH_TOKEN_ENCRYPTION_KEY",
+        endpoint: "/api/opusclip/readiness",
+        firstUse: "Connect an entitled workspace by OAuth, verify current-user identity, then use only the MCP tools OpusClip advertises."
       },
       {
         id: "native",
@@ -3628,6 +3640,18 @@
         ]
       },
       {
+        id: "opusclip",
+        name: "OpusClip",
+        accent: "#7c5cff",
+        description: "Customer-owned Remote MCP OAuth clipping, ranked viral clips, transcripts, and caption tools.",
+        connectRoute: "/api/oauth/opusclip/start",
+        checks: [
+          { label: "Readiness", route: "/api/opusclip/readiness" },
+          { label: "Account identity", route: "/api/opusclip/account" },
+          { label: "Advertised tools", route: "/api/opusclip/tools" }
+        ]
+      },
+      {
         id: "reddit",
         name: "Reddit",
         accent: "#ff4500",
@@ -3649,7 +3673,7 @@
     ];
 
     let model = loadModel();
-    let metaState = { loading: SERVER_MODE, error: "", capabilities: [], accounts: [], providerAccounts: null, metaConnection: null, diagnostic: null, xAccount: null, tiktokAccount: null, youtubeAccount: null, twitchAccount: null, pinterestStatus: null, canvaStatus: null, shopifyStatus: null, etsyStatus: null, linkedinStatus: null, linkedinPosts: null, linkedinComments: null, linkedinAnalytics: null, linkedinWebhook: null, patreonStatus: null, patreonIdentity: null, patreonCampaigns: null, patreonMembers: null, patreonPosts: null, patreonWebhook: null, manychatStatus: null, elevenlabsStatus: null, heygenStatus: null, heygenJobs: null, heygenVersions: null, vizardStatus: null, redditStatus: null, adsFundingStatus: null, threadsStatus: null, googleSuite: null, googleBusinessStatus: null, discordStatus: null, discordBotStatus: null, discordCommandsStatus: null, discordCommands: null, discordPreflight: null, services: [], integrationsStatus: null, providerTruth: null, acceptanceLedger: null, connectionLog: null, ownershipQueue: null, providerState: null, publishQueue: null, analyticsSnapshots: null, automationStatus: null, securityAudit: null, capabilityDepth: null, setupFields: null, testPanel: null };
+    let metaState = { loading: SERVER_MODE, error: "", capabilities: [], accounts: [], providerAccounts: null, metaConnection: null, diagnostic: null, xAccount: null, tiktokAccount: null, youtubeAccount: null, twitchAccount: null, pinterestStatus: null, canvaStatus: null, shopifyStatus: null, etsyStatus: null, linkedinStatus: null, linkedinPosts: null, linkedinComments: null, linkedinAnalytics: null, linkedinWebhook: null, patreonStatus: null, patreonIdentity: null, patreonCampaigns: null, patreonMembers: null, patreonPosts: null, patreonWebhook: null, manychatStatus: null, elevenlabsStatus: null, heygenStatus: null, heygenJobs: null, heygenVersions: null, opusclipStatus: null, vizardStatus: null, redditStatus: null, adsFundingStatus: null, threadsStatus: null, googleSuite: null, googleBusinessStatus: null, discordStatus: null, discordBotStatus: null, discordCommandsStatus: null, discordCommands: null, discordPreflight: null, services: [], integrationsStatus: null, providerTruth: null, acceptanceLedger: null, connectionLog: null, ownershipQueue: null, providerState: null, publishQueue: null, analyticsSnapshots: null, automationStatus: null, securityAudit: null, capabilityDepth: null, setupFields: null, testPanel: null };
     let onboardingEditMode = false;
     let onboardingFormHydrated = false;
     let onboardingRequirementsSignature = "";
@@ -3899,7 +3923,10 @@
       if (!Array.isArray(next.quickPosts)) next.quickPosts = [];
       if (!next.activeProviderAccounts || typeof next.activeProviderAccounts !== "object" || Array.isArray(next.activeProviderAccounts)) next.activeProviderAccounts = {};
       const hiddenBacklogPlatforms = new Set(["buffer", "sora"]);
-      next.connectedAccounts = next.connectedAccounts.filter(account => !hiddenBacklogPlatforms.has(account.platform));
+      next.connectedAccounts = next.connectedAccounts.filter(account => account && typeof account === "object" && !hiddenBacklogPlatforms.has(account.platform));
+      if (Array.isArray(next.onboarding?.selectedPlatforms)) {
+        next.onboarding.selectedPlatforms = [...new Set(next.onboarding.selectedPlatforms.map(id => id === "vizard" ? "opusclip" : id))];
+      }
       const existingPlatforms = new Set(next.connectedAccounts.map(account => account.platform));
       defaultModel.connectedAccounts.forEach(account => {
         if (!existingPlatforms.has(account.platform)) next.connectedAccounts.push(clone(account));
@@ -8897,7 +8924,7 @@
         const assets = healthResponse.ok
           ? await healthResponse.json()
           : await authedFetch("/api/meta/assets").then(response => response.json());
-        const [diagnosticResponse, metaOAuthResponse, instagramAssetsResponse, threadsResponse, xResponse, tiktokResponse, youtubeResponse, pinterestResponse, canvaResponse, shopifyResponse, etsyResponse, linkedinResponse, linkedinPostsResponse, linkedinCommentsResponse, linkedinAnalyticsResponse, linkedinWebhookResponse, patreonResponse, patreonIdentityResponse, patreonCampaignsResponse, patreonMembersResponse, patreonPostsResponse, patreonWebhookResponse, twitchResponse, discordResponse, discordBotResponse, discordCommandsStatusResponse, discordCommandsResponse, discordPreflightResponse, manychatResponse, elevenlabsResponse, heygenResponse, heygenJobsResponse, heygenVersionsResponse, vizardResponse, redditResponse, googleSuiteResponse, googleBusinessResponse, providerTruthResponse, acceptanceLedgerResponse, providerAssetMapResponse, providerAccountsResponse, connectionLogResponse, oauthDebugLogResponse, ownershipQueueResponse, providerStateResponse, publishQueueResponse, analyticsSnapshotsResponse, automationResponse, integrationsResponse, securityResponse, capabilityDepthResponse, setupFieldsResponse, testPanelResponse, metaCommentsResponse, metaMessagesResponse, youtubeCommentsResponse, threadsReactionsResponse, threadsInsightsResponse, xEngagementResponse, xEngagementLiveResponse, discordCommunityResponse, discordMessagesResponse, renderJobsResponse, adsFundingResponse] = await Promise.all([
+        const [diagnosticResponse, metaOAuthResponse, instagramAssetsResponse, threadsResponse, xResponse, tiktokResponse, youtubeResponse, pinterestResponse, canvaResponse, shopifyResponse, etsyResponse, linkedinResponse, linkedinPostsResponse, linkedinCommentsResponse, linkedinAnalyticsResponse, linkedinWebhookResponse, patreonResponse, patreonIdentityResponse, patreonCampaignsResponse, patreonMembersResponse, patreonPostsResponse, patreonWebhookResponse, twitchResponse, discordResponse, discordBotResponse, discordCommandsStatusResponse, discordCommandsResponse, discordPreflightResponse, manychatResponse, elevenlabsResponse, heygenResponse, heygenJobsResponse, heygenVersionsResponse, opusclipResponse, redditResponse, googleSuiteResponse, googleBusinessResponse, providerTruthResponse, acceptanceLedgerResponse, providerAssetMapResponse, providerAccountsResponse, connectionLogResponse, oauthDebugLogResponse, ownershipQueueResponse, providerStateResponse, publishQueueResponse, analyticsSnapshotsResponse, automationResponse, integrationsResponse, securityResponse, capabilityDepthResponse, setupFieldsResponse, testPanelResponse, metaCommentsResponse, metaMessagesResponse, youtubeCommentsResponse, threadsReactionsResponse, threadsInsightsResponse, xEngagementResponse, xEngagementLiveResponse, discordCommunityResponse, discordMessagesResponse, renderJobsResponse, adsFundingResponse] = await Promise.all([
           authedFetch("/api/meta/diagnostic-agent"),
           authedFetch("/api/oauth/meta/status"),
           authedFetch("/api/meta/instagram/accounts"),
@@ -8931,7 +8958,7 @@
           authedFetch("/api/heygen/readiness"),
           authedFetch("/api/heygen/jobs"),
           authedFetch("/api/heygen/versions"),
-          canAccessAdminPanel() ? authedFetch("/api/accounts/vizard/status") : Promise.resolve(null),
+          authedFetch("/api/opusclip/readiness"),
           authedFetch("/api/reddit/readiness"),
           authedFetch("/api/google/growth-suite"),
           authedFetch("/api/google/business/readiness"),
@@ -9002,7 +9029,7 @@
         const heygenStatus = await readRouteJson(heygenResponse);
         const heygenJobs = await readRouteJson(heygenJobsResponse);
         const heygenVersions = await readRouteJson(heygenVersionsResponse);
-        const vizardStatus = await readRouteJson(vizardResponse);
+        const opusclipStatus = await readRouteJson(opusclipResponse);
         const redditStatus = await readRouteJson(redditResponse);
         const googleSuite = await readRouteJson(googleSuiteResponse);
         const googleBusinessStatus = await readRouteJson(googleBusinessResponse);
@@ -9080,7 +9107,7 @@
           heygenStatus,
           heygenJobs,
           heygenVersions,
-          vizardStatus,
+          opusclipStatus,
           redditStatus,
           googleSuite,
           googleBusinessStatus,
@@ -14402,6 +14429,16 @@
       const ledger = providerLedgerRow(providerId) || {};
       const connection = accountConnectionState(account || {});
       const platform = platforms.find(item => item.id === providerId);
+      if (providerId === "opusclip") {
+        const status = metaState.opusclipStatus || {};
+        const supportedTools = Array.isArray(status.supportedTools) ? status.supportedTools : [];
+        const chips = [
+          ["OAuth", status.authenticatedAccount?.connected ? "connected" : "not connected", status.authenticatedAccount?.connected ? "published" : "draft"],
+          ["MCP", supportedTools.length ? `${supportedTools.length} tools` : "not discovered", supportedTools.length ? "approved" : "draft"],
+          ["clipping", status.clipping?.state || "account_not_connected", status.clipping?.ready ? "approved" : "draft"]
+        ];
+        return `<div class="tags provider-state-chips">${chips.map(([label, value, css]) => `<span class="pill ${css}" data-provider-state="${escapeHtml(label)}">${escapeHtml(label)}: ${escapeHtml(value)}</span>`).join("")}</div>`;
+      }
       if (providerId === "heygen") {
         const status = metaState.heygenStatus || {};
         const credits = status.credits || {};
@@ -14502,11 +14539,18 @@
 
     const customerAccountPlatformIds = new Set([
       "facebook", "instagram", "threads", "youtube", "x", "tiktok",
-      "google_growth", "google_business", "pinterest", "canva", "shopify", "etsy", "linkedin", "patreon", "twitch", "discord", "manychat", "elevenlabs", "heygen", "reddit"
+      "google_growth", "google_business", "pinterest", "canva", "shopify", "etsy", "linkedin", "patreon", "twitch", "discord", "manychat", "elevenlabs", "heygen", "opusclip", "reddit"
     ]);
 
     function providerCustomerSummary(platform = {}, account = null, truth = {}, connection = {}, readiness = {}) {
       const identity = providerPostingIdentityName(platform, account) || platform.name || "Account";
+      if (platform.id === "opusclip") {
+        const status = metaState.opusclipStatus || {};
+        if (status.authenticatedAccount?.connected) {
+          return `${identity} is connected through MCP OAuth. Use only the clipping tools OpusClip advertised for this account.`;
+        }
+        return readiness.detail || "Connect a customer-owned OpusClip account. Its plan and credits remain with OpusClip.";
+      }
       if (platform.id === "heygen") {
         const status = metaState.heygenStatus || {};
         if (status.authenticatedAccount?.connected) {
@@ -14537,71 +14581,39 @@
       return `${identity} is connected. Additional provider access is still pending.`;
     }
 
-    function vizardPublicErrorMessage(data, fallback) {
-      const safeMessages = {
-        invalid_request: "Enter a valid Vizard API key.",
-        unsupported_media_type: "Send the Vizard API key as JSON.",
-        not_authenticated: "Sign in before managing the Vizard connection.",
-        not_authorized: "You do not have permission to manage this workspace connection.",
-        connection_service_unavailable: "The Vizard connection service is temporarily unavailable.",
-        connection_update_failed: "The connection could not be updated."
-      };
-      return safeMessages[String(data?.code || "")] || fallback;
+    function legacyVizardWorkspaceRecord(account = null) {
+      try {
+        return Boolean(account && typeof account === "object" && String(account.platform || account.provider || "").toLowerCase() === "vizard");
+      } catch {
+        return false;
+      }
     }
 
-    function vizardApiKeyUtf8Bytes(value) {
-      return new TextEncoder().encode(String(value || "")).byteLength;
-    }
-
-    function renderVizardConnectionCard() {
-      if (!canAccessAdminPanel()) return "";
-      const status = metaState.vizardStatus || {};
-      const connection = status.connection || {};
-      const stored = Boolean(connection.credentialStored);
-      const storageAvailable = connection.credentialStorageAvailable !== false;
-      const advertisedLimit = Number(connection.apiKeyMaxUtf8Bytes);
-      const apiKeyMaxUtf8Bytes = Number.isInteger(advertisedLimit) && advertisedLimit > 0
-        ? advertisedLimit
-        : null;
-      const stateLabel = stored ? "credential stored" : storageAvailable ? "not connected" : "temporarily unavailable";
-      const statePill = stored ? "approved" : storageAvailable ? "draft" : "revision";
-      const detail = status.ok === false
-        ? "The Vizard connection service is temporarily unavailable."
-        : stored
-          ? "Credential stored. Verification pending."
-          : storageAvailable
-            ? "Only an active workspace owner or admin can store the workspace-owned key."
-            : "The Vizard connection service is temporarily unavailable.";
-      const action = stored ? "replace" : "connect";
-      return `<article class="variant account-card" data-account-lane="vizard" style="--accent:#6f7cff">
+    function renderOpusClipAccountCard(platform, account, connection, readiness) {
+      const status = metaState.opusclipStatus || {};
+      const connected = Boolean(status.authenticatedAccount?.connected && connection.connected);
+      const clippingReady = Boolean(status.clipping?.ready);
+      const identity = account?.displayName || account?.name || "OpusClip";
+      const tools = Array.isArray(status.supportedTools) ? status.supportedTools : [];
+      const canSubmit = tools.some(item => item.id === "submit_project");
+      const actionForm = connected && canSubmit ? `<form class="heygen-workflow" data-opusclip-workflow>
+        <label><span>Source video URL</span><input name="videoUrl" type="url" required placeholder="https://youtube.com/watch?v=..."></label>
+        <label><span>Project title</span><input name="title" type="text" maxlength="200" placeholder="Optional clip project title"></label>
+        <div class="variant-tools"><button type="submit" ${clippingReady ? "" : "disabled"}>Create clipping project</button></div>
+      </form>` : connected ? `<p>OpusClip is connected, but this account has not advertised a clipping-project tool yet.</p>` : "";
+      return `<article class="variant account-card" data-account-lane="opusclip" style="--accent:${escapeHtml(platform.accent)}">
         <div class="variant-head">
-          <div>
-            <h3>Vizard</h3>
-            <p>AI video clipping and editing through your own Vizard account.</p>
-            <p>${escapeHtml(detail)}</p>
-          </div>
-          <span class="pill ${statePill}">${escapeHtml(stateLabel)}</span>
+          <div><h3>${escapeHtml(connected ? identity : platform.name)}</h3><p>${escapeHtml(providerCustomerSummary(platform, account, {}, connection, readiness))}</p></div>
+          <span class="pill ${escapeHtml(readiness.pill || "draft")}">${escapeHtml(readiness.label || "setup")}</span>
         </div>
-        <div class="tags provider-state-chips">
-          <span class="pill ${stored ? "approved" : "draft"}">workspace credential: ${stored ? "stored" : "not stored"}</span>
-          <span class="pill ${stored ? "revision" : "draft"}">verification: ${stored ? "pending" : "not started"}</span>
-          <span class="pill approved">secret never returned</span>
-        </div>
-        <p>Requires your own Vizard account.</p>
-        <p>Vizard processing charges are billed by Vizard.</p>
-        <p><a href="https://vizard.ai/pricing" target="_blank" rel="noopener noreferrer">Create a Vizard account</a></p>
-        ${storageAvailable ? `<form class="manychat-connect-form" data-vizard-credential-form data-action="${action}"${apiKeyMaxUtf8Bytes ? ` data-api-key-max-utf8-bytes="${apiKeyMaxUtf8Bytes}"` : ""}>
-          <label>
-            <span>${stored ? "Replacement Vizard API key" : "Vizard API key"}</span>
-            <input name="apiKey" type="password" autocomplete="new-password" spellcheck="false" required placeholder="Paste the workspace-owned Vizard API key">
-            ${apiKeyMaxUtf8Bytes ? `<small>Maximum: ${apiKeyMaxUtf8Bytes} UTF-8 bytes.</small>` : ""}
-          </label>
-          <button type="submit">${stored ? "Replace key" : "Connect Vizard"}</button>
-        </form>` : ""}
+        ${providerStateChips("opusclip", account)}
+        <p class="provider-evidence-line">Customer-owned OpusClip account, plan, and credits. Social Cues uses Remote MCP OAuth only and never asks for an API key.</p>
         <div class="variant-tools">
-          <button data-vizard-refresh>Refresh status</button>
-          ${stored ? `<button data-vizard-disconnect>Disconnect</button>` : ""}
+          <button class="connector-route" data-opusclip-connect data-route="${escapeHtml(readiness.connectRoute || "/api/oauth/opusclip/start")}">${connected ? "Reconnect" : "Connect"}</button>
+          <button class="connector-route" data-route="/api/opusclip/readiness">Refresh status</button>
+          ${connected ? `<button data-opusclip-refresh>Refresh account</button><button data-opusclip-disconnect>Disconnect</button>` : ""}
         </div>
+        ${actionForm}
       </article>`;
     }
 
@@ -14704,7 +14716,7 @@
     }
 
     function renderAccounts() {
-      const accounts = mergedConnectedAccounts();
+      const accounts = mergedConnectedAccounts().filter(account => !legacyVizardWorkspaceRecord(account));
       const customerPlatforms = platforms.filter(platform => customerAccountPlatformIds.has(platform.id));
       if (metaState.loading) {
         $("#socialAccountList").innerHTML = `
@@ -14798,6 +14810,7 @@
         const truth = providerTruthRow(platform.id) || {};
         const { account: laneAccount, connection, known } = accountEvidence(platform);
         if (platform.id === "heygen") return renderHeygenAccountCard(platform, laneAccount, connection, readiness);
+        if (platform.id === "opusclip") return renderOpusClipAccountCard(platform, laneAccount, connection, readiness);
         const connected = Boolean(connection.connected);
         const laneActive = laneAccount?.disabled !== true;
         const primaryAction = readiness.manualConnect ? { label: "", route: "" } : providerPrimaryAction(readiness, connected);
@@ -14969,7 +14982,6 @@
         </details>
       ` : "";
       $("#socialAccountList").innerHTML = `
-        ${renderVizardConnectionCard()}
         <div class="account-group-header">
           <strong>Accounts and posting identities</strong>
           <span class="tag">${escapeHtml(`${primaryPlatforms.length} selected or saved`)}</span>
@@ -14991,14 +15003,14 @@
       $$("#socialAccountList [data-elevenlabs-connect]").forEach(form => {
         form.addEventListener("submit", connectElevenlabsAccount);
       });
-      $$("#socialAccountList [data-vizard-credential-form]").forEach(form => {
-        form.addEventListener("submit", saveVizardCredential);
+      $$("#socialAccountList [data-opusclip-refresh]").forEach(button => {
+        button.addEventListener("click", refreshOpusClipAccount);
       });
-      $$("#socialAccountList [data-vizard-refresh]").forEach(button => {
-        button.addEventListener("click", refreshVizardConnection);
+      $$("#socialAccountList [data-opusclip-disconnect]").forEach(button => {
+        button.addEventListener("click", disconnectOpusClipAccount);
       });
-      $$("#socialAccountList [data-vizard-disconnect]").forEach(button => {
-        button.addEventListener("click", disconnectVizardConnection);
+      $$("#socialAccountList [data-opusclip-workflow]").forEach(form => {
+        form.addEventListener("submit", submitOpusClipWorkflow);
       });
       $$("#socialAccountList [data-heygen-workflow]").forEach(form => {
         form.addEventListener("submit", submitHeygenWorkflow);
@@ -15158,90 +15170,74 @@
       }
     }
 
-    async function refreshVizardConnection() {
-      let failureMessage = "The Vizard connection service is temporarily unavailable.";
-      try {
-        const response = await authedFetch("/api/accounts/vizard/status");
-        const data = await response.json();
-        if (!response.ok || data.ok === false) {
-          failureMessage = vizardPublicErrorMessage(data, failureMessage);
-          throw new Error("Vizard status request failed.");
-        }
-        metaState = { ...metaState, vizardStatus: data };
-        renderAccounts();
-      } catch {
-        showAppResult("Vizard status unavailable", failureMessage, "error");
-      }
+    async function refreshOpusClipState() {
+      const response = await authedFetch("/api/opusclip/readiness");
+      const opusclipStatus = await response.json().catch(() => ({}));
+      if (!response.ok || opusclipStatus.ok === false) throw new Error(opusclipStatus.error || "OpusClip status is unavailable.");
+      metaState = { ...metaState, opusclipStatus };
+      renderAccounts();
+      return opusclipStatus;
     }
 
-    async function saveVizardCredential(event) {
-      event.preventDefault();
-      const form = event.currentTarget;
-      const action = form.dataset.action === "replace" ? "replace" : "connect";
-      const submit = form.querySelector('button[type="submit"]');
-      const field = form.elements.apiKey;
-      const advertisedLimit = Number(form.dataset.apiKeyMaxUtf8Bytes);
-      const apiKeyMaxUtf8Bytes = Number.isInteger(advertisedLimit) && advertisedLimit > 0
-        ? advertisedLimit
-        : null;
-      let apiKey = String(field?.value || "").trim();
-      if (field) field.value = "";
-      let failureMessage = "The connection could not be updated.";
-      submit.disabled = true;
-      submit.textContent = action === "replace" ? "Replacing..." : "Connecting...";
+    async function refreshOpusClipAccount() {
       try {
-        if (!apiKey || (apiKeyMaxUtf8Bytes && vizardApiKeyUtf8Bytes(apiKey) > apiKeyMaxUtf8Bytes)) {
-          failureMessage = "Enter a valid Vizard API key.";
-          throw new Error("Vizard API key validation failed.");
-        }
-        const response = await authedFetch(`/api/accounts/vizard/${action}`, {
+        const response = await authedFetch("/api/opusclip/refresh", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ apiKey })
+          body: JSON.stringify({})
         });
-        const data = await response.json();
-        if (!response.ok || data.ok === false) {
-          failureMessage = vizardPublicErrorMessage(data, failureMessage);
-          throw new Error("Vizard connection request failed.");
-        }
-        metaState = { ...metaState, vizardStatus: data };
-        showAppResult(
-          action === "replace" ? "Vizard key replaced" : "Vizard key stored",
-          "The credential is encrypted for this workspace. Provider verification remains pending.",
-          "success"
-        );
-        renderAccounts();
-      } catch {
-        showAppResult("Vizard connection failed", failureMessage, "error");
-      } finally {
-        if (field) field.value = "";
-        apiKey = "";
-        submit.disabled = false;
-        submit.textContent = action === "replace" ? "Replace key" : "Connect Vizard";
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || data.ok === false) throw new Error(data.error || "OpusClip refresh failed.");
+        await refreshOpusClipState();
+        showAppResult("OpusClip refreshed", "The workspace connection was reverified.", "success");
+      } catch (error) {
+        showAppResult("OpusClip refresh failed", error.message, "error");
       }
     }
 
-    async function disconnectVizardConnection(event) {
+    async function disconnectOpusClipAccount(event) {
       const button = event.currentTarget;
-      if (!window.confirm("Disconnect Vizard and delete the stored workspace credential?")) return;
-      let failureMessage = "The connection could not be updated.";
+      if (!window.confirm("Disconnect OpusClip and delete the stored workspace tokens?")) return;
       button.disabled = true;
-      button.textContent = "Disconnecting...";
       try {
-        const response = await authedFetch("/api/accounts/vizard/disconnect", { method: "POST" });
-        const data = await response.json();
-        if (!response.ok || data.ok === false) {
-          failureMessage = vizardPublicErrorMessage(data, failureMessage);
-          throw new Error("Vizard disconnect request failed.");
-        }
-        metaState = { ...metaState, vizardStatus: data };
-        showAppResult("Vizard disconnected", "The stored workspace credential was deleted.", "success");
-        renderAccounts();
-      } catch {
-        showAppResult("Vizard disconnect failed", failureMessage, "error");
+        const response = await authedFetch("/api/opusclip/disconnect", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({})
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || data.ok === false) throw new Error(data.error || "OpusClip disconnect failed.");
+        await refreshOpusClipState();
+        showAppResult("OpusClip disconnected", "The stored workspace tokens were deleted.", "success");
+      } catch (error) {
+        showAppResult("OpusClip disconnect failed", error.message, "error");
       } finally {
         button.disabled = false;
-        button.textContent = "Disconnect";
+      }
+    }
+
+    async function submitOpusClipWorkflow(event) {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const submit = form.querySelector('button[type="submit"]');
+      const videoUrl = String(form.elements.videoUrl?.value || "").trim();
+      const title = String(form.elements.title?.value || "").trim();
+      if (!videoUrl) return showAppResult("OpusClip input incomplete", "Add an HTTPS source video URL.", "error");
+      submit.disabled = true;
+      try {
+        const response = await authedFetch("/api/opusclip/jobs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "submit_project", args: { videoUrl, ...(title ? { title } : {}) } })
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || data.ok === false) throw new Error(data.error || "OpusClip could not start this clipping project.");
+        showAppResult("OpusClip clipping started", data.outcome?.projectId ? `Project ${data.outcome.projectId} is processing.` : "The clipping project was submitted.", "success");
+        await refreshOpusClipState();
+      } catch (error) {
+        showAppResult("OpusClip clipping failed", error.message, "error");
+      } finally {
+        submit.disabled = false;
       }
     }
 
@@ -15520,6 +15516,25 @@
 
     function providerReadiness(platform) {
       const account = connectedAccountForPlatform(platform.id);
+      if (platform.id === "opusclip") {
+        const status = metaState.opusclipStatus || {};
+        const connected = Boolean(status.authenticatedAccount?.connected && account);
+        const clippingReady = Boolean(status.clipping?.ready);
+        return {
+          label: connected ? (clippingReady ? "connected / clipping ready" : "connected / tools pending") : "needs OAuth",
+          pill: clippingReady ? "published" : connected ? "approved" : "draft",
+          detail: connected
+            ? "Use only the MCP clipping capabilities OpusClip advertised for this account."
+            : "Connect a customer-owned OpusClip account through Remote MCP OAuth. Social Cues does not collect OpusClip API keys or resell credits.",
+          tags: [
+            "Remote MCP OAuth",
+            status.endpoint || "https://mcp.opus.pro/mcp",
+            status.oauthDiscovery?.verified ? "issuer verified" : "runtime discovery required"
+          ],
+          connectRoute: status.connectRoute || status.reconnectRoute || "/api/oauth/opusclip/start",
+          statusRoute: "/api/opusclip/readiness"
+        };
+      }
       if (platform.id === "heygen") {
         const status = metaState.heygenStatus || {};
         const connected = Boolean(status.authenticatedAccount?.connected && account);

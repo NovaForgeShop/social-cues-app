@@ -91,21 +91,14 @@ const [serverSource, uiSource, migrationSource] = await Promise.all([
   readFile(migrationUrl, "utf8")
 ]);
 
-const uiHelpers = sliceBetween(
-  uiSource,
-  "function vizardPublicErrorMessage(",
-  "function renderVizardConnectionCard()"
-);
-const uiCardFunction = sliceBetween(
-  uiSource,
-  "function renderVizardConnectionCard()",
-  "function renderAccounts()"
-);
-const uiSubmitFunction = sliceBetween(
-  uiSource,
-  "async function saveVizardCredential(",
-  "async function disconnectVizardConnection("
-);
+assert.doesNotMatch(uiSource, /function vizardPublicErrorMessage\(/u);
+assert.doesNotMatch(uiSource, /function renderVizardConnectionCard\(/u);
+assert.doesNotMatch(uiSource, /data-vizard-credential-form/u);
+assert.doesNotMatch(uiSource, /\/api\/accounts\/vizard\/status/u);
+assert.match(uiSource, /function renderOpusClipAccountCard\(/u);
+assert.match(uiSource, /data-opusclip-connect/u);
+assert.match(uiSource, /\/api\/opusclip\/readiness/u);
+assert.match(uiSource, /function legacyVizardWorkspaceRecord\(/u);
 const supabaseRequestFunction = sliceBetween(
   serverSource,
   "async function supabaseRequest(",
@@ -179,6 +172,8 @@ async function runSanitizedSupabaseFailure(fetchImplementation) {
     fetch: fetchImplementation,
     supabaseUrl: "https://supabase.invalid",
     supabaseHeaders: extra => extra,
+    supabaseRequestTimeoutMs: () => 0,
+    AbortSignal,
     traceSupabaseOperation: async (metadata, operation) => {
       traceMetadata = metadata;
       try {
@@ -611,231 +606,19 @@ await check("Vizard Supabase tracing sanitizes every failure before telemetry", 
   assert.equal(serialized.includes(API_KEY), false);
 });
 
-async function runUiSubmitScenario({
-  apiKey = API_KEY,
-  action = "connect",
-  fetchResult = response(200, {
-    ok: true,
-    connection: {
-      credentialStored: true,
-      verificationState: "pending",
-      apiKeyMaxUtf8Bytes: VIZARD_API_KEY_MAX_UTF8_BYTES
-    }
-  })
-} = {}) {
-  const calls = [];
-  const appResults = [];
-  const consoleCalls = [];
-  const storageWrites = [];
-  let renders = 0;
-  const field = { value: apiKey };
-  const submit = {
-    disabled: false,
-    textContent: action === "replace" ? "Replace key" : "Connect Vizard"
-  };
-  const form = {
-    dataset: {
-      action,
-      apiKeyMaxUtf8Bytes: String(VIZARD_API_KEY_MAX_UTF8_BYTES)
-    },
-    elements: { apiKey: field },
-    querySelector: selector => {
-      assert.equal(selector, 'button[type="submit"]');
-      return submit;
-    }
-  };
-  const context = loadUiFunctions(uiSource, [uiHelpers, uiSubmitFunction], {
-    metaState: { vizardStatus: {} },
-    authedFetch: async (...args) => {
-      calls.push(args);
-      if (fetchResult instanceof Error) throw fetchResult;
-      return fetchResult;
-    },
-    showAppResult: (...args) => appResults.push(args),
-    renderAccounts: () => {
-      renders += 1;
-    },
-    localStorage: {
-      setItem: (...args) => storageWrites.push(args),
-      getItem: () => null
-    },
-    console: {
-      log: (...args) => consoleCalls.push(["log", ...args]),
-      warn: (...args) => consoleCalls.push(["warn", ...args]),
-      error: (...args) => consoleCalls.push(["error", ...args])
-    }
-  });
-  await context.saveVizardCredential({
-    preventDefault() {},
-    currentTarget: form
-  });
-  return {
-    apiKey,
-    appResults,
-    calls,
-    consoleCalls,
-    field,
-    renders,
-    storageWrites,
-    submit
-  };
-}
-
-await check("browser submit sends only JSON and clears plaintext after success", async () => {
-  const result = await runUiSubmitScenario();
-  assert.equal(result.field.value, "");
-  assert.equal(result.calls.length, 1);
-  const [pathname, options] = result.calls[0];
-  assert.equal(pathname, "/api/accounts/vizard/connect");
-  assert.equal(pathname.includes(API_KEY), false);
-  assert.deepEqual(Object.keys(options.headers), ["Content-Type"]);
-  assert.equal(options.headers["Content-Type"], "application/json");
-  assert.equal(JSON.stringify(options.headers).includes(API_KEY), false);
-  assert.deepEqual(Object.keys(JSON.parse(options.body)), ["apiKey"]);
-  assert.equal(result.renders, 1);
-  assert.equal(result.submit.disabled, false);
-  assert.equal(result.submit.textContent, "Connect Vizard");
-  assert.deepEqual(result.storageWrites, []);
-  assert.deepEqual(result.consoleCalls, []);
+await check("active Accounts UI replaces Vizard API-key controls with OpusClip OAuth", async () => {
+  assert.match(uiSource, /Connect a customer-owned OpusClip account through Remote MCP OAuth/u);
+  assert.match(uiSource, /\/api\/oauth\/opusclip\/start/u);
+  assert.doesNotMatch(uiSource, /Paste the workspace-owned Vizard API key/u);
+  assert.doesNotMatch(uiSource, /Create a Vizard account/u);
 });
 
-await check("browser plaintext clears after every HTTP rejection", async () => {
-  const failures = [
-    [400, "invalid_request", "Enter a valid Vizard API key."],
-    [401, "not_authenticated", "Sign in before managing the Vizard connection."],
-    [403, "not_authorized", "You do not have permission to manage this workspace connection."],
-    [415, "unsupported_media_type", "Send the Vizard API key as JSON."],
-    [500, "connection_update_failed", "The connection could not be updated."],
-    [503, "connection_service_unavailable", "The Vizard connection service is temporarily unavailable."]
-  ];
-  for (const [status, code, expectedMessage] of failures) {
-    const result = await runUiSubmitScenario({
-      fetchResult: response(status, {
-        ok: false,
-        code,
-        error: `OAUTH_TOKEN_ENCRYPTION_KEY social_cues_manage_vizard_connection SQLSTATE ${API_KEY}`
-      })
-    });
-    assert.equal(result.field.value, "");
-    assert.equal(result.calls.length, 1);
-    assert.equal(result.appResults.at(-1)?.[1], expectedMessage);
-    assert.equal(JSON.stringify(result.appResults).includes(API_KEY), false);
-    assert.equal(JSON.stringify(result.appResults).includes("OAUTH_TOKEN_ENCRYPTION_KEY"), false);
-    assert.equal(JSON.stringify(result.appResults).includes("social_cues_manage_vizard_connection"), false);
-    assert.equal(JSON.stringify(result.appResults).includes("SQLSTATE"), false);
-  }
-});
-
-await check("browser plaintext clears after network, timeout, and malformed-response failures", async () => {
-  const network = await runUiSubmitScenario({
-    fetchResult: new Error(`network rejected ${API_KEY}`)
-  });
-  assert.equal(network.field.value, "");
-  assert.equal(JSON.stringify(network.appResults).includes(API_KEY), false);
-  assert.equal(network.appResults.at(-1)?.[1], "The connection could not be updated.");
-
-  const timeout = await runUiSubmitScenario({
-    fetchResult: new Error(`timeout ${API_KEY}`)
-  });
-  assert.equal(timeout.field.value, "");
-  assert.equal(JSON.stringify(timeout.appResults).includes(API_KEY), false);
-
-  const malformed = await runUiSubmitScenario({
-    fetchResult: {
-      ok: true,
-      async json() {
-        throw new Error(`malformed response ${API_KEY}`);
-      }
-    }
-  });
-  assert.equal(malformed.field.value, "");
-  assert.equal(JSON.stringify(malformed.appResults).includes(API_KEY), false);
-});
-
-await check("browser local byte-limit rejection clears plaintext and makes no request", async () => {
-  const oversized = "\u00e9".repeat(1537);
-  const result = await runUiSubmitScenario({ apiKey: oversized });
-  assert.equal(result.field.value, "");
-  assert.equal(result.calls.length, 0);
-  assert.equal(result.appResults.at(-1)?.[1], "Enter a valid Vizard API key.");
-  assert.equal(JSON.stringify(result.appResults).includes(oversized.slice(0, 20)), false);
-  assert.deepEqual(result.storageWrites, []);
-  assert.deepEqual(result.consoleCalls, []);
-  assert.ok(uiSubmitFunction.includes("apiKey = \"\";"));
-});
-
-function renderVizardCard(connection, status = { ok: true }) {
-  const context = loadUiFunctions(uiSource, [uiHelpers, uiCardFunction], {
-    canAccessAdminPanel: () => true,
-    escapeHtml,
-    metaState: {
-      vizardStatus: {
-        ...status,
-        connection
-      }
-    }
-  });
-  return context.renderVizardConnectionCard();
-}
-
-await check("disconnected Vizard card has exact copy, command, and official non-affiliate link", () => {
-  const html = renderVizardCard({
-    credentialStored: false,
-    credentialStorageAvailable: true,
-    apiKeyMaxUtf8Bytes: VIZARD_API_KEY_MAX_UTF8_BYTES,
-    connectedAt: "2099-01-01T00:00:00.000Z"
-  });
-  assert.match(html, /AI video clipping and editing through your own Vizard account\./u);
-  assert.match(html, />Connect Vizard<\/button>/u);
-  assert.match(html, /Requires your own Vizard account\./u);
-  assert.match(html, /Vizard processing charges are billed by Vizard\./u);
-  assert.match(html, />Create a Vizard account<\/a>/u);
-  assert.match(html, /target="_blank"/u);
-  assert.match(html, /rel="noopener noreferrer"/u);
-  assert.match(html, /data-api-key-max-utf8-bytes="3072"/u);
-  assert.match(html, /Maximum: 3072 UTF-8 bytes\./u);
-  assert.doesNotMatch(html, /\bvalue="/iu);
-  assert.doesNotMatch(html, /2099-01-01|affiliate|referral|partner|commission/iu);
-  const href = html.match(/href="([^"]+)"[^>]*>Create a Vizard account<\/a>/u)?.[1];
-  assert.ok(href);
-  const accountUrl = new URL(href);
-  assert.equal(accountUrl.protocol, "https:");
-  assert.equal(accountUrl.hostname, "vizard.ai");
-  assert.equal(accountUrl.search, "");
-});
-
-await check("stored Vizard card remains pending and never repopulates or overstates the credential", () => {
-  const html = renderVizardCard({
-    credentialStored: true,
-    credentialStorageAvailable: true,
-    apiKeyMaxUtf8Bytes: VIZARD_API_KEY_MAX_UTF8_BYTES,
-    verificationState: "pending",
-    connected: true,
-    tokenId: "must-not-render",
-    apiKey: API_KEY
-  });
-  assert.match(html, /Credential stored\. Verification pending\./u);
-  assert.match(html, />Replace key<\/button>/u);
-  assert.match(html, />Disconnect<\/button>/u);
-  assert.match(html, /Requires your own Vizard account\./u);
-  assert.match(html, /Vizard processing charges are billed by Vizard\./u);
-  assert.doesNotMatch(html, /\bVerified\b|\bOperational\b|Authenticated with Vizard/iu);
-  assert.doesNotMatch(html, /must-not-render|vizard-contract-api-key|token ID|key length|key prefix|key suffix/iu);
-  assert.doesNotMatch(html, /\bvalue="/iu);
-});
-
-await check("Vizard UI adds no Phase 2B clipping, job, polling, or publishing controls", () => {
-  const lower = uiCardFunction.toLowerCase();
-  for (const forbidden of [
-    "data-vizard-upload",
-    "data-vizard-job",
-    "data-vizard-poll",
-    "data-vizard-publish",
-    "/api/vizard/jobs",
-    "/api/vizard/publish"
-  ]) {
-    assert.equal(lower.includes(forbidden), false);
-  }
+await check("legacy Vizard workspace records remain load-safe without restoring the retired key form", async () => {
+  const helper = sliceBetween(uiSource, "function legacyVizardWorkspaceRecord(", "function renderOpusClipAccountCard(");
+  const context = loadUiFunctions(uiSource, [helper], {});
+  assert.equal(context.legacyVizardWorkspaceRecord({ platform: "vizard" }), true);
+  assert.equal(context.legacyVizardWorkspaceRecord({ platform: "opusclip" }), false);
+  assert.equal(context.legacyVizardWorkspaceRecord(null), false);
 });
 
 assert.equal(externalRequests, 0);
