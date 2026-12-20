@@ -74,6 +74,19 @@ import {
   verifyMetaHubSignature
 } from "./meta-comment-to-dm.mjs";
 import {
+  ELEVENLABS_TTS_USAGE_KEY,
+  emptyElevenlabsTtsUsage,
+  evaluateElevenlabsTtsQuota,
+  publicElevenlabsTtsUsage,
+  recordElevenlabsTtsUsage,
+  refundElevenlabsTtsUsage,
+  retainServerOwnedElevenlabsTtsUsage,
+  workspaceElevenlabsTtsTier
+} from "./elevenlabs-tts-metering.mjs";
+import {
+  unwrapInstagramMePayload
+} from "./instagram-me-profile.mjs";
+import {
   heyGenReadiness,
   resolveHeyGenConfiguration
 } from "./heygen-integration.mjs";
@@ -431,6 +444,7 @@ const manychatDailySendLimit = 50;
 const manychatSubscriberHourlySendLimit = 5;
 const elevenlabsApiBaseUrl = (process.env.ELEVENLABS_API_BASE_URL || "https://api.elevenlabs.io").replace(/\/$/, "");
 const elevenlabsServerApiKey = envValue("ELEVENLABS_API_KEY");
+const elevenlabsDefaultModelId = String(process.env.ELEVENLABS_DEFAULT_MODEL_ID || "eleven_multilingual_v2").trim() || "eleven_multilingual_v2";
 const elevenlabsDailyRequestLimit = Math.max(1, Number(process.env.ELEVENLABS_DAILY_REQUEST_LIMIT || 100));
 const elevenlabsDailyCharacterLimit = Math.max(100, Number(process.env.ELEVENLABS_DAILY_CHARACTER_LIMIT || 10000));
 const elevenlabsMaxTextCharacters = Math.max(100, Math.min(10000, Number(process.env.ELEVENLABS_MAX_TEXT_CHARACTERS || 2500)));
@@ -1178,9 +1192,9 @@ const providerServiceStack = [
   {
     id: "elevenlabs",
     name: "ElevenLabs",
-    purpose: "Customer-owned voice generation, transcription, speech transformation, audio cleanup, dubbing, and usage-aware campaign audio.",
+    purpose: "Platform-funded campaign voiceovers with optional customer-owned ElevenLabs keys, transcription, speech transformation, audio cleanup, and dubbing.",
     env: [],
-    optionalEnv: ["ELEVENLABS_API_KEY", "ELEVENLABS_DAILY_REQUEST_LIMIT", "ELEVENLABS_DAILY_CHARACTER_LIMIT", "ELEVENLABS_MAX_TEXT_CHARACTERS"],
+    optionalEnv: ["ELEVENLABS_API_KEY", "ELEVENLABS_DEFAULT_MODEL_ID", "ELEVENLABS_DAILY_REQUEST_LIMIT", "ELEVENLABS_DAILY_CHARACTER_LIMIT", "ELEVENLABS_MAX_TEXT_CHARACTERS"],
     configured: () => true,
     firstUse: "/api/elevenlabs/readiness"
   },
@@ -1373,8 +1387,8 @@ function providerSetupFields() {
       id === "canva" ? { label: "Connect integration redirect URI", value: callbackUrl } : null,
       id === "canva" ? { label: "Apps SDK development URL", value: "https://socialcuesapp.com is the hosted product; the current Apps SDK shell still shows a local development URL and requires a bundled app plus translation JSON before review." } : null,
       id === "canva" ? { label: "Canva product split", value: "Your apps / Apps SDK is separate from Your integrations / Connect API. Social Cues OAuth needs Connect credentials." } : null,
-      id === "elevenlabs" ? { label: "Connection method", value: "Create a restricted API key in ElevenAPI > API Keys. Do not share the ElevenLabs login or password." } : null,
-      id === "elevenlabs" ? { label: "Minimum key access", value: "Text to Speech: Access; Voices: Read. Set a credit quota before connecting." } : null,
+      id === "elevenlabs" ? { label: "Connection method", value: "Platform-funded voiceovers use the Social Cues server ElevenLabs key. Advanced workspaces may optionally connect their own restricted API key." } : null,
+      id === "elevenlabs" ? { label: "Minimum key access", value: "Optional own-key fallback: Text to Speech: Access; Voices: Read. Set a credit quota before connecting." } : null,
       id === "heygen" ? { label: "Remote MCP resource", value: heygenConfiguration.safeReadiness.endpoint || "https://mcp.heygen.com/mcp/v1/" } : null,
       id === "heygen" ? { label: "Domain approval", value: "Register socialcuesapp.com for HeyGen Remote MCP OAuth before enabling account connection." } : null,
       id === "heygen" ? { label: "OAuth callback URL", value: heygenRedirectUri() } : null,
@@ -1643,7 +1657,7 @@ function publicIntegrationReadiness(integrations = {}, providerTruth = null, por
   safe.twitch = twitchApplicationCredentials.configured ? "Developer credentials present" : "Developer app setup pending";
   safe.comment_to_dm = "Native Meta / Instagram Comment-to-DM via existing OAuth";
   safe.manychat = "Replaced by native Meta / Instagram Comment-to-DM";
-  safe.elevenlabs = elevenlabsServerApiKey ? "Server fallback key present" : "Customer restricted API key pending";
+  safe.elevenlabs = elevenlabsServerApiKey ? "Platform-funded voiceovers ready" : "Platform voiceovers awaiting server key";
   safe.pinterest = pinterestCredentialsReady() ? (safe.pinterest || "OAuth credentials ready") : pinterestAppShellReady() ? "Developer app created; app secret not synced to the runtime" : "Developer app pending";
   safe.canva = canvaClientId && canvaClientSecret ? (safe.canva || "OAuth credentials ready") : canvaAppId ? "Canva app shell created; Connect OAuth pending" : "Developer integration pending";
   return applyDeveloperPortalReadiness(applyProviderTruthReadiness(safe, providerTruth), portalAudit);
@@ -4034,7 +4048,7 @@ function providerEndUserSetupNote(providerId = "", row = {}, account = null) {
     reddit: "Install or authorize the Reddit app/community lane after Devvit and commercial-use approval are ready.",
     comment_to_dm: "Connect Facebook Page or Instagram Login before Comment-to-DM Private Replies can run.",
     manychat: "ManyChat was replaced by native Meta / Instagram Comment-to-DM. Connect Facebook or Instagram instead.",
-    elevenlabs: "Create a restricted customer API key with a credit quota, Text to Speech access, and Voices read access; never share the ElevenLabs password."
+    elevenlabs: "Platform-funded voiceovers do not require a customer ElevenLabs key. Advanced: Use your own ElevenLabs API key only if this workspace wants a separate customer-owned allowance."
   };
   return notes[providerId] || `Connect the ${platformDisplayName(providerId)} account or asset that Social Cues should act as.`;
 }
@@ -5523,15 +5537,15 @@ function platformDepthCapabilities() {
       provider: "elevenlabs",
       name: "ElevenLabs",
       category: "campaign-audio",
-      status: elevenlabsServerApiKey ? "server-fallback-ready" : "customer-key-connection-ready",
-      currentUse: "Per-workspace restricted API key connection, account allowance visibility, voice/model catalog, guarded text-to-speech, and durable request/character metering.",
+      status: elevenlabsServerApiKey ? "platform-funded-ready" : "awaiting-server-key",
+      currentUse: "Platform-funded metered text-to-speech, workspace monthly character quotas, voice/model catalog, and optional customer-owned restricted API keys.",
       deeperUse: "Transcription, speech transformation, sound effects, audio isolation, dubbing, multilingual voiceovers, and campaign audio variants after each permissioned workflow is implemented.",
-      dataSignals: ["subscription tier", "characters used", "character limit", "reset date", "voices", "models", "generation usage"],
-      requiredProducts: ["ElevenAPI account", "Restricted API key", "Text to Speech access", "Voices read access"],
+      dataSignals: ["workspace tier", "characters used", "monthly character cap", "UTC reset date", "voices", "models", "generation usage"],
+      requiredProducts: ["ElevenLabs Text to Speech", "Voices"],
       requiredEnv: [],
-      optionalApiEnv: ["ELEVENLABS_API_KEY"],
+      optionalApiEnv: ["ELEVENLABS_API_KEY", "ELEVENLABS_DEFAULT_MODEL_ID"],
       routes: ["/api/elevenlabs/readiness", "/api/elevenlabs/connect", "/api/elevenlabs/account", "/api/elevenlabs/catalog", "/api/elevenlabs/text-to-speech", "/api/elevenlabs/usage"],
-      nextBuild: "Connect a restricted customer key, prove one campaign voiceover, then add transcription and audio cleanup as separately metered workflows."
+      nextBuild: "Prove one platform-funded campaign voiceover, then add transcription and audio cleanup as separately metered workflows."
     },
     {
       provider: "reddit",
@@ -6828,6 +6842,7 @@ function workspaceModelIdForUser(user = {}) {
 const workspaceScopedCollectionKeys = ["campaigns", "quickPosts", "actions", "proof", "mediaAssets", "mediaRenderJobs", "publishQueue", "analyticsSnapshots", "providerStateSnapshots", "activity"];
 const serverRetainedWorkspaceCollectionKeys = new Set(["mediaAssets", "mediaRenderJobs", "publishQueue", "analyticsSnapshots", "providerStateSnapshots"]);
 const serverOwnedCommentToDmRuntimeKey = "commentToDmRuntime";
+const serverOwnedElevenlabsTtsUsageKey = ELEVENLABS_TTS_USAGE_KEY;
 const sharedRegistryKeys = ["authUsers", "authPromoClaims", "deviceSessions", "oauthStates", "oauthConsumedStates", "heygenOAuthStates", "heygenOAuthClient", "opusclipOAuthStates", "opusclipOAuthClient", "oauthEvents", "metaDeletionRequests", "billing", "integrations"];
 const remoteMcpOAuthRegistryKeys = Object.freeze(["heygenOAuthStates", "heygenOAuthClient", "opusclipOAuthStates", "opusclipOAuthClient"]);
 
@@ -6883,7 +6898,7 @@ function blankClientIntegrations() {
     canva: "MFA / developer integration pending",
     heygen: "Domain approval and MCP OAuth registration pending",
     opusclip: "Remote MCP OAuth discovery pending",
-    elevenlabs: "Customer restricted API key pending",
+    elevenlabs: "Platform voiceovers awaiting server key",
     mediaEditor: "Needed",
     publishingPath: "Social Cues Queue first"
   };
@@ -11448,6 +11463,7 @@ async function instagramGraph(pathname, params = {}, accessToken = "", options =
   if (instagramTokenRejected(body, response)) {
     throw new Error(instagramProviderMessage(body, response.status, body ? `Instagram API ${response.status}` : "Instagram returned an unusable response."));
   }
+  if (pathname === "/me") return unwrapInstagramMePayload(body || {});
   return body;
 }
 
@@ -13173,6 +13189,72 @@ async function elevenlabsApiForAccount(user = {}, account = {}, pathname = "", p
   return elevenlabsApi(pathname, params, apiKey, options);
 }
 
+function elevenlabsByokAccountReady(account = null) {
+  return Boolean(account && providerAccountConnectionState(account).connected);
+}
+
+function elevenlabsPlatformKeyReady() {
+  return Boolean(elevenlabsServerApiKey);
+}
+
+function elevenlabsUnavailableMessage() {
+  return elevenlabsPlatformKeyReady()
+    ? "Platform-funded ElevenLabs voiceovers are ready. Advanced: Use your own ElevenLabs API key only if this workspace wants a separate customer-owned allowance."
+    : "Platform voiceovers are awaiting the server ElevenLabs key. Advanced: Use your own ElevenLabs API key from Accounts if this workspace already has one.";
+}
+
+function elevenlabsWorkspaceUsageView(model = {}, user = null) {
+  const tier = workspaceElevenlabsTtsTier(user || {}, publicEntitlement(user || {}));
+  if (!model[serverOwnedElevenlabsTtsUsageKey] || typeof model[serverOwnedElevenlabsTtsUsageKey] !== "object") {
+    model[serverOwnedElevenlabsTtsUsageKey] = emptyElevenlabsTtsUsage();
+  }
+  return publicElevenlabsTtsUsage(model[serverOwnedElevenlabsTtsUsageKey], { tier });
+}
+
+function mapElevenlabsCatalog(voicesBody = {}, modelsBody = []) {
+  const voices = (Array.isArray(voicesBody?.voices) ? voicesBody.voices : []).slice(0, 100).map(voice => ({
+    id: String(voice.voice_id || ""),
+    name: String(voice.name || "Voice"),
+    category: String(voice.category || ""),
+    description: String(voice.description || "").slice(0, 500),
+    labels: voice.labels && typeof voice.labels === "object" ? voice.labels : {},
+    previewUrl: String(voice.preview_url || "")
+  })).filter(voice => voice.id);
+  const models = (Array.isArray(modelsBody) ? modelsBody : []).slice(0, 100).map(item => ({
+    id: String(item.model_id || ""),
+    name: String(item.name || item.model_id || "Model"),
+    description: String(item.description || "").slice(0, 500),
+    canTextToSpeech: Boolean(item.can_do_text_to_speech),
+    canVoiceConversion: Boolean(item.can_do_voice_conversion),
+    maxFreeCharacters: Math.max(0, Number(item.max_characters_request_free_user || 0)),
+    maxSubscribedCharacters: Math.max(0, Number(item.max_characters_request_subscribed_user || 0)),
+    languages: Array.isArray(item.languages) ? item.languages.slice(0, 100).map(language => ({ id: String(language.language_id || ""), name: String(language.name || "") })) : []
+  })).filter(item => item.id && item.canTextToSpeech);
+  return { voices, models };
+}
+
+async function elevenlabsApiForPlatform(pathname = "", params = {}, options = {}) {
+  if (!elevenlabsServerApiKey) {
+    const error = new Error(elevenlabsUnavailableMessage());
+    error.status = 409;
+    throw error;
+  }
+  return elevenlabsApi(pathname, params, elevenlabsServerApiKey, options);
+}
+
+function claimWorkspaceElevenlabsTtsUsage(model = {}, user = {}, characters = 0) {
+  const tier = workspaceElevenlabsTtsTier(user, publicEntitlement(user));
+  const decision = recordElevenlabsTtsUsage(model[serverOwnedElevenlabsTtsUsageKey], characters, { tier });
+  if (!decision.ok) {
+    const error = new Error(`This workspace has ${decision.remaining} platform voiceover characters remaining this UTC month, but the request needs ${decision.needed}.`);
+    error.status = 429;
+    error.retryAfterSeconds = Math.max(1, Math.ceil((Date.parse(decision.publicUsage.nextResetAt) - Date.now()) / 1000));
+    throw error;
+  }
+  model[serverOwnedElevenlabsTtsUsageKey] = decision.usage;
+  return decision;
+}
+
 async function verifyDiscordInteractionSignature(signature = "", timestamp = "", rawBody = "") {
   const publicKey = String(discordPublicKey || "").trim();
   if (!/^[0-9a-f]{64}$/i.test(publicKey)) return false;
@@ -13974,9 +14056,9 @@ async function exchangeInstagramCode(code, redirectUri = instagramRedirectUri())
   }
   const expiresAt = instagramLongLivedExpiresAt(longToken.expires_in);
   if (!expiresAt) throw new Error("Instagram long-lived token exchange returned an unusable expiry.");
-  const profile = await instagramGraph("/me", {
+  const profile = unwrapInstagramMePayload(await instagramGraph("/me", {
     fields: "id,user_id,username,account_type,media_count"
-  }, longToken.access_token);
+  }, longToken.access_token));
   const profileId = String(profile?.id || profile?.user_id || "").trim();
   if (!/^\d{5,}$/.test(profileId)) throw new Error("Instagram /me returned no provider account id; the connection cannot be stored safely.");
   return {
@@ -13993,8 +14075,9 @@ async function exchangeInstagramCode(code, redirectUri = instagramRedirectUri())
 
 function stampInstagramLoginProfessionalIds(account = {}, profile = {}) {
   if (!account || typeof account !== "object") return account;
-  const appScopedId = String(profile.id || account.profile?.appScopedId || account.providerAccountId || "").trim();
-  const professionalId = String(profile.user_id || profile.userId || account.profile?.instagramProfessionalId || account.profile?.userId || "").trim();
+  const normalized = unwrapInstagramMePayload(profile);
+  const appScopedId = String(normalized.id || account.profile?.appScopedId || account.providerAccountId || "").trim();
+  const professionalId = String(normalized.user_id || normalized.userId || account.profile?.instagramProfessionalId || account.profile?.userId || "").trim();
   account.profile = {
     ...(account.profile || {}),
     ...(appScopedId ? { appScopedId, id: appScopedId } : {}),
@@ -18306,6 +18389,9 @@ function publicModel(model, session = null) {
   normalizeLegacyManychatWorkspace(safe);
   if (Array.isArray(safe.commentToDmRules)) safe.commentToDmRules = safe.commentToDmRules.map(publicCommentToDmRule);
   safe.commentToDmRuntime = publicCommentToDmRuntime(model.commentToDmRuntime);
+  safe[serverOwnedElevenlabsTtsUsageKey] = publicElevenlabsTtsUsage(model[serverOwnedElevenlabsTtsUsageKey], {
+    tier: workspaceElevenlabsTtsTier(sessionUser || model.currentUser || {})
+  });
   return safe;
 }
 
@@ -18493,6 +18579,10 @@ function mergePublicModelUpdate(incoming, existing, user = null) {
   else if (existing.currentUser && !merged.currentUser) merged.currentUser = existing.currentUser;
   merged.commentToDmRules = mergeCommentToDmRulesFromClient(incoming.commentToDmRules, existing.commentToDmRules);
   merged[serverOwnedCommentToDmRuntimeKey] = retainServerOwnedCommentToDmRuntime(incoming.commentToDmRuntime, existing.commentToDmRuntime);
+  merged[serverOwnedElevenlabsTtsUsageKey] = retainServerOwnedElevenlabsTtsUsage(
+    incoming[serverOwnedElevenlabsTtsUsageKey],
+    existing[serverOwnedElevenlabsTtsUsageKey]
+  );
   normalizeLegacyManychatWorkspace(merged);
   return merged;
 }
@@ -18614,9 +18704,9 @@ async function refreshInstagramAccount(model, account, user = null) {
   account.connectionEvidence = "Instagram long-lived token refreshed before expiry.";
   clearProviderTokenErrors(account);
   try {
-    const profile = await instagramGraph("/me", {
+    const profile = unwrapInstagramMePayload(await instagramGraph("/me", {
       fields: "id,user_id,username,account_type,media_count"
-    }, refreshed.accessToken);
+    }, refreshed.accessToken));
     stampInstagramLoginProfessionalIds(account, profile || {});
   } catch {
     stampInstagramLoginProfessionalIds(account, account.profile || {});
@@ -20001,7 +20091,7 @@ function pricingPageHtml(pricing) {
       <section class="band"><div class="wrap"><h2 style="margin:0 0 8px">How Moves work</h2><p>${escapeHtml(pricing.moves.definition)} Included Moves reset each billing cycle and do not roll over. Purchased Moves are planned to remain available for ${escapeHtml(pricing.moves.purchasedMoves.expirationMonths)} months while the subscription remains active.</p><p>Zero-Move activity: ${escapeHtml(zeroMoveLabels)}.</p><div class="status-list">${moveWeights}${movePacks}</div></div></section>
       <section class="band"><div class="wrap"><h2 style="margin:0 0 8px">Guided setup is standard</h2><p>Guided setup and onboarding are included for every Social Cues user and are not a separate plan, pilot, or add-on.</p><div class="status-list">${standardExperiences}</div></div></section>
       ${services ? `<section class="wrap" style="padding:36px 20px 8px"><h2>Optional custom services</h2><div class="status-list">${services}</div></section>` : ""}
-      <section class="wrap" style="padding:36px 20px 8px"><h2>Customer-owned providers</h2><p class="lead" style="font-size:17px">${escapeHtml(pricing.thirdPartyChargesDisclosure)}</p><div class="status-list">${providers}</div><div class="notice" style="margin-top:14px">${escapeHtml(pricing.agencyDataPolicy)}</div></section>
+      <section class="wrap" style="padding:36px 20px 8px"><h2>Provider billing</h2><p class="lead" style="font-size:17px">${escapeHtml(pricing.thirdPartyChargesDisclosure)}</p><div class="status-list">${providers}</div><div class="notice" style="margin-top:14px">${escapeHtml(pricing.agencyDataPolicy)}</div></section>
     </main>
     <footer class="wrap footer"><a href="/privacy">Privacy</a> - <a href="/terms">Terms</a> - <a href="mailto:${supportEmail}">${supportEmail}</a></footer>
   `, "/pricing");
@@ -21895,13 +21985,14 @@ async function resolveLegacyInstagramLoginProfessionalIds(sharedModel = {}) {
       if (!instagramLoginMissingProfessionalId(account)) continue;
       if (account.ownerUserId && !ownedByUser(account, user.id)) continue;
       try {
-        const profile = await instagramGraph("/me", { fields: "user_id" }, commentToDmAccessToken(account));
+        const profile = unwrapInstagramMePayload(await instagramGraph("/me", { fields: "user_id" }, commentToDmAccessToken(account)));
         const professionalId = String(profile?.user_id || "").trim();
         if (!professionalId) continue;
         stampInstagramLoginProfessionalIds(account, {
           ...(account.profile || {}),
           id: profile.id || account.profile?.id || account.providerAccountId,
-          user_id: professionalId
+          user_id: professionalId,
+          username: profile.username || account.profile?.username || ""
         });
         changed = true;
       } catch {
@@ -22085,39 +22176,50 @@ function manychatReadinessPayload(account = null, profileAccount = null) {
   };
 }
 
-function elevenlabsReadinessPayload(account = null) {
-  const connection = providerAccountConnectionState(account || {});
-  const customerAccountReady = Boolean(connection.connected);
+function elevenlabsReadinessPayload(account = null, model = {}, user = null) {
+  const customerAccountReady = elevenlabsByokAccountReady(account);
+  const platformFundedReady = elevenlabsPlatformKeyReady();
+  const ready = customerAccountReady || platformFundedReady;
   const subscription = account?.profile?.subscription || null;
+  const usage = user ? elevenlabsWorkspaceUsageView(model, user) : publicElevenlabsTtsUsage(model?.[serverOwnedElevenlabsTtsUsageKey] || {}, { tier: "free" });
+  const status = customerAccountReady
+    ? "customer-account-connected"
+    : platformFundedReady
+      ? "platform-funded-ready"
+      : "awaiting-server-key";
   return {
     ok: true,
-    ready: customerAccountReady,
-    configured: true,
+    ready,
+    configured: platformFundedReady || customerAccountReady,
     customerAccountReady,
-    serverFallbackReady: Boolean(elevenlabsServerApiKey),
+    platformFundedReady,
+    serverFallbackReady: platformFundedReady,
+    byokFallbackAvailable: true,
     account: account ? publicAccount(account) : null,
-    subscription,
+    subscription: customerAccountReady ? subscription : usage,
+    usage,
+    defaultModelId: elevenlabsDefaultModelId,
     baseUrl: elevenlabsApiBaseUrl,
     portalRoute: providerPortalRoute("elevenlabs"),
-    status: customerAccountReady ? "customer-account-connected" : elevenlabsServerApiKey ? "server-fallback-not-assigned" : "needs-customer-api-key",
-    connectionModel: "A customer creates a restricted ElevenLabs API key; Social Cues encrypts it per workspace and never stores the ElevenLabs login or password.",
+    status,
+    connectionModel: "Platform-funded voiceovers use a server-side ElevenLabs key and per-workspace monthly character metering. Creators do not paste an API key during onboarding. Advanced: Use your own ElevenLabs API key remains available as an optional fallback.",
     requiredKeyAccess: ["Text to Speech: Access", "Voices: Read"],
     optionalKeyAccess: ["Speech to Text: Access", "Speech to Speech: Access", "Sound Effects: Access", "Audio Isolation: Access", "Dubbing: Read/Write"],
     missingEnv: [],
-    optionalMissingEnv: elevenlabsServerApiKey ? [] : ["ELEVENLABS_API_KEY"],
-    acceptedEnv: envAcceptedMap(["ELEVENLABS_API_KEY"]),
+    optionalMissingEnv: platformFundedReady ? [] : ["ELEVENLABS_API_KEY"],
+    acceptedEnv: envAcceptedMap(["ELEVENLABS_API_KEY", "ELEVENLABS_DEFAULT_MODEL_ID"]),
     products: ["ElevenAPI", "Text to Speech", "Voices", "Speech to Text", "Speech to Speech", "Sound Effects", "Audio Isolation", "Dubbing"],
     routes: ["/api/elevenlabs/connect", "/api/elevenlabs/account", "/api/elevenlabs/catalog", "/api/elevenlabs/text-to-speech", "/api/elevenlabs/usage"],
     allowedUse: [
-      "Generate campaign voiceovers from approved copy with a chosen customer-accessible voice.",
-      "Read the connected account tier, character use, limits, and reset date.",
-      "List voices and models available to the connected customer account.",
+      "Generate campaign voiceovers from approved copy with a platform-funded or customer-owned voice.",
+      "Read the workspace monthly character meter, plan-tier cap, and UTC reset date.",
+      "List voices and models available to the platform or connected customer account.",
       "Add transcription, audio cleanup, voice transformation, sound effects, and dubbing only when the key grants those permissions and the matching workflow is implemented."
     ],
     guardrails: [
-      "Never copy or store an ElevenLabs password or browser login session.",
-      "Use a restricted customer-owned API key with a credit quota; never expose it to browser JavaScript.",
-      "Meter requests and characters per Social Cues workspace before calling ElevenLabs.",
+      "Never copy, log, or expose an ElevenLabs API key, password, or browser login session.",
+      "Keep platform-funded usage meters server-owned; browser workspace saves cannot reset or forge character counters.",
+      "Meter platform-funded characters per Social Cues workspace on a UTC monthly period before calling ElevenLabs.",
       "Require user approval before any generation that consumes ElevenLabs credits.",
       "Do not offer voice cloning until consent, identity, and commercial-rights controls are implemented."
     ],
@@ -22125,11 +22227,15 @@ function elevenlabsReadinessPayload(account = null) {
       requestsPerDay: elevenlabsDailyRequestLimit,
       charactersPerDay: elevenlabsDailyCharacterLimit,
       maxCharactersPerGeneration: elevenlabsMaxTextCharacters,
-      durable: supabaseEnabled
+      monthlyCharacters: usage.characterLimit,
+      period: usage.period,
+      durable: true
     },
-    nextAction: customerAccountReady
-      ? "Load voices in Campaign Studio and generate an approval-gated voiceover while monitoring the connected account's character allowance."
-      : "Create a restricted ElevenLabs API key with Text to Speech access and Voices read access, then connect it from Accounts."
+    nextAction: ready
+      ? (customerAccountReady
+        ? "Load voices in Campaign Studio and generate an approval-gated voiceover while monitoring the connected account's character allowance."
+        : "Load voices in Campaign Studio and generate an approval-gated platform-funded voiceover. Advanced: Use your own ElevenLabs API key remains optional.")
+      : "Platform voiceovers are awaiting the server ElevenLabs key. Advanced: Use your own ElevenLabs API key from Accounts if this workspace already has one."
   };
 }
 
@@ -29230,7 +29336,7 @@ async function route(req, res) {
     const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
     const account = session?.user ? elevenlabsAccountForUser(model, session.user) : null;
     refreshSessionCookieIfNeeded(res, session);
-    return json(res, 200, elevenlabsReadinessPayload(account));
+    return json(res, 200, elevenlabsReadinessPayload(account, model, session?.user || null));
   }
 
   if (url.pathname === "/api/elevenlabs/connect" && req.method === "POST") {
@@ -29289,7 +29395,7 @@ async function route(req, res) {
         provider: "elevenlabs",
         account: publicAccount(account),
         persistence,
-        readiness: elevenlabsReadinessPayload(account)
+        readiness: elevenlabsReadinessPayload(account, model, session.user)
       });
     } catch (error) {
       return json(res, error.status === 401 || error.status === 403 ? 401 : 502, {
@@ -29306,21 +29412,33 @@ async function route(req, res) {
     if (!session) return appAccessRequiredResponse(res);
     const model = await modelForSession(session, sharedModel);
     const account = elevenlabsAccountForUser(model, session.user);
-    if (!account || !providerAccountConnectionState(account).connected) {
-      return json(res, 409, { ok: false, error: "Connect a restricted ElevenLabs API key from Accounts first." });
+    const usage = elevenlabsWorkspaceUsageView(model, session.user);
+    if (elevenlabsByokAccountReady(account)) {
+      try {
+        const user = await elevenlabsApiForAccount(session.user, account, "/v1/user");
+        account.profile = { ...(account.profile || {}), subscription: safeElevenlabsSubscription(user.subscription || {}) };
+        account.handle = `${account.profile.subscription.tier || "unknown"} plan`;
+        account.lastSyncedAt = new Date().toISOString();
+        await saveModelForUser(model, session.user);
+        refreshSessionCookieIfNeeded(res, session);
+        return json(res, 200, { ok: true, provider: "elevenlabs", mode: "byok", account: publicAccount(account), subscription: account.profile.subscription, usage });
+      } catch (error) {
+        if (error.retryAfterSeconds) res.setHeader("Retry-After", String(error.retryAfterSeconds));
+        return json(res, error.status === 429 ? 429 : 502, { ok: false, error: error.message, retryAfterSeconds: error.retryAfterSeconds || 0 });
+      }
     }
-    try {
-      const user = await elevenlabsApiForAccount(session.user, account, "/v1/user");
-      account.profile = { ...(account.profile || {}), subscription: safeElevenlabsSubscription(user.subscription || {}) };
-      account.handle = `${account.profile.subscription.tier || "unknown"} plan`;
-      account.lastSyncedAt = new Date().toISOString();
-      await saveModelForUser(model, session.user);
-      refreshSessionCookieIfNeeded(res, session);
-      return json(res, 200, { ok: true, provider: "elevenlabs", account: publicAccount(account), subscription: account.profile.subscription });
-    } catch (error) {
-      if (error.retryAfterSeconds) res.setHeader("Retry-After", String(error.retryAfterSeconds));
-      return json(res, error.status === 429 ? 429 : 502, { ok: false, error: error.message, retryAfterSeconds: error.retryAfterSeconds || 0 });
+    if (!elevenlabsPlatformKeyReady()) {
+      return json(res, 409, { ok: false, error: elevenlabsUnavailableMessage(), usage });
     }
+    refreshSessionCookieIfNeeded(res, session);
+    return json(res, 200, {
+      ok: true,
+      provider: "elevenlabs",
+      mode: "platform-funded",
+      account: null,
+      subscription: usage,
+      usage
+    });
   }
 
   if (url.pathname === "/api/elevenlabs/catalog" && req.method === "GET") {
@@ -29329,37 +29447,36 @@ async function route(req, res) {
     if (!session) return appAccessRequiredResponse(res);
     const model = await modelForSession(session, sharedModel);
     const account = elevenlabsAccountForUser(model, session.user);
-    if (!account || !providerAccountConnectionState(account).connected) {
-      return json(res, 409, { ok: false, error: "Connect a restricted ElevenLabs API key from Accounts first." });
+    const byok = elevenlabsByokAccountReady(account);
+    if (!byok && !elevenlabsPlatformKeyReady()) {
+      return json(res, 409, { ok: false, error: elevenlabsUnavailableMessage() });
     }
     try {
-      const [voicesBody, modelsBody] = await Promise.all([
-        elevenlabsApiForAccount(session.user, account, "/v2/voices", { page_size: 100 }),
-        elevenlabsApiForAccount(session.user, account, "/v1/models")
-      ]);
-      const voices = (Array.isArray(voicesBody?.voices) ? voicesBody.voices : []).slice(0, 100).map(voice => ({
-        id: String(voice.voice_id || ""),
-        name: String(voice.name || "Voice"),
-        category: String(voice.category || ""),
-        description: String(voice.description || "").slice(0, 500),
-        labels: voice.labels && typeof voice.labels === "object" ? voice.labels : {},
-        previewUrl: String(voice.preview_url || "")
-      })).filter(voice => voice.id);
-      const models = (Array.isArray(modelsBody) ? modelsBody : []).slice(0, 100).map(item => ({
-        id: String(item.model_id || ""),
-        name: String(item.name || item.model_id || "Model"),
-        description: String(item.description || "").slice(0, 500),
-        canTextToSpeech: Boolean(item.can_do_text_to_speech),
-        canVoiceConversion: Boolean(item.can_do_voice_conversion),
-        maxFreeCharacters: Math.max(0, Number(item.max_characters_request_free_user || 0)),
-        maxSubscribedCharacters: Math.max(0, Number(item.max_characters_request_subscribed_user || 0)),
-        languages: Array.isArray(item.languages) ? item.languages.slice(0, 100).map(language => ({ id: String(language.language_id || ""), name: String(language.name || "") })) : []
-      })).filter(item => item.id && item.canTextToSpeech);
-      account.lastSyncedAt = new Date().toISOString();
-      account.scopes = [...new Set([...(account.scopes || []), "voices_read", "models_read"])];
-      await saveModelForUser(model, session.user);
+      const [voicesBody, modelsBody] = byok
+        ? await Promise.all([
+          elevenlabsApiForAccount(session.user, account, "/v2/voices", { page_size: 100 }),
+          elevenlabsApiForAccount(session.user, account, "/v1/models")
+        ])
+        : await Promise.all([
+          elevenlabsApiForPlatform("/v2/voices", { page_size: 100 }),
+          elevenlabsApiForPlatform("/v1/models")
+        ]);
+      const { voices, models } = mapElevenlabsCatalog(voicesBody, modelsBody);
+      if (byok) {
+        account.lastSyncedAt = new Date().toISOString();
+        account.scopes = [...new Set([...(account.scopes || []), "voices_read", "models_read"])];
+        await saveModelForUser(model, session.user);
+      }
       refreshSessionCookieIfNeeded(res, session);
-      return json(res, 200, { ok: true, provider: "elevenlabs", account: publicAccount(account), voices, models });
+      return json(res, 200, {
+        ok: true,
+        provider: "elevenlabs",
+        mode: byok ? "byok" : "platform-funded",
+        account: byok ? publicAccount(account) : null,
+        defaultModelId: elevenlabsDefaultModelId,
+        voices,
+        models
+      });
     } catch (error) {
       if (error.retryAfterSeconds) res.setHeader("Retry-After", String(error.retryAfterSeconds));
       return json(res, error.status === 429 ? 429 : 502, { ok: false, error: error.message, retryAfterSeconds: error.retryAfterSeconds || 0 });
@@ -29372,8 +29489,9 @@ async function route(req, res) {
     if (!session) return appAccessRequiredResponse(res);
     const model = await modelForSession(session, sharedModel);
     const account = elevenlabsAccountForUser(model, session.user);
-    if (!account) return json(res, 200, { ok: true, provider: "elevenlabs", connected: false, buckets: [] });
-    const connectedAccountId = await normalizedElevenlabsAccountId(session.user, account);
+    const usage = elevenlabsWorkspaceUsageView(model, session.user);
+    const byok = elevenlabsByokAccountReady(account);
+    const connectedAccountId = byok ? await normalizedElevenlabsAccountId(session.user, account) : "";
     const rows = connectedAccountId ? await optionalSupabaseRequest(
       `/provider_api_rate_buckets?workspace_id=eq.${encodeURIComponent(workspaceModelIdForUser(session.user))}&connected_account_id=eq.${encodeURIComponent(connectedAccountId)}&provider=eq.elevenlabs&select=bucket,window_started_at,window_seconds,used,limit_value,updated_at&order=updated_at.desc&limit=100`
     ) : [];
@@ -29381,11 +29499,13 @@ async function route(req, res) {
     return json(res, 200, {
       ok: true,
       provider: "elevenlabs",
-      connected: providerAccountConnectionState(account).connected,
-      account: publicAccount(account),
-      subscription: account.profile?.subscription || null,
+      mode: byok ? "byok" : (elevenlabsPlatformKeyReady() ? "platform-funded" : "unavailable"),
+      connected: byok || elevenlabsPlatformKeyReady(),
+      account: byok ? publicAccount(account) : null,
+      subscription: byok ? (account.profile?.subscription || null) : usage,
+      usage,
       buckets: Array.isArray(rows) ? rows : [],
-      policy: elevenlabsReadinessPayload(account).limits
+      policy: elevenlabsReadinessPayload(account, model, session.user).limits
     });
   }
 
@@ -29396,28 +29516,44 @@ async function route(req, res) {
     if (!session || !hasActiveAppAccess(session.user)) return appAccessRequiredResponse(res);
     const model = await modelForSession(session, sharedModel);
     const account = elevenlabsAccountForUser(model, session.user);
-    if (!account || !providerAccountConnectionState(account).connected) {
-      return json(res, 409, { ok: false, error: "Connect a restricted ElevenLabs API key from Accounts first." });
+    const byok = elevenlabsByokAccountReady(account);
+    if (!byok && !elevenlabsPlatformKeyReady()) {
+      return json(res, 409, { ok: false, error: elevenlabsUnavailableMessage() });
     }
     const text = String(input.text || "").trim();
     const voiceId = String(input.voiceId || "").trim();
-    const modelId = String(input.modelId || "").trim();
+    const modelId = String(input.modelId || elevenlabsDefaultModelId).trim();
     if (!text || text.length > elevenlabsMaxTextCharacters) {
       return json(res, 400, { ok: false, error: `Voiceover text must contain 1-${elevenlabsMaxTextCharacters} characters.` });
     }
     if (!/^[A-Za-z0-9_-]{8,128}$/.test(voiceId)) return json(res, 400, { ok: false, error: "Choose a valid ElevenLabs voice." });
     if (!/^[A-Za-z0-9_.-]{3,128}$/.test(modelId)) return json(res, 400, { ok: false, error: "Choose a valid ElevenLabs text-to-speech model." });
-    const characterLimit = Number(account.profile?.subscription?.characterLimit || 0);
-    const remaining = Number(account.profile?.subscription?.charactersRemaining || 0);
-    if (characterLimit > 0 && text.length > remaining) {
-      return json(res, 409, { ok: false, error: `This voiceover needs ${text.length} characters, but the connected ElevenLabs allowance shows ${remaining} remaining.` });
+    if (byok) {
+      const characterLimit = Number(account.profile?.subscription?.characterLimit || 0);
+      const remaining = Number(account.profile?.subscription?.charactersRemaining || 0);
+      if (characterLimit > 0 && text.length > remaining) {
+        return json(res, 409, { ok: false, error: `This voiceover needs ${text.length} characters, but the connected ElevenLabs allowance shows ${remaining} remaining.` });
+      }
+    } else {
+      const quota = evaluateElevenlabsTtsQuota(model[serverOwnedElevenlabsTtsUsageKey], text.length, {
+        tier: workspaceElevenlabsTtsTier(session.user, publicEntitlement(session.user))
+      });
+      if (!quota.ok) {
+        return json(res, 429, {
+          ok: false,
+          error: `This workspace has ${quota.remaining} platform voiceover characters remaining this UTC month, but the request needs ${quota.needed}.`,
+          usage: quota.publicUsage
+        });
+      }
     }
     if (input.live !== true) {
       return json(res, 200, {
         ok: true,
         dryRun: true,
         provider: "elevenlabs",
-        account: publicAccount(account),
+        mode: byok ? "byok" : "platform-funded",
+        account: byok ? publicAccount(account) : null,
+        usage: byok ? null : elevenlabsWorkspaceUsageView(model, session.user),
         wouldGenerate: { textCharacters: text.length, voiceId, modelId },
         liveRequires: "approved:true and confirm:GENERATE_ELEVENLABS_AUDIO"
       });
@@ -29430,21 +29566,38 @@ async function route(req, res) {
       : "mp3_44100_128";
     const stability = Math.max(0, Math.min(1, Number(input.stability ?? 0.5)));
     const similarityBoost = Math.max(0, Math.min(1, Number(input.similarityBoost ?? 0.75)));
+    let claimedPlatformCharacters = 0;
     try {
-      const audio = await elevenlabsApiForAccount(
-        session.user,
-        account,
-        `/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=${encodeURIComponent(outputFormat)}`,
-        {
-          text,
-          model_id: modelId,
-          voice_settings: { stability, similarity_boost: similarityBoost, use_speaker_boost: true }
-        },
-        { method: "POST", binary: true, accept: "audio/mpeg", characters: text.length }
-      );
-      account.lastGeneratedAt = new Date().toISOString();
-      account.lastGenerationCharacters = text.length;
-      account.scopes = [...new Set([...(account.scopes || []), "text_to_speech"])];
+      if (!byok) {
+        claimWorkspaceElevenlabsTtsUsage(model, session.user, text.length);
+        claimedPlatformCharacters = text.length;
+      }
+      const audio = byok
+        ? await elevenlabsApiForAccount(
+          session.user,
+          account,
+          `/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=${encodeURIComponent(outputFormat)}`,
+          {
+            text,
+            model_id: modelId,
+            voice_settings: { stability, similarity_boost: similarityBoost, use_speaker_boost: true }
+          },
+          { method: "POST", binary: true, accept: "audio/mpeg", characters: text.length }
+        )
+        : await elevenlabsApiForPlatform(
+          `/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=${encodeURIComponent(outputFormat)}`,
+          {
+            text,
+            model_id: modelId,
+            voice_settings: { stability, similarity_boost: similarityBoost, use_speaker_boost: true }
+          },
+          { method: "POST", binary: true, accept: "audio/mpeg", characters: text.length }
+        );
+      if (byok) {
+        account.lastGeneratedAt = new Date().toISOString();
+        account.lastGenerationCharacters = text.length;
+        account.scopes = [...new Set([...(account.scopes || []), "text_to_speech"])];
+      }
       await saveModelForUser(model, session.user);
       refreshSessionCookieIfNeeded(res, session);
       res.statusCode = 200;
@@ -29454,9 +29607,14 @@ async function route(req, res) {
       res.setHeader("X-Content-Type-Options", "nosniff");
       res.setHeader("X-Social-Cues-Provider", "elevenlabs");
       res.setHeader("X-Social-Cues-Characters", String(text.length));
+      res.setHeader("X-Social-Cues-ElevenLabs-Mode", byok ? "byok" : "platform-funded");
       res.end(audio.bytes);
       return;
     } catch (error) {
+      if (claimedPlatformCharacters) {
+        model[serverOwnedElevenlabsTtsUsageKey] = refundElevenlabsTtsUsage(model[serverOwnedElevenlabsTtsUsageKey], claimedPlatformCharacters);
+        try { await saveModelForUser(model, session.user); } catch { /* keep the original generation error */ }
+      }
       if (error.retryAfterSeconds) res.setHeader("Retry-After", String(error.retryAfterSeconds));
       return json(res, error.status === 429 ? 429 : 502, { ok: false, error: error.message, retryAfterSeconds: error.retryAfterSeconds || 0 });
     }

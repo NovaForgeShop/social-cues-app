@@ -5831,7 +5831,8 @@ const mainTestServerEnv = {
     PATREON_PUBLIC_APP_URL: "https://socialcuesapp.com",
     PATREON_CLIENT_ID: "test-patreon-client-id",
     PATREON_CLIENT_SECRET: "test-patreon-client-secret",
-    PATREON_OAUTH_SCOPES: "identity campaigns campaigns.members campaigns.posts w:campaigns.webhook"
+    PATREON_OAUTH_SCOPES: "identity campaigns campaigns.members campaigns.posts w:campaigns.webhook",
+    ELEVENLABS_API_KEY: ""
 };
 
 let output = "";
@@ -6518,11 +6519,12 @@ try {
   if (!manychatIsolationMigrationSource.includes("create table if not exists public.provider_api_rate_buckets") || !manychatIsolationMigrationSource.includes("pg_advisory_xact_lock") || !manychatIsolationMigrationSource.includes("social_cues_claim_provider_api_quota")) throw new Error("Manychat/provider quota isolation must be durable and concurrency-safe");
   if (!manychatIsolationMigrationSource.includes("enable row level security") || !manychatIsolationMigrationSource.includes("revoke all on table public.provider_api_rate_buckets from public, anon, authenticated") || !manychatIsolationMigrationSource.includes("to service_role")) throw new Error("provider quota storage must remain service-role only");
   if (envExampleSource.includes("MANYCHAT_ACCOUNT_API_KEY") || envExampleSource.includes("MANYCHAT_API_KEY")) throw new Error("MANYCHAT_API_KEY must be removed from .env.example after the native Comment-to-DM replacement");
-  if (!appHtml.includes('data-elevenlabs-connect') || !appHtml.includes('id="voiceoverStudio"') || !appHtml.includes('authedFetch("/api/elevenlabs/text-to-speech"')) throw new Error("ElevenLabs must expose a restricted-key account connection and Campaign Studio voiceover lane");
+  if (!appHtml.includes('data-elevenlabs-connect') || !appHtml.includes('Advanced: Use your own ElevenLabs API key') || !appHtml.includes('id="voiceoverStudio"') || !appHtml.includes('authedFetch("/api/elevenlabs/text-to-speech"')) throw new Error("ElevenLabs must expose platform-funded Campaign Studio voiceovers and an optional own-key fallback");
   if (!serverSource.includes('url.pathname === "/api/elevenlabs/connect"') || !serverSource.includes('url.pathname === "/api/elevenlabs/catalog"') || !serverSource.includes('url.pathname === "/api/elevenlabs/text-to-speech"') || !serverSource.includes('url.pathname === "/api/elevenlabs/usage"')) throw new Error("ElevenLabs connection, catalog, generation, and usage routes are missing");
   if (!serverSource.includes('credential: encryptedToken(apiKey)') || !serverSource.includes('p_provider: "elevenlabs"') || !serverSource.includes('confirm !== "GENERATE_ELEVENLABS_AUDIO"')) throw new Error("ElevenLabs secrets, metering, and live-generation approval controls are incomplete");
   if (!serverSource.includes('"xi-api-key": apiKey') || serverSource.includes('xi_api_key: verified.xi_api_key')) throw new Error("ElevenLabs API keys must stay server-side and must not be copied from provider identity responses");
   if (!serverSource.includes('characterLimit > 0 && text.length > remaining')) throw new Error("ElevenLabs must block generation when a known account allowance is exhausted");
+  if (!serverSource.includes("retainServerOwnedElevenlabsTtsUsage") || !serverSource.includes("ELEVENLABS_TTS_USAGE_KEY")) throw new Error("Platform-funded ElevenLabs monthly usage must remain server-owned");
   if (!appHtml.includes('data-view="brandkit"') || !appHtml.includes('id="saveBrandKit"') || !appHtml.includes('id="brandKitSummary"') || !appHtml.includes('id="brandKitDashboard"')) throw new Error("brand kit workspace surface is missing");
   if (!appHtml.includes("function normalizeTagList") || !appHtml.includes("function renderBrandKit") || !appHtml.includes("function saveBrandKit")) throw new Error("brand kit client logic is missing");
   if (!appHtml.includes("function canAccessAdminPanel") || !appHtml.includes("function syncAdminSurface") || !appHtml.includes('if (view === "integrations" && !canAccessAdminPanel()) view = "dashboard";')) throw new Error("admin panel separation helpers are missing");
@@ -8468,7 +8470,7 @@ try {
   });
   if (retiredManychatConnect.status !== 410) throw new Error("ManyChat API-key connect must be retired after the native Comment-to-DM replacement");
   const elevenlabsReadiness = await request("/api/elevenlabs/readiness");
-  if (!elevenlabsReadiness.ok || elevenlabsReadiness.ready || !elevenlabsReadiness.routes?.includes("/api/elevenlabs/connect") || !elevenlabsReadiness.requiredKeyAccess?.includes("Text to Speech: Access") || !elevenlabsReadiness.connectionModel?.includes("API key")) throw new Error("ElevenLabs readiness should expose a disconnected restricted-key connection without importing provider credentials");
+  if (!elevenlabsReadiness.ok || elevenlabsReadiness.ready || !elevenlabsReadiness.routes?.includes("/api/elevenlabs/connect") || !elevenlabsReadiness.byokFallbackAvailable || !/awaiting the server ElevenLabs key/i.test(elevenlabsReadiness.nextAction || "") || !/Advanced: Use your own ElevenLabs API key/i.test(elevenlabsReadiness.connectionModel || "")) throw new Error("ElevenLabs readiness should report platform voiceovers awaiting the server key, with an optional own-key fallback and without importing provider credentials");
 
   const metaStatus = await request("/api/oauth/meta/status");
   if (!metaStatus.ok || !metaStatus.redirectUri.includes("/api/oauth/meta/callback")) throw new Error("meta status failed");

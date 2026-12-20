@@ -266,6 +266,11 @@ test("OpusClip is the customer-owned OAuth clipping provider across the catalog"
   assert.match(opusclip.disclosure, /Remote MCP OAuth/i);
   assert.match(opusclip.disclosure, /does not collect OpusClip API keys/i);
   assert.equal(PRICING_CONFIGURATION.providers.some(provider => provider.id === "vizard"), false);
+  const elevenlabs = PRICING_CONFIGURATION.providers.find(provider => provider.id === "elevenlabs");
+  assert.equal(elevenlabs.status, "available");
+  assert.equal(elevenlabs.availability, "platform-funded-metered");
+  assert.match(elevenlabs.disclosure, /platform-funded/i);
+  assert.match(elevenlabs.disclosure, /do not paste an ElevenLabs API key/i);
   for (const plan of PRICING_CONFIGURATION.plans) {
     assert.equal(plan.capabilities.some(item => /vizard/i.test(`${item.id} ${item.label} ${item.detail}`)), false, plan.id);
   }

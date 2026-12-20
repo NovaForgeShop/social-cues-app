@@ -25,7 +25,7 @@ const expectedSchemaVersion = "social-cues.pricing-presentation.v1";
 const secretSentinel = "pricing-presentation-secret-sentinel";
 const protectedFiles = {
   "package-lock.json": {
-    sha256: "6c4b13067bed8bccd173b7059b9bcfadcb647c9a7befbb9ba22e2ff118270883",
+    sha256: "28662c27b2adb58d152b837de1da8e742a244800f0ae5b79b3029d7cfa37bc1f",
     objectId: "7ef54f2b11b83967af8170c16dd81f0ec40cd32f"
   }
 };
@@ -364,6 +364,9 @@ globalThis.fetch = async (input, init = {}) => {
     equal(opusclip?.status, "available", "OpusClip must remain available.");
     equal(opusclip?.availability, "customer-owned-oauth", "OpusClip must remain customer-owned OAuth.");
     equal(firstApi.body.pricing.providers.some(provider => provider.id === "vizard"), false, "Retired Vizard must not remain in the active catalog.");
+    const elevenlabs = firstApi.body.pricing.providers.find(provider => provider.id === "elevenlabs");
+    equal(elevenlabs?.status, "available", "ElevenLabs must remain available.");
+    equal(elevenlabs?.availability, "platform-funded-metered", "ElevenLabs voiceovers must remain platform-funded and metered.");
 
     const responseKeys = collectObjectKeys(firstApi.body).map(key => key.toLowerCase());
     for (const forbiddenKey of ["stripepriceid", "paymentlink", "credentialreadiness", "environmentvalues", "margin", "costassumption", "costaccounting", "inputcostpermillionmicrousd", "outputcostpermillionmicrousd", "rateunit"]) {
@@ -392,7 +395,7 @@ globalThis.fetch = async (input, init = {}) => {
     equal((page.text.match(/data-pricing-plan=/g) || []).length, 3, "/pricing must render exactly three plan cards.");
     equal((page.text.match(/disabled aria-disabled="true"/g) || []).length, 3, "Every pricing card checkout control must be disabled.");
     check(page.text.includes("USD, billed monthly"), "/pricing must identify USD and monthly billing.");
-    check(page.text.includes("planned / unavailable") && page.text.includes("Vizard"), "/pricing must disclose Vizard as planned and unavailable.");
+    check(page.text.includes("OpusClip") && page.text.includes("ElevenLabs") && !page.text.includes("Vizard"), "/pricing must disclose OpusClip and platform-funded ElevenLabs without retired Vizard.");
     check(page.text.includes("How Moves work") && page.text.includes("One Move is one meaningful AI or automated result."), "/pricing must explain the Move unit.");
     check(page.text.includes("100 Move pack") && page.text.includes("500 Move pack") && page.text.includes("1,500 Move pack"), "/pricing must render all planned Move packs.");
     check(page.text.includes("Planned for purchase after Stripe billing is verified."), "/pricing must keep Move-pack purchase on billing HOLD.");

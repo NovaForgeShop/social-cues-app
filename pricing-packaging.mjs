@@ -223,7 +223,8 @@ export const PRICING_CONFIGURATION = deepFreeze({
     { id: "custom-implementation", name: "Custom Implementation", status: "configurable", price: null, description: "Scope implementation support for an approved operational requirement." }
   ],
   providers: [
-    { id: "opusclip", name: "OpusClip", status: "available", availability: "customer-owned-oauth", disclosure: "OpusClip clipping uses the customer's own OpusClip account through Remote MCP OAuth. Social Cues does not collect OpusClip API keys. Each customer spends their own OpusClip plan credits, and clipping availability depends on the tools that account advertises." }
+    { id: "opusclip", name: "OpusClip", status: "available", availability: "customer-owned-oauth", disclosure: "OpusClip clipping uses the customer's own OpusClip account through Remote MCP OAuth. Social Cues does not collect OpusClip API keys. Each customer spends their own OpusClip plan credits, and clipping availability depends on the tools that account advertises." },
+    { id: "elevenlabs", name: "ElevenLabs", status: "available", availability: "platform-funded-metered", disclosure: "Campaign voiceovers are platform-funded and metered per workspace on a UTC monthly character cap. Creators do not paste an ElevenLabs API key during onboarding. Advanced: Use your own ElevenLabs API key remains an optional fallback." }
   ],
   agencyDataPolicy: "Client data remains isolated by workspace and is never combined.",
   thirdPartyChargesDisclosure: "Social Cues subscription charges do not include fees from customer-owned providers. Each provider bills its own usage under the customer's agreement with that provider.",
