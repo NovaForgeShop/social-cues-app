@@ -77,6 +77,7 @@ import {
   ELEVENLABS_TTS_USAGE_KEY,
   emptyElevenlabsTtsUsage,
   evaluateElevenlabsTtsQuota,
+  normalizeElevenlabsTtsUsage,
   publicElevenlabsTtsUsage,
   recordElevenlabsTtsUsage,
   refundElevenlabsTtsUsage,
@@ -7163,6 +7164,7 @@ async function mirrorWorkspaceModel(model, user = {}) {
     const workspaceRows = await ensureSupabaseWorkspaceRows(model, user);
     if (!workspaceRows.ok) return workspaceRows;
     const snapshot = safeWorkspaceSnapshot(model, user);
+    await overlayAuthoritativeElevenlabsTtsUsage(snapshot, user);
     const now = new Date().toISOString();
     await supabaseRequest("/workspace_models?on_conflict=workspace_id", {
       method: "POST",
@@ -7958,6 +7960,7 @@ async function supabaseGetWorkspaceModel(user = {}, sharedModel = null) {
     source: "workspace_models"
   };
   lastPersistence = { driver: "supabase", ok: true, message: "loaded workspace model" };
+  await overlayAuthoritativeElevenlabsTtsUsage(model, user);
   return model;
 }
 
@@ -8244,11 +8247,13 @@ async function saveModel(model) {
 async function saveModelForUser(model, user = null) {
   if (localWorkspacePersistence) {
     const context = requestModelContext.getStore();
+    await overlayAuthoritativeElevenlabsTtsUsage(model, user || context?.localActor);
     return localPersistenceWrite(() => localWorkspacePersistence.save(model, user || context?.localActor,
       context?.req?.url?.split("?")[0] === "/api/auth/signup" ? "signup" : "server-write"));
   }
   if (user?.id && supabaseEnabled) {
     const workspaceModel = await workspaceModelForRegistryWrite(model, user);
+    await overlayAuthoritativeElevenlabsTtsUsage(workspaceModel, user);
     await mirrorWorkspaceModel(workspaceModel, user);
     const storedRegistry = await getModel();
     const registry = serverRegistryModel(model);
@@ -13242,17 +13247,172 @@ async function elevenlabsApiForPlatform(pathname = "", params = {}, options = {}
   return elevenlabsApi(pathname, params, elevenlabsServerApiKey, options);
 }
 
-function claimWorkspaceElevenlabsTtsUsage(model = {}, user = {}, characters = 0) {
-  const tier = workspaceElevenlabsTtsTier(user, publicEntitlement(user));
-  const decision = recordElevenlabsTtsUsage(model[serverOwnedElevenlabsTtsUsageKey], characters, { tier });
-  if (!decision.ok) {
-    const error = new Error(`This workspace has ${decision.remaining} platform voiceover characters remaining this UTC month, but the request needs ${decision.needed}.`);
-    error.status = 429;
-    error.retryAfterSeconds = Math.max(1, Math.ceil((Date.parse(decision.publicUsage.nextResetAt) - Date.now()) / 1000));
-    throw error;
+function elevenlabsTtsUsageStateId(workspaceId = "") {
+  return `elevenlabs-tts:${String(workspaceId || "").trim()}`;
+}
+
+const elevenlabsTtsUsageLocks = new Map();
+
+async function withElevenlabsTtsUsageLock(workspaceId, fn) {
+  const key = String(workspaceId || "local");
+  const previous = elevenlabsTtsUsageLocks.get(key) || Promise.resolve();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const tail = previous.then(() => gate);
+  elevenlabsTtsUsageLocks.set(key, tail);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (elevenlabsTtsUsageLocks.get(key) === tail) elevenlabsTtsUsageLocks.delete(key);
   }
-  model[serverOwnedElevenlabsTtsUsageKey] = decision.usage;
-  return decision;
+}
+
+function elevenlabsTtsWorkspaceKey(user = {}, model = {}) {
+  return workspaceModelIdForUser(user) || workspaceIdForUser(user) || model?.workspace?.id || "local";
+}
+
+async function readDedicatedElevenlabsTtsUsage(workspaceId = "") {
+  if (!supabaseEnabled || !workspaceId) return null;
+  const rows = await optionalSupabaseRequest(
+    `/app_state?id=eq.${encodeURIComponent(elevenlabsTtsUsageStateId(workspaceId))}&select=id,model,updated_at&limit=1`
+  );
+  return Array.isArray(rows) ? rows[0] || null : null;
+}
+
+async function writeDedicatedElevenlabsTtsUsage(workspaceId, usage, expectedUpdatedAt = null) {
+  const now = new Date().toISOString();
+  const payload = {
+    id: elevenlabsTtsUsageStateId(workspaceId),
+    model: { workspaceId, usage: normalizeElevenlabsTtsUsage(usage) },
+    updated_at: now
+  };
+  if (!expectedUpdatedAt) {
+    const inserted = await supabaseRequest("/app_state?on_conflict=id", {
+      method: "POST",
+      headers: { Prefer: "resolution=ignore-duplicates,return=representation" },
+      body: JSON.stringify([payload])
+    });
+    return Array.isArray(inserted) && inserted[0] ? inserted[0] : null;
+  }
+  const updated = await supabaseRequest(
+    `/app_state?id=eq.${encodeURIComponent(payload.id)}&updated_at=eq.${encodeURIComponent(expectedUpdatedAt)}`,
+    {
+      method: "PATCH",
+      headers: { Prefer: "return=representation" },
+      body: JSON.stringify({ model: payload.model, updated_at: now })
+    }
+  );
+  return Array.isArray(updated) && updated[0] ? updated[0] : null;
+}
+
+async function casUpdateDedicatedElevenlabsTtsUsage(workspaceId, mutator) {
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const current = await readDedicatedElevenlabsTtsUsage(workspaceId);
+    const previousUsage = current?.model?.usage || null;
+    const next = await mutator(previousUsage ? normalizeElevenlabsTtsUsage(previousUsage) : null, current);
+    if (next?.skipWrite) return next;
+    const written = await writeDedicatedElevenlabsTtsUsage(workspaceId, next.usage, current?.updated_at || null);
+    if (written) return { ...next, record: written };
+  }
+  const error = new Error("ElevenLabs usage could not be reserved because another workspace write won the race. Retry the voiceover.");
+  error.status = 409;
+  throw error;
+}
+
+async function overlayAuthoritativeElevenlabsTtsUsage(model = {}, user = null) {
+  if (!model || typeof model !== "object") return model;
+  if (supabaseEnabled && user?.id) {
+    const workspaceId = workspaceModelIdForUser(user);
+    if (!workspaceId) return model;
+    const record = await readDedicatedElevenlabsTtsUsage(workspaceId);
+    if (record?.model?.usage) {
+      model[serverOwnedElevenlabsTtsUsageKey] = normalizeElevenlabsTtsUsage(record.model.usage);
+      return model;
+    }
+    if (model[serverOwnedElevenlabsTtsUsageKey]) {
+      await writeDedicatedElevenlabsTtsUsage(workspaceId, model[serverOwnedElevenlabsTtsUsageKey], null);
+      const seeded = await readDedicatedElevenlabsTtsUsage(workspaceId);
+      if (seeded?.model?.usage) model[serverOwnedElevenlabsTtsUsageKey] = normalizeElevenlabsTtsUsage(seeded.model.usage);
+    }
+    return model;
+  }
+  if (localWorkspacePersistence && user?.id) {
+    try {
+      const fresh = await localWorkspacePersistence.load();
+      const view = localWorkspacePersistence.view(fresh, workspaceIdForUser(user));
+      const persisted = view?.[serverOwnedElevenlabsTtsUsageKey];
+      const memory = model[serverOwnedElevenlabsTtsUsageKey];
+      if (persisted || memory) {
+        const persistedUsage = persisted ? normalizeElevenlabsTtsUsage(persisted) : null;
+        const memoryUsage = memory ? normalizeElevenlabsTtsUsage(memory) : null;
+        if (!memoryUsage) model[serverOwnedElevenlabsTtsUsageKey] = persistedUsage;
+        else if (!persistedUsage) model[serverOwnedElevenlabsTtsUsageKey] = memoryUsage;
+        else {
+          model[serverOwnedElevenlabsTtsUsageKey] = Date.parse(memoryUsage.updatedAt || 0) >= Date.parse(persistedUsage.updatedAt || 0)
+            ? memoryUsage
+            : persistedUsage;
+        }
+      }
+    } catch {
+      // Keep the in-memory meter if a concurrent local reload is unavailable.
+    }
+  }
+  return model;
+}
+
+async function persistLocalElevenlabsTtsUsage(model = {}, user = null) {
+  if (!localWorkspacePersistence || !user?.id) return model;
+  await saveModelForUser(model, user);
+  return model;
+}
+
+async function claimWorkspaceElevenlabsTtsUsage(model = {}, user = {}, characters = 0) {
+  const tier = workspaceElevenlabsTtsTier(user, publicEntitlement(user));
+  const workspaceKey = elevenlabsTtsWorkspaceKey(user, model);
+  return withElevenlabsTtsUsageLock(workspaceKey, async () => {
+    await overlayAuthoritativeElevenlabsTtsUsage(model, user);
+    const apply = current => {
+      const decision = recordElevenlabsTtsUsage(current || model[serverOwnedElevenlabsTtsUsageKey], characters, { tier });
+      if (!decision.ok) {
+        const error = new Error(`This workspace has ${decision.remaining} platform voiceover characters remaining this UTC month, but the request needs ${decision.needed}.`);
+        error.status = 429;
+        error.retryAfterSeconds = Math.max(1, Math.ceil((Date.parse(decision.publicUsage.nextResetAt) - Date.now()) / 1000));
+        throw error;
+      }
+      return decision;
+    };
+    if (supabaseEnabled && workspaceModelIdForUser(user)) {
+      const result = await casUpdateDedicatedElevenlabsTtsUsage(workspaceModelIdForUser(user), current => {
+        const decision = apply(current);
+        return { usage: decision.usage, decision };
+      });
+      model[serverOwnedElevenlabsTtsUsageKey] = result.usage;
+      return result.decision;
+    }
+    const decision = apply(model[serverOwnedElevenlabsTtsUsageKey]);
+    model[serverOwnedElevenlabsTtsUsageKey] = decision.usage;
+    await persistLocalElevenlabsTtsUsage(model, user);
+    return decision;
+  });
+}
+
+async function refundWorkspaceElevenlabsTtsUsage(model = {}, user = {}, characters = 0) {
+  const workspaceKey = elevenlabsTtsWorkspaceKey(user, model);
+  return withElevenlabsTtsUsageLock(workspaceKey, async () => {
+    if (supabaseEnabled && workspaceModelIdForUser(user)) {
+      const result = await casUpdateDedicatedElevenlabsTtsUsage(workspaceModelIdForUser(user), current => ({
+        usage: refundElevenlabsTtsUsage(current || model[serverOwnedElevenlabsTtsUsageKey], characters)
+      }));
+      model[serverOwnedElevenlabsTtsUsageKey] = result.usage;
+      return result.usage;
+    }
+    await overlayAuthoritativeElevenlabsTtsUsage(model, user);
+    model[serverOwnedElevenlabsTtsUsageKey] = refundElevenlabsTtsUsage(model[serverOwnedElevenlabsTtsUsageKey], characters);
+    await persistLocalElevenlabsTtsUsage(model, user);
+    return model[serverOwnedElevenlabsTtsUsageKey];
+  });
 }
 
 async function verifyDiscordInteractionSignature(signature = "", timestamp = "", rawBody = "") {
@@ -27607,6 +27767,7 @@ async function route(req, res) {
       return appAccessRequiredResponse(res);
     }
     const model = await modelForSession(session, sharedModel);
+    if (session?.user) await overlayAuthoritativeElevenlabsTtsUsage(model, session.user);
     if (session?.user) {
       try {
         ensureUserWorkspace(model, session.user);
@@ -27665,6 +27826,7 @@ async function route(req, res) {
       }
     }
     const merged = mergePublicModelUpdate(trustedIncoming, existing, session.user);
+    await overlayAuthoritativeElevenlabsTtsUsage(merged, session.user);
     if (!supabaseEnabled) {
       try {
         validateLocalOwnershipState({
@@ -29334,6 +29496,7 @@ async function route(req, res) {
     const sharedModel = await getModel();
     const session = await sessionFromRequest(sharedModel, req);
     const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    if (session?.user) await overlayAuthoritativeElevenlabsTtsUsage(model, session.user);
     const account = session?.user ? elevenlabsAccountForUser(model, session.user) : null;
     refreshSessionCookieIfNeeded(res, session);
     return json(res, 200, elevenlabsReadinessPayload(account, model, session?.user || null));
@@ -29411,6 +29574,7 @@ async function route(req, res) {
     const session = await entitledSessionFromRequest(sharedModel, req);
     if (!session) return appAccessRequiredResponse(res);
     const model = await modelForSession(session, sharedModel);
+    await overlayAuthoritativeElevenlabsTtsUsage(model, session.user);
     const account = elevenlabsAccountForUser(model, session.user);
     const usage = elevenlabsWorkspaceUsageView(model, session.user);
     if (elevenlabsByokAccountReady(account)) {
@@ -29488,6 +29652,7 @@ async function route(req, res) {
     const session = await entitledSessionFromRequest(sharedModel, req);
     if (!session) return appAccessRequiredResponse(res);
     const model = await modelForSession(session, sharedModel);
+    await overlayAuthoritativeElevenlabsTtsUsage(model, session.user);
     const account = elevenlabsAccountForUser(model, session.user);
     const usage = elevenlabsWorkspaceUsageView(model, session.user);
     const byok = elevenlabsByokAccountReady(account);
@@ -29515,6 +29680,7 @@ async function route(req, res) {
     const session = await hostedWriteRequiresSession(req, sharedModel);
     if (!session || !hasActiveAppAccess(session.user)) return appAccessRequiredResponse(res);
     const model = await modelForSession(session, sharedModel);
+    await overlayAuthoritativeElevenlabsTtsUsage(model, session.user);
     const account = elevenlabsAccountForUser(model, session.user);
     const byok = elevenlabsByokAccountReady(account);
     if (!byok && !elevenlabsPlatformKeyReady()) {
@@ -29569,7 +29735,7 @@ async function route(req, res) {
     let claimedPlatformCharacters = 0;
     try {
       if (!byok) {
-        claimWorkspaceElevenlabsTtsUsage(model, session.user, text.length);
+        await claimWorkspaceElevenlabsTtsUsage(model, session.user, text.length);
         claimedPlatformCharacters = text.length;
       }
       const audio = byok
@@ -29612,8 +29778,7 @@ async function route(req, res) {
       return;
     } catch (error) {
       if (claimedPlatformCharacters) {
-        model[serverOwnedElevenlabsTtsUsageKey] = refundElevenlabsTtsUsage(model[serverOwnedElevenlabsTtsUsageKey], claimedPlatformCharacters);
-        try { await saveModelForUser(model, session.user); } catch { /* keep the original generation error */ }
+        try { await refundWorkspaceElevenlabsTtsUsage(model, session.user, claimedPlatformCharacters); } catch { /* keep the original generation error */ }
       }
       if (error.retryAfterSeconds) res.setHeader("Retry-After", String(error.retryAfterSeconds));
       return json(res, error.status === 429 ? 429 : 502, { ok: false, error: error.message, retryAfterSeconds: error.retryAfterSeconds || 0 });

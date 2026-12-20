@@ -105,6 +105,14 @@ function startElevenlabsMock() {
       return;
     }
     if (req.method === "POST" && url.includes("/v1/text-to-speech/")) {
+      if (Number(process.env.ELEVENLABS_TTS_MOCK_DELAY_MS || 0) > 0) {
+        await new Promise(resolve => setTimeout(resolve, Number(process.env.ELEVENLABS_TTS_MOCK_DELAY_MS)));
+      }
+      if (raw.includes("FORCE_ELEVENLABS_FAIL")) {
+        res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ detail: "synthetic elevenlabs failure" }));
+        return;
+      }
       res.writeHead(200, { "Content-Type": "audio/mpeg" });
       res.end(Buffer.from("ID3fake-mp3"));
       return;
@@ -543,6 +551,24 @@ function createMockSupabase() {
         if (req.method === "GET") return json(res, 200, filteredRows(rows, url));
         if (req.method === "POST") {
           const body = await readJsonBody(req);
+          if (table === "workspace_models" && state.workspaceWriteDelayMs) {
+            await new Promise(resolve => setTimeout(resolve, state.workspaceWriteDelayMs));
+          }
+          const prefer = String(req.headers.prefer || "");
+          if (prefer.includes("resolution=ignore-duplicates")) {
+            const incoming = Array.isArray(body) ? body : [body];
+            const rows = tableRows(state, table);
+            const saved = [];
+            for (const value of incoming.filter(Boolean)) {
+              const id = value.id || value.workspace_id;
+              const exists = rows.some(row => String(row.id || row.workspace_id || "") === String(id || ""));
+              if (!exists) {
+                rows.push({ ...value, id: value.id || crypto.randomUUID() });
+                saved.push(rows[rows.length - 1]);
+              }
+            }
+            return json(res, 201, saved);
+          }
           const saved = upsertRows(state, table, body, url);
           return json(res, 201, saved);
         }
@@ -685,5 +711,167 @@ test("hosted POST /api/model cannot reset or forge ElevenLabs usage and keeps ot
     mock.server.close();
     await elevenlabs.close();
     await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+function hostedUsage(mock) {
+  const dedicated = tableRows(mock.state, "app_state").find(row => String(row.id || "").startsWith("elevenlabs-tts:"));
+  if (dedicated?.model?.usage) return dedicated.model.usage;
+  return tableRows(mock.state, "workspace_models")[0]?.model?.elevenlabsTtsUsage || {};
+}
+
+async function bootHostedElevenlabs() {
+  const mock = createMockSupabase();
+  mock.server.listen(0, "127.0.0.1");
+  await once(mock.server, "listening");
+  const mockAddress = mock.server.address();
+  const mockBaseUrl = `http://127.0.0.1:${mockAddress.port}`;
+  const elevenlabs = await startElevenlabsMock();
+  const dataDir = await mkdtemp(path.join(tmpdir(), "elevenlabs-hosted-race-"));
+  const app = await startApp({
+    dataDir,
+    elevenlabsBase: elevenlabs.base,
+    apiKey: PLATFORM_KEY,
+    extraEnv: {
+      VERCEL: "1",
+      AUTH_PROVIDER: "supabase",
+      SUPABASE_ENABLED: "true",
+      SUPABASE_URL: mockBaseUrl,
+      SUPABASE_ANON_KEY: CONTRACT_API_KEY,
+      SUPABASE_SECRET_KEY: CONTRACT_API_KEY,
+      PUBLIC_APP_URL: "https://socialcuesapp.com",
+      ACCOUNT_SIGNUP_OWNER_EMAILS: OWNER_EMAIL_HOSTED,
+      SOCIAL_CUES_PROMO_CODES: "[]"
+    }
+  });
+  const originHeaders = { Origin: "https://socialcuesapp.com" };
+  const signupResponse = await fetch(`${app.base}/api/auth/signup`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...originHeaders },
+    body: JSON.stringify({
+      name: "ElevenLabs Hosted Owner",
+      email: OWNER_EMAIL_HOSTED,
+      password: "elevenlabs-hosted-password-2026",
+      workspaceName: "ElevenLabs Hosted Workspace",
+      device: { deviceId: "elevenlabs-hosted-race-device" }
+    })
+  });
+  const signupBody = await signupResponse.json();
+  assert.equal(signupResponse.status, 200, JSON.stringify(signupBody) + app.output.text);
+  const token = signupBody.session?.token
+    || [...mock.state.accessTokens.keys()][0]
+    || decodeURIComponent(String(signupResponse.headers.get("set-cookie") || "").match(/sc_session=([^;]+)/)?.[1] || "");
+  assert.ok(token, JSON.stringify(signupBody));
+  return {
+    mock,
+    app,
+    elevenlabs,
+    dataDir,
+    authHeaders: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      Origin: "https://socialcuesapp.com"
+    },
+    async close() {
+      await stopChild(app.child);
+      mock.server.close();
+      await elevenlabs.close();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  };
+}
+
+async function generateHosted(ctx, text) {
+  return fetch(`${ctx.app.base}/api/elevenlabs/text-to-speech`, {
+    method: "POST",
+    headers: ctx.authHeaders,
+    body: JSON.stringify({
+      text,
+      voiceId: VOICE_ID,
+      modelId: MODEL_ID,
+      live: true,
+      approved: true,
+      confirm: "GENERATE_ELEVENLABS_AUDIO"
+    })
+  });
+}
+
+test("hosted parallel TTS reservations keep every character and cannot overspend the monthly cap", async () => {
+  const ctx = await bootHostedElevenlabs();
+  try {
+    const responses = await Promise.all([
+      generateHosted(ctx, "1234567890"),
+      generateHosted(ctx, "abcdefghij"),
+      generateHosted(ctx, "ABCDEFGHIJ")
+    ]);
+    for (const response of responses) {
+      assert.equal(response.status, 200, await response.clone().text() + ctx.app.output.text);
+    }
+    assert.equal(hostedUsage(ctx.mock).charactersUsed, 30);
+
+    const workspaceRow = tableRows(ctx.mock.state, "workspace_models")[0];
+    const seeded = {
+      period: new Date().toISOString().slice(0, 7),
+      charactersUsed: 249985,
+      requestCount: 4,
+      characterLimitOverride: null,
+      lastGeneratedAt: new Date().toISOString(),
+      lastGenerationCharacters: 10,
+      updatedAt: new Date().toISOString()
+    };
+    workspaceRow.model.elevenlabsTtsUsage = seeded;
+    const dedicated = tableRows(ctx.mock.state, "app_state").find(row => String(row.id || "").startsWith("elevenlabs-tts:"));
+    assert.ok(dedicated, "hosted metering must persist a dedicated app_state usage row");
+    dedicated.model = { ...(dedicated.model || {}), usage: seeded };
+    dedicated.updated_at = new Date().toISOString();
+
+    const capped = await Promise.all([
+      generateHosted(ctx, "1234567890"),
+      generateHosted(ctx, "abcdefghij"),
+      generateHosted(ctx, "ABCDEFGHIJ")
+    ]);
+    const statuses = capped.map(response => response.status).sort();
+    assert.deepEqual(statuses, [200, 429, 429]);
+    assert.equal(hostedUsage(ctx.mock).charactersUsed, 249995);
+    assert.ok(hostedUsage(ctx.mock).charactersUsed <= 250000);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("a stale hosted POST /api/model save cannot roll the ElevenLabs meter backward", async () => {
+  const ctx = await bootHostedElevenlabs();
+  try {
+    const first = await generateHosted(ctx, "1234567890");
+    assert.equal(first.status, 200, await first.clone().text() + ctx.app.output.text);
+    assert.equal(hostedUsage(ctx.mock).charactersUsed, 10);
+
+    const loaded = await fetch(`${ctx.app.base}/api/model`, { headers: ctx.authHeaders });
+    const loadedBody = await loaded.json();
+    assert.equal(loaded.status, 200, JSON.stringify(loadedBody) + ctx.app.output.text);
+    assert.equal(loadedBody.elevenlabsTtsUsage.charactersUsed, 10);
+
+    ctx.mock.state.workspaceWriteDelayMs = 350;
+    const staleSave = fetch(`${ctx.app.base}/api/model`, {
+      method: "POST",
+      headers: ctx.authHeaders,
+      body: JSON.stringify({
+        ...loadedBody,
+        workspace: { ...(loadedBody.workspace || {}), name: "Stale meter save" }
+      })
+    });
+    await new Promise(resolve => setTimeout(resolve, 40));
+    const second = await generateHosted(ctx, "abcdefghij");
+    assert.equal(second.status, 200, await second.clone().text() + ctx.app.output.text);
+    const staleResponse = await staleSave;
+    assert.equal(staleResponse.status, 200, await staleResponse.text() + ctx.app.output.text);
+    ctx.mock.state.workspaceWriteDelayMs = 0;
+
+    assert.equal(hostedUsage(ctx.mock).charactersUsed, 20);
+    const after = await (await fetch(`${ctx.app.base}/api/model`, { headers: ctx.authHeaders })).json();
+    assert.equal(after.elevenlabsTtsUsage.charactersUsed, 20);
+    assert.equal(tableRows(ctx.mock.state, "workspace_models")[0].model.elevenlabsTtsUsage.charactersUsed, 20);
+  } finally {
+    await ctx.close();
   }
 });
