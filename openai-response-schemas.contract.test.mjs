@@ -86,8 +86,24 @@ const expectedAudienceBriefSchema = {
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["action", "reason", "measure"],
-        properties: { action: { type: "string" }, reason: { type: "string" }, measure: { type: "string" } }
+        required: ["action", "reason", "measure", "actionType", "ctaLabel", "prefill"],
+        properties: {
+          action: { type: "string" },
+          reason: { type: "string" },
+          measure: { type: "string" },
+          actionType: { type: "string", enum: ["compose_post", "review_replies", "setup_comment_to_dm", "connect_platform"] },
+          ctaLabel: { type: "string" },
+          prefill: {
+            type: "object",
+            additionalProperties: false,
+            required: ["text", "keyword", "platform"],
+            properties: {
+              text: { type: "string" },
+              keyword: { type: "string" },
+              platform: { type: "string" }
+            }
+          }
+        }
       }
     }
   }
