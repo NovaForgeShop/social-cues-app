@@ -17055,7 +17055,8 @@ const sensitivePublicAccountKeys = new Set([
   "credential", "refreshcredential", "token", "accesstoken", "refreshtoken", "oauthcode",
   "encryptedtoken", "encryptedcredential", "encryptedrefreshtoken", "clientsecret", "appsecret", "codeverifier",
   "password", "sessiontoken", "sessiontokenhash", "authorization", "cookie",
-  "webhooksecret", "encryptedwebhooksecret", "patreonwebhooksecret"
+  "webhooksecret", "encryptedwebhooksecret", "patreonwebhooksecret",
+  "xusage"
 ]);
 
 function scrubPublicAccountValue(value) {
@@ -17970,9 +17971,12 @@ function publicMetaHealth(health) {
 
 function mergeServerOnlyAccountFields(incoming, existing) {
   const merged = { ...incoming };
-  for (const key of ["credential", "refreshCredential", "token", "accessToken", "refreshToken", "oauthCode", "tokenType", "tokenExpiresAt", "webhookSecret", "xUsage"]) {
+  for (const key of ["credential", "refreshCredential", "token", "accessToken", "refreshToken", "oauthCode", "tokenType", "tokenExpiresAt", "webhookSecret"]) {
     if (existing?.[key] && !merged[key]) merged[key] = existing[key];
   }
+  // X Pay-Per-Use counters are server-owned. A browser save must never zero or rewrite them.
+  if (existing?.xUsage && typeof existing.xUsage === "object") merged.xUsage = existing.xUsage;
+  else delete merged.xUsage;
   if (existing?.providerAccountId && !merged.providerAccountId) merged.providerAccountId = existing.providerAccountId;
   if (existing?.oauthProvider && !merged.oauthProvider) merged.oauthProvider = existing.oauthProvider;
   if (existing?.scopes?.length && (!Array.isArray(merged.scopes) || !merged.scopes.length)) merged.scopes = existing.scopes;

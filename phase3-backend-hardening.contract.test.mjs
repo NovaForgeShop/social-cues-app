@@ -116,6 +116,12 @@ test("X readiness no longer requires unused X_BEARER_TOKEN and keeps PKCE refres
   assert.match(serverSource, /X_TEXT_POST_COST_USD = 0\.015/);
   assert.match(serverSource, /function xPublishGuard/);
   assert.match(serverSource, /function xReadGuard/);
+  const sensitive = block(serverSource, "const sensitivePublicAccountKeys = new Set([", "function scrubPublicAccountValue(");
+  assert.match(sensitive, /"xusage"/);
+  const merge = block(serverSource, "function mergeServerOnlyAccountFields(", "function sameProviderAccountIdentity(");
+  assert.match(merge, /merged\.xUsage = existing\.xUsage/);
+  assert.match(merge, /delete merged\.xUsage/);
+  assert.doesNotMatch(merge, /"webhookSecret", "xUsage"/);
 });
 
 test("Patreon webhook secrets are per-campaign and member identity fields are null-safe", () => {
@@ -268,6 +274,57 @@ globalThis.fetch = async (input, init = {}) => {
     const blockedBody = await blocked.json();
     assert.equal(blocked.status, 429, JSON.stringify(blockedBody));
     assert.match(blockedBody.error || "", /URL-post limit/);
+
+    const modelResponse = await fetch(`${base}/api/model`, { headers: owner.headers });
+    const modelBody = await modelResponse.json();
+    assert.equal(modelResponse.status, 200, JSON.stringify(modelBody));
+    const publicXAccount = (modelBody.connectedAccounts || []).find(account => account.platform === "x");
+    assert.ok(publicXAccount, "connected X account missing from workspace model");
+    assert.equal(publicXAccount.xUsage, undefined);
+    assert.equal(JSON.stringify(modelBody).includes("\"xUsage\""), false);
+
+    const forged = structuredClone(modelBody);
+    for (const account of forged.connectedAccounts || []) {
+      if (account.platform === "x") {
+        account.xUsage = {
+          day: new Date().toISOString().slice(0, 10),
+          posts: 0,
+          urlPosts: 0,
+          replies: 0,
+          readItems: 0,
+          estimatedCostUsd: 0,
+          lastMentionsSinceId: "",
+          lastTweetsSinceId: ""
+        };
+      }
+    }
+    const save = await fetch(`${base}/api/model`, {
+      method: "POST",
+      headers: { ...owner.headers, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        operationId: `phase3-xusage-reset-${Date.now()}`,
+        kind: "model-save",
+        expectedRevision: modelBody.persistence.revision,
+        request: forged
+      })
+    });
+    const saveBody = await save.json();
+    assert.equal(save.status, 200, JSON.stringify(saveBody));
+
+    const afterSave = await fetch(`${base}/api/model`, { headers: owner.headers });
+    const afterSaveBody = await afterSave.json();
+    assert.equal(afterSave.status, 200, JSON.stringify(afterSaveBody));
+    assert.equal(JSON.stringify(afterSaveBody).includes("\"xUsage\""), false);
+
+    const stillBlocked = await fetch(`${base}/api/x/post`, {
+      method: "POST",
+      headers: { ...owner.headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "Bypass attempt https://example.com/reset", live: true })
+    });
+    const stillBlockedBody = await stillBlocked.json();
+    assert.equal(stillBlocked.status, 429, JSON.stringify(stillBlockedBody));
+    assert.match(stillBlockedBody.error || "", /URL-post limit/);
+    assert.equal(stillBlockedBody.usage?.urlPosts, 1);
 
     const firstRead = await fetch(`${base}/api/x/engagement`, { headers: owner.headers });
     const firstReadBody = await firstRead.json();
