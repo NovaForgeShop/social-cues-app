@@ -2983,6 +2983,8 @@
       { id: "youtube", name: "YouTube", accent: "#ff4d4d", bestTime: "12:30 PM", connector: "YouTube Data API", fit: "Search and authority", tags: ["AI tools", "creator workflow", "social media automation", "small business software"] },
       { id: "facebook", name: "Facebook Pages", accent: "#64a9ff", bestTime: "8:10 AM", connector: "Meta Pages API", fit: "Community and local trust", tags: ["#SmallBusiness", "#MarketingTools", "#ContentPlanning"] },
       { id: "x", name: "X", accent: "#dbeafe", bestTime: "9:05 AM", connector: "X API", fit: "Signal and conversation", tags: ["#buildinpublic", "#AI", "#SaaS"] },
+      { id: "bluesky", name: "Bluesky", accent: "#1185fe", bestTime: "9:20 AM", connector: "AT Protocol OAuth", fit: "Open social conversation and link posts", tags: ["#bluesky", "#buildinpublic", "#opensocial"] },
+      { id: "mastodon", name: "Mastodon", accent: "#6364ff", bestTime: "8:40 AM", connector: "Dynamic instance OAuth", fit: "Federated community posts and conversation", tags: ["#mastodon", "#fediverse", "#opensocial"] },
       { id: "google_growth", name: "Google Growth Suite", accent: "#34a853", bestTime: "11:00 AM", connector: "Google API suite", fit: "Search, site, profile, ads, and channel feedback", tags: ["YouTube", "Business Profile", "Search Console", "GA4", "Google Ads"] },
       { id: "google_business", name: "Google Business Profile", accent: "#4285f4", bestTime: "9:30 AM", connector: "Google Business Profile APIs", fit: "Local trust, profile posts, reviews, and location media", tags: ["business.manage", "reviews", "local profile", "offers"] },
       { id: "pinterest", name: "Pinterest", accent: "#e60023", bestTime: "7:25 PM", connector: "Pinterest API v5", fit: "Evergreen discovery and visual intent", tags: ["creator workflow", "visual search", "evergreen content", "campaign pins"] },
@@ -3007,6 +3009,8 @@
       { id: "youtube", account: "A YouTube channel under an authorized Google Account", prepare: "Create a YouTube channel if the Google Account has none. If the login owns several channels or Brand Accounts, choose the exact channel Social Cues should manage.", actsAs: "The selected YouTube channel", linkage: "The Google email authorizes access; the channel ID is the public posting asset." },
       { id: "tiktok", account: "The TikTok creator profile that will publish", prepare: "Authorize the correct TikTok profile. During sandbox or unaudited testing, only approved test users can connect and Direct Post content remains private until TikTok approves the app.", actsAs: "The authorized TikTok creator", linkage: "TikTok requires current creator settings, an explicit privacy choice, and final user approval for every post." },
       { id: "x", account: "The X profile that will publish", prepare: "Authorize the intended public profile. Identity and read access can connect first; posting also needs the write-permission upgrade and available X API plan or credits.", actsAs: "The selected X profile", linkage: "Read access and posting access are separate permission levels." },
+      { id: "bluesky", account: "The Bluesky profile that will publish", prepare: "Connect with one click. A handle is optional; Social Cues defaults to bsky.social and uses AT Protocol OAuth with no developer portal registration.", actsAs: "The selected Bluesky profile", linkage: "The Bluesky handle or DID is the public posting identity." },
+      { id: "mastodon", account: "The Mastodon account on the intended instance", prepare: "Connect with one click. Social Cues defaults to mastodon.social and registers the app on that instance automatically.", actsAs: "The selected Mastodon account", linkage: "Each Mastodon instance is a separate OAuth server; the instance origin is stored with the connected account." },
       { id: "pinterest", account: "Pinterest business account", prepare: "Use or convert to a business account, verify its email, and confirm it owns the intended boards. Business access is needed for developer administration and useful analytics lanes.", actsAs: "The selected Pinterest profile and boards", linkage: "Organic Pins, analytics, catalogs, and ads can have different approval gates." },
       { id: "linkedin", account: "LinkedIn member login; a managed Company Page is optional for organization tools", prepare: "Authorize the intended LinkedIn member through OpenID Connect. For Company publishing and analytics, that member must also administer the intended Page and LinkedIn must approve Community Management separately.", actsAs: "The LinkedIn member for login, or the selected Company Page for organization work", linkage: "Member identity and Company Page management are separate LinkedIn Products and permission lanes." },
       { id: "patreon", account: "Patreon creator account with at least one campaign", prepare: "Authorize the creator account and select the exact campaign Social Cues should analyze. Membership email and mailing address are not required for the default audience-intelligence lane.", actsAs: "The selected Patreon creator campaign", linkage: "The Patreon login proves creator access; the campaign is the membership and post asset used by this workspace." },
@@ -3248,6 +3252,24 @@
         firstUse: "OAuth account connection, tweet preparation, and platform feedback."
       },
       {
+        id: "bluesky",
+        name: "Bluesky",
+        accent: "#1185fe",
+        role: "AT Protocol OAuth, profile identity, and approved posts.",
+        backend: "No portal registration. Public client metadata at /api/oauth/bluesky/client-metadata.json",
+        endpoint: "/api/oauth/bluesky/status",
+        firstUse: "Connect Bluesky, then publish approved posts."
+      },
+      {
+        id: "mastodon",
+        name: "Mastodon",
+        accent: "#6364ff",
+        role: "Per-instance OAuth, profile identity, and approved statuses.",
+        backend: "No portal registration. Dynamic app registration per instance.",
+        endpoint: "/api/oauth/mastodon/status",
+        firstUse: "Connect Mastodon, then publish approved posts."
+      },
+      {
         id: "tiktok",
         name: "TikTok",
         accent: "#00f2ea",
@@ -3421,6 +3443,30 @@
           { label: "Identity proof", route: "/api/x/me" },
           { label: "Engagement readiness", route: "/api/x/engagement/readiness" },
           { label: "Post dry-run", route: "/api/x/post", method: "POST", body: { text: "Social Cues X post readiness check.", live: false } }
+        ]
+      },
+      {
+        id: "bluesky",
+        name: "Bluesky",
+        accent: "#1185fe",
+        description: "AT Protocol OAuth status, account evidence, and posting readiness.",
+        connectRoute: "/api/oauth/bluesky/start",
+        checks: [
+          { label: "OAuth status", route: "/api/oauth/bluesky/status" },
+          { label: "Account", route: "/api/bluesky/account" },
+          { label: "Post dry-run", route: "/api/bluesky/post", method: "POST", body: { text: "Social Cues Bluesky post readiness check.", live: false } }
+        ]
+      },
+      {
+        id: "mastodon",
+        name: "Mastodon",
+        accent: "#6364ff",
+        description: "Dynamic instance OAuth status, account evidence, and posting readiness.",
+        connectRoute: "/api/oauth/mastodon/start",
+        checks: [
+          { label: "OAuth status", route: "/api/oauth/mastodon/status" },
+          { label: "Account", route: "/api/mastodon/account" },
+          { label: "Post dry-run", route: "/api/mastodon/post", method: "POST", body: { text: "Social Cues Mastodon post readiness check.", live: false } }
         ]
       },
       {
@@ -4942,6 +4988,8 @@
         youtube: "Searchable title, Shorts script, authority angle",
         facebook: "Community framing, local trust, page-safe CTA",
         x: "Signal-first post, build-in-public thread seed",
+        bluesky: "Open-social post, conversation prompt, link-friendly update",
+        mastodon: "Federated community post, content warning only when needed, reply-friendly CTA",
         google_growth: "Search topic, site/profile proof, analytics hypothesis",
         google_business: "Local update, offer or service area, review-safe CTA",
         pinterest: "Evergreen visual concept, board fit, search phrase",
@@ -6394,7 +6442,7 @@
     function visibleCreationPlatforms() {
       const active = activeWorkspacePlatformIds();
       const visible = platforms.filter(platform => !platform.accountOnly && active.has(platform.id));
-      return visible.length ? visible : platforms.filter(platform => ["facebook", "instagram", "threads", "youtube", "tiktok", "x"].includes(platform.id));
+      return visible.length ? visible : platforms.filter(platform => ["facebook", "instagram", "threads", "youtube", "tiktok", "x", "bluesky", "mastodon"].includes(platform.id));
     }
 
     function providerSourceIsActive(provider = "") {
@@ -7342,6 +7390,14 @@
         startProviderOAuth("x", "x");
         return;
       }
+      if (SERVER_MODE && platform === "bluesky") {
+        startProviderOAuth("bluesky", "bluesky");
+        return;
+      }
+      if (SERVER_MODE && platform === "mastodon") {
+        startProviderOAuth("mastodon", "mastodon");
+        return;
+      }
       if (SERVER_MODE && platform === "pinterest") {
         startProviderOAuth("pinterest", "pinterest");
         return;
@@ -8143,13 +8199,13 @@
     }
 
     const quickPostDistributionPlatformIds = [
-      "facebook", "instagram", "threads", "youtube", "tiktok", "x",
+      "facebook", "instagram", "threads", "youtube", "tiktok", "x", "bluesky", "mastodon",
       "reddit", "patreon", "linkedin", "pinterest", "discord",
       "google_business", "shopify", "etsy", "twitch"
     ];
 
     const quickPostNativeQueuePlatformIds = new Set([
-      "facebook", "instagram", "threads", "youtube", "tiktok", "x", "linkedin", "discord"
+      "facebook", "instagram", "threads", "youtube", "tiktok", "x", "bluesky", "mastodon", "linkedin", "discord"
     ]);
 
     function quickPostDeliveryMode(platformId = "", account = null) {
@@ -8944,12 +9000,14 @@
         const assets = healthResponse.ok
           ? await healthResponse.json()
           : await authedFetch("/api/meta/assets").then(response => response.json());
-        const [diagnosticResponse, metaOAuthResponse, instagramAssetsResponse, threadsResponse, xResponse, tiktokResponse, youtubeResponse, pinterestResponse, canvaResponse, shopifyResponse, etsyResponse, linkedinResponse, linkedinPostsResponse, linkedinCommentsResponse, linkedinAnalyticsResponse, linkedinWebhookResponse, patreonResponse, patreonIdentityResponse, patreonCampaignsResponse, patreonMembersResponse, patreonPostsResponse, patreonWebhookResponse, twitchResponse, discordResponse, discordBotResponse, discordCommandsStatusResponse, discordCommandsResponse, discordPreflightResponse, manychatResponse, elevenlabsResponse, heygenResponse, heygenJobsResponse, heygenVersionsResponse, opusclipResponse, redditResponse, googleSuiteResponse, googleBusinessResponse, providerTruthResponse, acceptanceLedgerResponse, providerAssetMapResponse, providerAccountsResponse, connectionLogResponse, oauthDebugLogResponse, ownershipQueueResponse, providerStateResponse, publishQueueResponse, analyticsSnapshotsResponse, automationResponse, integrationsResponse, securityResponse, capabilityDepthResponse, setupFieldsResponse, testPanelResponse, metaCommentsResponse, metaMessagesResponse, youtubeCommentsResponse, threadsReactionsResponse, threadsInsightsResponse, xEngagementResponse, xEngagementLiveResponse, discordCommunityResponse, discordMessagesResponse, renderJobsResponse, adsFundingResponse] = await Promise.all([
+        const [diagnosticResponse, metaOAuthResponse, instagramAssetsResponse, threadsResponse, xResponse, blueskyResponse, mastodonResponse, tiktokResponse, youtubeResponse, pinterestResponse, canvaResponse, shopifyResponse, etsyResponse, linkedinResponse, linkedinPostsResponse, linkedinCommentsResponse, linkedinAnalyticsResponse, linkedinWebhookResponse, patreonResponse, patreonIdentityResponse, patreonCampaignsResponse, patreonMembersResponse, patreonPostsResponse, patreonWebhookResponse, twitchResponse, discordResponse, discordBotResponse, discordCommandsStatusResponse, discordCommandsResponse, discordPreflightResponse, manychatResponse, elevenlabsResponse, heygenResponse, heygenJobsResponse, heygenVersionsResponse, opusclipResponse, redditResponse, googleSuiteResponse, googleBusinessResponse, providerTruthResponse, acceptanceLedgerResponse, providerAssetMapResponse, providerAccountsResponse, connectionLogResponse, oauthDebugLogResponse, ownershipQueueResponse, providerStateResponse, publishQueueResponse, analyticsSnapshotsResponse, automationResponse, integrationsResponse, securityResponse, capabilityDepthResponse, setupFieldsResponse, testPanelResponse, metaCommentsResponse, metaMessagesResponse, youtubeCommentsResponse, threadsReactionsResponse, threadsInsightsResponse, xEngagementResponse, xEngagementLiveResponse, discordCommunityResponse, discordMessagesResponse, renderJobsResponse, adsFundingResponse] = await Promise.all([
           authedFetch("/api/meta/diagnostic-agent"),
           authedFetch("/api/oauth/meta/status"),
           authedFetch("/api/meta/instagram/accounts"),
           authedFetch("/api/oauth/threads/status"),
           authedFetch("/api/x/account"),
+          authedFetch("/api/oauth/bluesky/status"),
+          authedFetch("/api/oauth/mastodon/status"),
           authedFetch("/api/short-video/account"),
           authedFetch("/api/youtube/account"),
           authedFetch("/api/pinterest/readiness"),
@@ -9021,6 +9079,8 @@
         const instagramAssets = await readRouteJson(instagramAssetsResponse);
         const threadsStatus = await readRouteJson(threadsResponse);
         const xStatus = await readRouteJson(xResponse);
+        const blueskyStatus = await readRouteJson(blueskyResponse);
+        const mastodonStatus = await readRouteJson(mastodonResponse);
         const tiktokStatus = await readRouteJson(tiktokResponse);
         const youtubeStatus = await readRouteJson(youtubeResponse);
         const pinterestStatus = await readRouteJson(pinterestResponse);
@@ -9098,6 +9158,10 @@
           threadsInsights,
           xAccount: xStatus?.account || null,
           xStatus,
+          blueskyAccount: blueskyStatus?.account || null,
+          blueskyStatus,
+          mastodonAccount: mastodonStatus?.account || null,
+          mastodonStatus,
           tiktokAccount: tiktokStatus?.account || null,
           tiktokStatus,
           youtubeAccount: youtubeStatus?.account || null,
@@ -14562,7 +14626,7 @@
     }
 
     const customerAccountPlatformIds = new Set([
-      "facebook", "instagram", "threads", "youtube", "x", "tiktok",
+      "facebook", "instagram", "threads", "youtube", "x", "bluesky", "mastodon", "tiktok",
       "google_growth", "google_business", "pinterest", "canva", "shopify", "etsy", "linkedin", "patreon", "twitch", "discord", "comment_to_dm", "elevenlabs", "heygen", "opusclip", "reddit"
     ]);
 
@@ -15588,6 +15652,46 @@
         };
       }
 
+      if (platform.id === "bluesky") {
+        const blueskyAccount = metaState.blueskyStatus?.connected === false || metaState.blueskyStatus?.refreshError ? null : (metaState.blueskyAccount || account);
+        if (blueskyAccount && (blueskyAccount.connected || isRealConnectedAccount(blueskyAccount))) {
+          return {
+            label: "connected",
+            pill: "published",
+            detail: `${blueskyAccount.handle || blueskyAccount.displayName || "Bluesky account"} is authenticated with AT Protocol OAuth.`,
+            tags: ["AT Protocol OAuth", "PKCE", "DPoP", blueskyAccount.handle || "profile"],
+            connectRoute: "/api/oauth/bluesky/start"
+          };
+        }
+        return {
+          label: metaState.blueskyStatus?.refreshError ? "needs reconnect" : "needs OAuth",
+          pill: metaState.blueskyStatus?.refreshError ? "revision" : "draft",
+          detail: "Connect Bluesky with one click. A handle is optional and no developer portal registration is required.",
+          tags: ["AT Protocol OAuth", "/api/oauth/bluesky/start"],
+          connectRoute: "/api/oauth/bluesky/start"
+        };
+      }
+
+      if (platform.id === "mastodon") {
+        const mastodonAccount = metaState.mastodonStatus?.connected === false ? null : (metaState.mastodonAccount || account);
+        if (mastodonAccount && (mastodonAccount.connected || isRealConnectedAccount(mastodonAccount))) {
+          return {
+            label: "connected",
+            pill: "published",
+            detail: `${mastodonAccount.handle || mastodonAccount.displayName || "Mastodon account"} is authenticated on ${mastodonAccount.instanceOrigin || "the selected instance"}.`,
+            tags: ["Dynamic OAuth", mastodonAccount.instanceOrigin || "mastodon.social"],
+            connectRoute: "/api/oauth/mastodon/start"
+          };
+        }
+        return {
+          label: "needs OAuth",
+          pill: "draft",
+          detail: "Connect Mastodon with one click. Social Cues defaults to mastodon.social and registers the app on that instance automatically.",
+          tags: ["Dynamic OAuth", "/api/oauth/mastodon/start"],
+          connectRoute: "/api/oauth/mastodon/start"
+        };
+      }
+
       if (platform.id === "facebook") {
         const publish = capabilityById("facebook_pages_publish");
         const insights = capabilityById("facebook_pages_insights");
@@ -16279,6 +16383,8 @@
         instagram: ["/api/meta/instagram/accounts", "/api/oauth/meta/status", "/api/meta/assets"],
         threads: ["/api/oauth/threads/status"],
         x: ["/api/x/account", "/api/oauth/x/status"],
+        bluesky: ["/api/bluesky/account", "/api/oauth/bluesky/status"],
+        mastodon: ["/api/mastodon/account", "/api/oauth/mastodon/status"],
         tiktok: ["/api/short-video/account", "/api/oauth/tiktok/status"],
         youtube: ["/api/youtube/account", "/api/oauth/youtube/status"],
         pinterest: ["/api/pinterest/readiness", "/api/oauth/pinterest/status"],
@@ -16299,6 +16405,8 @@
     function providerStatusStatePatch(provider, data) {
       const key = String(provider || "").toLowerCase();
       if (key === "x") return { xAccount: data.account || null, xStatus: data };
+      if (key === "bluesky") return { blueskyAccount: data.account || null, blueskyStatus: data };
+      if (key === "mastodon") return { mastodonAccount: data.account || null, mastodonStatus: data };
       if (key === "tiktok") return { tiktokAccount: data.account || null, tiktokStatus: data };
       if (key === "youtube") return { youtubeAccount: data.account || null, youtubeStatus: data };
       if (key === "threads") return { threadsStatus: data };

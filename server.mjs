@@ -131,6 +131,31 @@ import {
   createOpusClipApplication,
   sanitizeOpusClipApplicationError
 } from "./opusclip-application.mjs";
+import {
+  blueskyClientMetadata,
+  blueskyTokenExpiry,
+  createBlueskyPkce,
+  createBlueskyPost,
+  discoverBlueskyAuthorizationServer,
+  exchangeBlueskyAuthorizationCode,
+  fetchBlueskyProfile,
+  generateBlueskyDpopKeyPair,
+  pushBlueskyAuthorizationRequest,
+  refreshBlueskyAccessToken,
+  resolveBlueskyIdentity,
+  sanitizeBlueskyOAuthError
+} from "./bluesky-oauth.mjs";
+import {
+  createMastodonPkce,
+  createMastodonStatus,
+  exchangeMastodonAuthorizationCode,
+  mastodonAuthorizationUrl,
+  mastodonTokenExpiry,
+  normalizeMastodonInstance,
+  registerMastodonApp,
+  sanitizeMastodonOAuthError,
+  verifyMastodonCredentials
+} from "./mastodon-oauth.mjs";
 import { maintainWorkerRuns, workerRunMaintenanceTimeoutMs } from "./worker-run-maintenance.mjs";
 import http from "node:http";
 import crypto from "node:crypto";
@@ -991,6 +1016,8 @@ const platforms = [
   { id: "youtube", name: "YouTube", fit: "Search and authority", bestTime: "12:30 PM", tags: ["AI tools", "creator workflow", "social media automation", "small business software"] },
   { id: "facebook", name: "Facebook", fit: "Community and local trust", bestTime: "8:10 AM", tags: ["#SmallBusiness", "#MarketingTools", "#ContentPlanning"] },
   { id: "x", name: "X", fit: "Signal and conversation", bestTime: "9:05 AM", tags: ["#buildinpublic", "#AI", "#SaaS"] },
+  { id: "bluesky", name: "Bluesky", fit: "Open social conversation and link posts", bestTime: "9:20 AM", tags: ["#bluesky", "#buildinpublic", "#opensocial"] },
+  { id: "mastodon", name: "Mastodon", fit: "Federated community posts and conversation", bestTime: "8:40 AM", tags: ["#mastodon", "#fediverse", "#opensocial"] },
   { id: "google_growth", name: "Google Growth Suite", fit: "Search, site, profile, ads, and channel feedback", bestTime: "11:00 AM", tags: ["YouTube", "Business Profile", "Search Console", "GA4", "Google Ads"] },
   { id: "google_business", name: "Google Business Profile", fit: "Local trust, profile posts, reviews, and location media", bestTime: "9:30 AM", tags: ["business.manage", "reviews", "local profile", "offers"] },
   { id: "pinterest", name: "Pinterest", fit: "Evergreen discovery and visual intent", bestTime: "7:25 PM", tags: ["creator workflow", "visual search", "evergreen content", "campaign pins"] },
@@ -1344,6 +1371,8 @@ function providerSetupFields() {
     "meta",
     "threads",
     "x",
+    "bluesky",
+    "mastodon",
     "tiktok",
     "youtube",
     "google_business",
@@ -1680,6 +1709,8 @@ const providerTruthRoutes = {
   youtube: { connect: "/api/oauth/youtube/start", status: "/api/youtube/account" },
   facebook: { connect: "/api/oauth/meta/start?platform=facebook&testing=pages", status: "/api/meta/assets" },
   x: { connect: "/api/oauth/x/start", status: "/api/x/account" },
+  bluesky: { connect: "/api/oauth/bluesky/start", status: "/api/oauth/bluesky/status" },
+  mastodon: { connect: "/api/oauth/mastodon/start", status: "/api/oauth/mastodon/status" },
   google_growth: { connect: "/api/oauth/youtube/start", status: "/api/google/growth-suite" },
   google_business: { connect: "/api/oauth/youtube/start?service=business", status: "/api/google/business/readiness" },
   pinterest: { connect: "/api/oauth/pinterest/start", status: "/api/pinterest/readiness" },
@@ -1763,7 +1794,9 @@ function providerIdentityEvidence(account = {}) {
     etsy: value => /^\d{5,}$/.test(value),
     patreon: value => /^[A-Za-z0-9_-]{2,}$/.test(value),
     manychat: value => /^\d{5,}$/.test(value) || Boolean(value),
-    shopify: value => /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/i.test(value)
+    shopify: value => /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/i.test(value),
+    bluesky: value => /^did:(?:plc|web):[A-Za-z0-9._:%-]+$/.test(value),
+    mastodon: value => /^[A-Za-z0-9_-]{1,64}$/.test(value)
   };
   const verified = validators[platform] ? validators[platform](providerAccountId) : true;
   return { verified, reason: verified ? "verified-provider-identity" : "invalid-provider-identity", platform, providerAccountId };
@@ -1804,7 +1837,7 @@ function bestProviderAccountFromList(accounts = [], platform = "") {
 const selectableProviderPlatforms = new Set([
   "facebook", "instagram", "threads", "youtube", "x", "tiktok", "pinterest",
   "twitch", "discord", "etsy", "shopify", "canva", "linkedin", "patreon",
-  "google_business"
+  "google_business", "bluesky", "mastodon"
 ]);
 
 function canonicalProviderAssetPlatform(platform = "") {
@@ -4013,6 +4046,8 @@ function providerAssetKind(providerId = "") {
     threads: "Threads profile",
     youtube: "YouTube channel",
     x: "X profile",
+    bluesky: "Bluesky profile",
+    mastodon: "Mastodon account",
     tiktok: "TikTok profile",
     pinterest: "Pinterest profile/boards",
     canva: "Canva user/design workspace",
@@ -4046,6 +4081,8 @@ function providerEndUserSetupNote(providerId = "", row = {}, account = null) {
     tiktok: "Connect the TikTok profile that will appear publicly on published videos.",
     twitch: "Connect the Twitch channel that owns clips, VODs, and live-signal context.",
     x: "Connect the X profile that should appear as the public posting identity.",
+    bluesky: "Connect the Bluesky profile that should publish. A handle is optional; Social Cues defaults to bsky.social.",
+    mastodon: "Connect the Mastodon account on the intended instance. Social Cues defaults to mastodon.social.",
     reddit: "Install or authorize the Reddit app/community lane after Devvit and commercial-use approval are ready.",
     comment_to_dm: "Connect Facebook Page or Instagram Login before Comment-to-DM Private Replies can run.",
     manychat: "ManyChat was replaced by native Meta / Instagram Comment-to-DM. Connect Facebook or Instagram instead.",
@@ -6844,8 +6881,8 @@ const workspaceScopedCollectionKeys = ["campaigns", "quickPosts", "actions", "pr
 const serverRetainedWorkspaceCollectionKeys = new Set(["mediaAssets", "mediaRenderJobs", "publishQueue", "analyticsSnapshots", "providerStateSnapshots"]);
 const serverOwnedCommentToDmRuntimeKey = "commentToDmRuntime";
 const serverOwnedElevenlabsTtsUsageKey = ELEVENLABS_TTS_USAGE_KEY;
-const sharedRegistryKeys = ["authUsers", "authPromoClaims", "deviceSessions", "oauthStates", "oauthConsumedStates", "heygenOAuthStates", "heygenOAuthClient", "opusclipOAuthStates", "opusclipOAuthClient", "oauthEvents", "metaDeletionRequests", "billing", "integrations"];
-const remoteMcpOAuthRegistryKeys = Object.freeze(["heygenOAuthStates", "heygenOAuthClient", "opusclipOAuthStates", "opusclipOAuthClient"]);
+const sharedRegistryKeys = ["authUsers", "authPromoClaims", "deviceSessions", "oauthStates", "oauthConsumedStates", "heygenOAuthStates", "heygenOAuthClient", "opusclipOAuthStates", "opusclipOAuthClient", "blueskyOAuthStates", "blueskyDpopKeys", "mastodonOAuthStates", "mastodonOAuthClients", "oauthEvents", "metaDeletionRequests", "billing", "integrations"];
+const remoteMcpOAuthRegistryKeys = Object.freeze(["heygenOAuthStates", "heygenOAuthClient", "opusclipOAuthStates", "opusclipOAuthClient", "blueskyOAuthStates", "blueskyDpopKeys", "mastodonOAuthStates", "mastodonOAuthClients"]);
 
 function copyRemoteMcpOAuthRegistryKeys(target = {}, source = {}) {
   for (const key of remoteMcpOAuthRegistryKeys) {
@@ -6896,6 +6933,8 @@ function blankClientIntegrations() {
     snapchat: "Approval-gated backlog",
     twitch: "Developer app setup pending",
     pinterest: "Developer app pending",
+    bluesky: "AT Protocol OAuth ready",
+    mastodon: "Dynamic instance OAuth ready",
     canva: "MFA / developer integration pending",
     heygen: "Domain approval and MCP OAuth registration pending",
     opusclip: "Remote MCP OAuth discovery pending",
@@ -7105,6 +7144,10 @@ function safeWorkspaceSnapshot(model, user = {}) {
   delete safe.heygenOAuthClient;
   delete safe.opusclipOAuthStates;
   delete safe.opusclipOAuthClient;
+  delete safe.blueskyOAuthStates;
+  delete safe.blueskyDpopKeys;
+  delete safe.mastodonOAuthStates;
+  delete safe.mastodonOAuthClients;
   delete safe.oauthEvents;
   delete safe.metaDeletionRequests;
   safe.workspaceModel = {
@@ -7851,6 +7894,10 @@ async function clearNormalizedProviderRowsForPlatform(user = {}, platform = "") 
       headers: { Prefer: "return=minimal" }
     });
   }
+  await optionalSupabaseRequest(`/provider_tokens?workspace_id=eq.${encodeURIComponent(workspaceId)}&user_id=eq.${encodeURIComponent(ownerUserId)}&provider=eq.${encodeURIComponent(platform)}`, {
+    method: "DELETE",
+    headers: { Prefer: "return=minimal" }
+  });
   await optionalSupabaseRequest(`/connected_accounts?workspace_id=eq.${encodeURIComponent(workspaceId)}&user_id=eq.${encodeURIComponent(ownerUserId)}&platform=eq.${encodeURIComponent(platform)}`, {
     method: "DELETE",
     headers: { Prefer: "return=minimal" }
@@ -7929,6 +7976,7 @@ async function supabaseGetWorkspaceModel(user = {}, sharedModel = null) {
       quarantinedAt: new Date().toISOString()
     };
     await rehydrateProviderTokenAccounts(clean, user);
+    rehydrateBlueskyDpopKeys(clean, user);
     const devices = await normalizedDeviceSessionsForUser(supabaseUserIdForUser(user));
     replaceUserDeviceSessions(clean, user.id, devices);
     await mirrorWorkspaceModel(clean, user);
@@ -7938,6 +7986,7 @@ async function supabaseGetWorkspaceModel(user = {}, sharedModel = null) {
   const model = mergeWorkspaceRuntimeFields(snapshot, sharedModel || {}, user);
   try {
     await rehydrateProviderTokenAccounts(model, user);
+    rehydrateBlueskyDpopKeys(model, user);
   } catch (error) {
     lastPersistence = { driver: "supabase", ok: false, message: `provider token rehydrate failed: ${error.message}` };
     console.warn(JSON.stringify({
@@ -8108,6 +8157,8 @@ function isRealConnectedAccount(account) {
   if (account.platform === "instagram") return ["meta", "instagram"].includes(account.oauthProvider) && hasStoredToken(account) && identityVerified;
   if (account.platform === "threads") return account.oauthProvider === "threads" && hasStoredToken(account) && identityVerified;
   if (account.platform === "x") return account.oauthProvider === "x" && hasStoredToken(account) && identityVerified;
+  if (account.platform === "bluesky") return account.oauthProvider === "bluesky" && hasStoredToken(account) && identityVerified;
+  if (account.platform === "mastodon") return account.oauthProvider === "mastodon" && hasStoredToken(account) && identityVerified;
   return hasStoredToken(account) && identityVerified;
 }
 
@@ -8461,7 +8512,8 @@ const anonymousApiGetPaths = new Set([
   "/api/meta/deauthorize",
   "/api/meta/webhook",
   "/api/comment-to-dm/readiness",
-  "/api/manychat/readiness"
+  "/api/manychat/readiness",
+  "/api/oauth/bluesky/client-metadata.json"
 ]);
 
 const anonymousApiPostPaths = new Set([
@@ -10912,6 +10964,238 @@ function decryptedToken(record) {
   } catch {
     return "";
   }
+}
+
+function blueskyPublicOrigin() {
+  return configuredPublicBaseUrl(publicAppUrl);
+}
+
+function blueskyRedirectUri() {
+  return `${blueskyPublicOrigin()}/api/oauth/bluesky/callback`;
+}
+
+function mastodonRedirectUri() {
+  return `${configuredPublicBaseUrl(publicAppUrl)}/api/oauth/mastodon/callback`;
+}
+
+function blueskyClientMetadataResponse(res, origin = blueskyPublicOrigin()) {
+  const body = JSON.stringify(blueskyClientMetadata(origin));
+  res.writeHead(200, {
+    "Content-Type": "application/json",
+    "Cache-Control": "no-store",
+    "Content-Length": Buffer.byteLength(body)
+  });
+  res.end(body);
+}
+
+function encryptedJson(value) {
+  return encryptedToken(JSON.stringify(value || {}));
+}
+
+function decryptedJson(record) {
+  const text = decryptedToken(record);
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+function pruneOAuthLedger(list = []) {
+  return (Array.isArray(list) ? list : []).filter(item => Date.parse(item?.expiresAt || "") > Date.now()).slice(-200);
+}
+
+function tokenForBlueskyAccount(account) {
+  return decryptedToken(account?.credential);
+}
+
+function blueskyDpopRegistry(model = {}) {
+  if (!model.blueskyDpopKeys || typeof model.blueskyDpopKeys !== "object" || Array.isArray(model.blueskyDpopKeys)) {
+    model.blueskyDpopKeys = {};
+  }
+  return model.blueskyDpopKeys;
+}
+
+function blueskyDpopRegistryId(user = {}, account = {}) {
+  const workspaceId = account.workspaceId || workspaceIdForUser(user) || "";
+  const providerAccountId = String(account.providerAccountId || "");
+  return workspaceId && providerAccountId ? `${workspaceId}:${providerAccountId}` : "";
+}
+
+function storeBlueskyDpopKey(model, user, account) {
+  const id = blueskyDpopRegistryId(user, account);
+  if (!id || !account?.dpopPrivateJwk) return;
+  blueskyDpopRegistry(model)[id] = cloneJson(account.dpopPrivateJwk);
+}
+
+function clearBlueskyDpopKey(model, user, account = {}) {
+  const registry = blueskyDpopRegistry(model);
+  const id = blueskyDpopRegistryId(user, account);
+  if (id) delete registry[id];
+}
+
+function rehydrateBlueskyDpopKeys(model = {}, user = {}) {
+  const registry = model.blueskyDpopKeys && typeof model.blueskyDpopKeys === "object" ? model.blueskyDpopKeys : {};
+  for (const account of model.connectedAccounts || []) {
+    if (account?.platform !== "bluesky" || account.dpopPrivateJwk || !account.providerAccountId) continue;
+    const id = blueskyDpopRegistryId(user, account);
+    const stored = id ? registry[id] : null;
+    if (stored) account.dpopPrivateJwk = cloneJson(stored);
+  }
+  return model;
+}
+
+function dpopKeyForBlueskyAccount(account, model = null, user = {}) {
+  const direct = decryptedJson(account?.dpopPrivateJwk);
+  if (direct) return direct;
+  if (!model || !account?.providerAccountId) return null;
+  const registry = model.blueskyDpopKeys && typeof model.blueskyDpopKeys === "object" ? model.blueskyDpopKeys : {};
+  return decryptedJson(registry[blueskyDpopRegistryId(user, account)]);
+}
+
+async function refreshBlueskyAccount(model, account, user = null) {
+  const refreshToken = decryptedToken(account?.refreshCredential);
+  const privateJwk = dpopKeyForBlueskyAccount(account, model, user || {});
+  if (!refreshToken || !privateJwk || !account?.tokenEndpoint) throw new Error("Bluesky refresh material is missing.");
+  const token = await refreshBlueskyAccessToken({
+    tokenEndpoint: account.tokenEndpoint,
+    clientId: `${blueskyPublicOrigin()}/api/oauth/bluesky/client-metadata.json`,
+    refreshToken,
+    privateJwk,
+    fetchImpl: (...args) => fetch(...args)
+  });
+  account.credential = encryptedToken(token.access_token);
+  if (token.refresh_token) account.refreshCredential = encryptedToken(token.refresh_token);
+  account.tokenExpiresAt = blueskyTokenExpiry(token.expires_in);
+  account.credentialUpdatedAt = new Date().toISOString();
+  account.connectionEvidence = "Bluesky access token refreshed server-side.";
+  if (user?.id) await saveModelForUser(model, user);
+  return account;
+}
+
+async function usableBlueskyAccount(model, options = {}) {
+  const account = usableProviderAccount(model, "bluesky", { user: options.user || null });
+  if (!account) return null;
+  if (tokenExpiresSoon(account.tokenExpiresAt) || !tokenForBlueskyAccount(account)) {
+    if (!options.refresh) return account;
+    return refreshBlueskyAccount(model, account, options.user || null);
+  }
+  return account;
+}
+
+function tokenForMastodonAccount(account) {
+  return decryptedToken(account?.credential);
+}
+
+async function usableMastodonAccount(model, options = {}) {
+  return usableProviderAccount(model, "mastodon", { user: options.user || null });
+}
+
+async function issueBlueskyOAuth({ model, session, url }) {
+  const origin = blueskyPublicOrigin();
+  const metadata = blueskyClientMetadata(origin);
+  const identity = await resolveBlueskyIdentity({
+    handleOrDid: url.searchParams.get("handle") || url.searchParams.get("did") || "",
+    pdsUrl: url.searchParams.get("pds") || "",
+    fetchImpl: (...args) => fetch(...args)
+  });
+  const discovery = await discoverBlueskyAuthorizationServer({
+    pdsUrl: identity.pdsUrl,
+    fetchImpl: (...args) => fetch(...args)
+  });
+  const pkce = createBlueskyPkce();
+  const dpop = generateBlueskyDpopKeyPair();
+  const state = createOAuthState(model, "bluesky", "bluesky", {
+    ...oauthOwnerFields(session),
+    redirectUri: metadata.redirect_uris[0]
+  }, { opaque: true });
+  const pushed = await pushBlueskyAuthorizationRequest({
+    discovery,
+    clientId: metadata.client_id,
+    redirectUri: metadata.redirect_uris[0],
+    state,
+    codeChallenge: pkce.challenge,
+    privateJwk: dpop.privateJwk,
+    loginHint: identity.loginHint,
+    fetchImpl: (...args) => fetch(...args)
+  });
+  model.blueskyOAuthStates = pruneOAuthLedger(model.blueskyOAuthStates);
+  model.blueskyOAuthStates.push({
+    id: state,
+    provider: "bluesky",
+    state,
+    codeVerifier: encryptedToken(pkce.verifier),
+    dpopPrivateJwk: encryptedJson(dpop.privateJwk),
+    did: identity.did,
+    handle: identity.handle,
+    pdsUrl: discovery.pdsUrl,
+    issuer: discovery.issuer,
+    tokenEndpoint: discovery.tokenEndpoint,
+    authorizationEndpoint: discovery.authorizationEndpoint,
+    parEndpoint: discovery.parEndpoint,
+    clientId: metadata.client_id,
+    redirectUri: metadata.redirect_uris[0],
+    expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString()
+  });
+  return { state, authorizationUrl: pushed.authorizationUrl };
+}
+
+async function resolveMastodonClient(model, instanceOrigin) {
+  model.mastodonOAuthClients = model.mastodonOAuthClients && typeof model.mastodonOAuthClients === "object" && !Array.isArray(model.mastodonOAuthClients)
+    ? model.mastodonOAuthClients
+    : {};
+  const cached = model.mastodonOAuthClients[instanceOrigin];
+  const redirectUri = mastodonRedirectUri();
+  if (cached?.clientId && cached?.clientSecret && cached.redirectUri === redirectUri) {
+    const secret = decryptedToken(cached.clientSecret);
+    if (secret) return { clientId: cached.clientId, clientSecret: secret, redirectUri, reused: true };
+  }
+  const registered = await registerMastodonApp({
+    instanceOrigin,
+    redirectUri,
+    website: configuredPublicBaseUrl(publicAppUrl),
+    fetchImpl: (...args) => fetch(...args)
+  });
+  model.mastodonOAuthClients[instanceOrigin] = {
+    instanceOrigin,
+    clientId: registered.clientId,
+    clientSecret: encryptedToken(registered.clientSecret),
+    redirectUri,
+    registeredAt: new Date().toISOString()
+  };
+  return { clientId: registered.clientId, clientSecret: registered.clientSecret, redirectUri, reused: false };
+}
+
+async function issueMastodonOAuth({ model, session, url }) {
+  const instanceOrigin = await normalizeMastodonInstance(url.searchParams.get("instance") || url.searchParams.get("server") || "");
+  const client = await resolveMastodonClient(model, instanceOrigin);
+  const pkce = createMastodonPkce();
+  const state = createOAuthState(model, "mastodon", "mastodon", {
+    ...oauthOwnerFields(session),
+    redirectUri: client.redirectUri
+  }, { opaque: true });
+  model.mastodonOAuthStates = pruneOAuthLedger(model.mastodonOAuthStates);
+  model.mastodonOAuthStates.push({
+    id: state,
+    provider: "mastodon",
+    state,
+    codeVerifier: encryptedToken(pkce.verifier),
+    instanceOrigin,
+    clientId: client.clientId,
+    redirectUri: client.redirectUri,
+    expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString()
+  });
+  return {
+    state,
+    authorizationUrl: mastodonAuthorizationUrl({
+      instanceOrigin,
+      clientId: client.clientId,
+      redirectUri: client.redirectUri,
+      state,
+      codeChallenge: pkce.challenge
+    })
+  };
 }
 
 const heygenOAuthClient = createHeyGenOAuthClient({
@@ -17617,7 +17901,7 @@ const sensitivePublicAccountKeys = new Set([
   "encryptedtoken", "encryptedcredential", "encryptedrefreshtoken", "clientsecret", "appsecret", "codeverifier",
   "password", "sessiontoken", "sessiontokenhash", "authorization", "cookie",
   "webhooksecret", "encryptedwebhooksecret", "patreonwebhooksecret",
-  "xusage"
+  "xusage", "dpopprivatejwk", "dpopjwk", "mastodonclientsecret"
 ]);
 
 function scrubPublicAccountValue(value) {
@@ -18536,6 +18820,10 @@ function publicModel(model, session = null) {
   delete safe.heygenOAuthClient;
   delete safe.opusclipOAuthStates;
   delete safe.opusclipOAuthClient;
+  delete safe.blueskyOAuthStates;
+  delete safe.blueskyDpopKeys;
+  delete safe.mastodonOAuthStates;
+  delete safe.mastodonOAuthClients;
   delete safe.oauthEvents;
   if (Array.isArray(safe.metaDeletionRequests)) {
     safe.metaDeletionRequests = safe.metaDeletionRequests.map(item => ({
@@ -18570,7 +18858,7 @@ function publicMetaHealth(health) {
 
 function mergeServerOnlyAccountFields(incoming, existing) {
   const merged = { ...incoming };
-  for (const key of ["credential", "refreshCredential", "token", "accessToken", "refreshToken", "oauthCode", "tokenType", "tokenExpiresAt", "webhookSecret"]) {
+  for (const key of ["credential", "refreshCredential", "token", "accessToken", "refreshToken", "oauthCode", "tokenType", "tokenExpiresAt", "webhookSecret", "dpopPrivateJwk", "pdsUrl", "authServerIssuer", "tokenEndpoint", "instanceOrigin"]) {
     if (existing?.[key] && !merged[key]) merged[key] = existing[key];
   }
   // X Pay-Per-Use counters are server-owned. A browser save must never zero or rewrite them.
@@ -23491,6 +23779,47 @@ async function attemptQueuedVariantPublish(model, item, options = {}) {
       return { ok: true, provider: "x", dryRun: false, response, providerPostId, cost, usage: xWorkspaceGuardStatus(account), ...base };
     }
 
+    if (item.variant.platform === "bluesky") {
+      let account = null;
+      try {
+        account = await usableBlueskyAccount(model, { refresh: true, user: options.user || null });
+      } catch (error) {
+        return publishBlocked("bluesky", item, `Reconnect Bluesky OAuth before Social Cues can publish. ${error.message}`, { connectRoute: "/api/oauth/bluesky/start" });
+      }
+      if (!account || !isRealConnectedAccount(account) || !tokenForBlueskyAccount(account)) {
+        return publishBlocked("bluesky", item, "Connect Bluesky OAuth before Social Cues can publish.", { connectRoute: "/api/oauth/bluesky/start" });
+      }
+      if (!textValue) return publishBlocked("bluesky", item, "Bluesky post text is empty.");
+      if (!live) return { ok: true, provider: "bluesky", dryRun: true, account: publicAccount(account), wouldPost: { text: textValue }, ...base };
+      const posted = await createBlueskyPost({
+        pdsUrl: account.pdsUrl,
+        did: account.providerAccountId,
+        accessToken: tokenForBlueskyAccount(account),
+        privateJwk: dpopKeyForBlueskyAccount(account, model, options.user || {}),
+        text: textValue,
+        fetchImpl: (...args) => fetch(...args)
+      });
+      return { ok: true, provider: "bluesky", dryRun: false, response: posted, providerPostId: posted.uri, ...base };
+    }
+
+    if (item.variant.platform === "mastodon") {
+      const account = usableProviderAccount(model, "mastodon", { user: options.user || null });
+      if (!account || !isRealConnectedAccount(account) || !tokenForMastodonAccount(account)) {
+        return publishBlocked("mastodon", item, "Connect Mastodon OAuth before Social Cues can publish.", { connectRoute: "/api/oauth/mastodon/start" });
+      }
+      if (!textValue) return publishBlocked("mastodon", item, "Mastodon post text is empty.");
+      if (!live) return { ok: true, provider: "mastodon", dryRun: true, account: publicAccount(account), wouldPost: { text: textValue, visibility: "public" }, ...base };
+      const posted = await createMastodonStatus({
+        instanceOrigin: account.instanceOrigin,
+        accessToken: tokenForMastodonAccount(account),
+        status: textValue,
+        visibility: "public",
+        idempotencyKey: publishIdempotencyKey(item),
+        fetchImpl: (...args) => fetch(...args)
+      });
+      return { ok: true, provider: "mastodon", dryRun: false, response: posted, providerPostId: String(posted.id), ...base };
+    }
+
     if (item.variant.platform === "discord") {
       const account = options.providerAccount
         ? options.providerAccount
@@ -24173,6 +24502,60 @@ async function route(req, res) {
         symptom: "URL Blocked: This redirect failed because the redirect URI is not whitelisted."
       },
       setupNote: "Threads derives account authorization from Instagram/Meta identity, but it still requires its own exact callback URL to be whitelisted before OAuth can return to Social Cues."
+    });
+  }
+
+  if (url.pathname === "/api/oauth/bluesky/client-metadata.json" && req.method === "GET") {
+    return blueskyClientMetadataResponse(res, blueskyPublicOrigin());
+  }
+
+  if (url.pathname === "/api/oauth/bluesky/status" && req.method === "GET") {
+    const sharedModel = await getModel();
+    const session = await sessionFromRequest(sharedModel, req);
+    const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    let account = null;
+    let refreshError = null;
+    if (session?.user) {
+      try {
+        account = await usableBlueskyAccount(model, { refresh: true, user: session.user });
+      } catch (error) {
+        refreshError = error.message;
+        account = usableProviderAccount(model, "bluesky", { user: session.user });
+      }
+    }
+    const connectionState = providerAccountConnectionState(account);
+    return json(res, 200, {
+      ok: true,
+      configured: true,
+      connected: connectionState.connected,
+      account: account ? publicAccount(account) : null,
+      connectionState,
+      refreshError,
+      redirectUri: blueskyRedirectUri(),
+      clientMetadataUrl: `${blueskyPublicOrigin()}/api/oauth/bluesky/client-metadata.json`,
+      connectPath: "/api/oauth/bluesky/start",
+      scopes: ["atproto", "transition:generic"],
+      zeroPortalRegistration: true
+    });
+  }
+
+  if (url.pathname === "/api/oauth/mastodon/status" && req.method === "GET") {
+    const sharedModel = await getModel();
+    const session = await sessionFromRequest(sharedModel, req);
+    const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    const account = session?.user ? usableProviderAccount(model, "mastodon", { user: session.user }) : null;
+    const connectionState = providerAccountConnectionState(account);
+    return json(res, 200, {
+      ok: true,
+      configured: true,
+      connected: connectionState.connected,
+      account: account ? publicAccount(account) : null,
+      connectionState,
+      redirectUri: mastodonRedirectUri(),
+      connectPath: "/api/oauth/mastodon/start",
+      defaultInstance: "mastodon.social",
+      scopes: ["read", "write:statuses"],
+      zeroPortalRegistration: true
     });
   }
 
@@ -25871,6 +26254,26 @@ async function route(req, res) {
       }, persistence);
       state = started.state;
       authUrl = started.authorizationUrl;
+    } else if (provider === "bluesky") {
+      if (runtimeMode === "vercel" && !session?.user) return json(res, 401, { ok: false, error: "Sign in before connecting Bluesky." });
+      try {
+        const started = await issueBlueskyOAuth({ model, session, url });
+        state = started.state;
+        authUrl = started.authorizationUrl;
+      } catch (error) {
+        const failure = sanitizeBlueskyOAuthError(error);
+        return json(res, failure.status, failure);
+      }
+    } else if (provider === "mastodon") {
+      if (runtimeMode === "vercel" && !session?.user) return json(res, 401, { ok: false, error: "Sign in before connecting Mastodon." });
+      try {
+        const started = await issueMastodonOAuth({ model, session, url });
+        state = started.state;
+        authUrl = started.authorizationUrl;
+      } catch (error) {
+        const failure = sanitizeMastodonOAuthError(error);
+        return json(res, failure.status, failure);
+      }
     } else if (provider === "opusclip") {
       if (!session?.user) return json(res, 401, { ok: false, error: "Sign in before connecting OpusClip." });
       if (!hasActiveAppAccess(session.user)) return json(res, 402, { ok: false, error: "An active Social Cues subscription is required before using OpusClip." });
@@ -26038,6 +26441,262 @@ async function route(req, res) {
       provider: "threads",
       status: exchangeSucceeded ? "connected" : "error",
       title: exchangeSucceeded ? "Threads connected" : "Threads secure storage failed"
+    }), "/app");
+  }
+
+  if (url.pathname === "/api/oauth/bluesky/start" && req.method === "GET") {
+    const model = await getModel();
+    const session = await oauthStartSession(model, req);
+    if (runtimeMode === "vercel" && !session) return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then connect Bluesky from inside the app.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    try {
+      const started = await issueBlueskyOAuth({ model, session, url });
+      await saveModel(model);
+      res.writeHead(302, { Location: started.authorizationUrl });
+      return res.end();
+    } catch (error) {
+      const failure = sanitizeBlueskyOAuthError(error);
+      return html(res, failure.status, `<h1>Bluesky connection could not start</h1><p>${escapeHtml(failure.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+  }
+
+  if (url.pathname === "/api/oauth/bluesky/callback" && req.method === "GET") {
+    const error = url.searchParams.get("error_description") || url.searchParams.get("error");
+    const code = url.searchParams.get("code");
+    const state = url.searchParams.get("state") || "";
+    const iss = url.searchParams.get("iss") || "";
+    if (error) return html(res, 200, `<h1>Bluesky connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    if (!code) return html(res, 200, `<h1>No Bluesky code received</h1><p>Bluesky did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    const sharedModel = await getModel();
+    const session = await sessionFromRequest(sharedModel, req);
+    const stateCheck = consumeOAuthState(sharedModel, "bluesky", state, {
+      session,
+      allowSignedRecovery: false,
+      requireSessionOwner: true
+    });
+    if (!stateCheck.ok) {
+      if (!localWorkspacePersistence) await saveModel(sharedModel);
+      return html(res, 400, `<h1>Bluesky OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    const pending = (sharedModel.blueskyOAuthStates || []).find(item => item.state === state);
+    sharedModel.blueskyOAuthStates = (sharedModel.blueskyOAuthStates || []).filter(item => item.state !== state);
+    if (!pending) {
+      if (!localWorkspacePersistence) await saveModel(sharedModel);
+      return html(res, 400, `<h1>Bluesky OAuth state rejected</h1><p>Bluesky pending OAuth state is missing. Start the connection again.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    if (!iss || !pending.issuer || iss.replace(/\/$/, "") !== String(pending.issuer).replace(/\/$/, "")) {
+      if (!localWorkspacePersistence) await saveModel(sharedModel);
+      return html(res, 400, `<h1>Bluesky issuer rejected</h1><p>The Bluesky callback issuer is missing or did not match the discovered authorization server.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
+    if (!owner?.id) {
+      if (!localWorkspacePersistence) await saveModel(sharedModel);
+      return html(res, 400, `<h1>Bluesky workspace could not be recovered</h1><p>Sign in to Social Cues and start the Bluesky connection again from Accounts.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    const model = await modelForSession({ user: owner }, sharedModel);
+    const ownerPatch = accountOwnerPatch(owner);
+    model.connectedAccounts = model.connectedAccounts || [];
+    let account = model.connectedAccounts.find(item => item.platform === "bluesky" && ownedByUser(item, owner.id));
+    if (!account) {
+      account = { id: uid("acct"), platform: "bluesky", name: "Bluesky", handle: "", status: "not connected", connectedAt: null, ...ownerPatch };
+      model.connectedAccounts.push(account);
+    }
+    model.integrations = model.integrations || {};
+    let exchangeSucceeded = false;
+    try {
+      const privateJwk = decryptedJson(pending.dpopPrivateJwk);
+      const verifier = decryptedToken(pending.codeVerifier);
+      if (!privateJwk || !verifier) throw new Error("Bluesky PKCE or DPoP material is missing.");
+      const token = await exchangeBlueskyAuthorizationCode({
+        tokenEndpoint: pending.tokenEndpoint,
+        clientId: pending.clientId,
+        redirectUri: pending.redirectUri,
+        code,
+        codeVerifier: verifier,
+        privateJwk,
+        fetchImpl: (...args) => fetch(...args)
+      });
+      const did = String(token.sub || pending.did || "");
+      if (pending.did && did && pending.did !== did) throw new Error("Bluesky token subject did not match the resolved DID.");
+      if (!did.startsWith("did:")) throw new Error("Bluesky token exchange did not return a DID subject.");
+      const profile = await fetchBlueskyProfile({
+        pdsUrl: pending.pdsUrl,
+        did,
+        accessToken: token.access_token,
+        privateJwk,
+        fetchImpl: (...args) => fetch(...args)
+      });
+      account.status = "connected";
+      account.handle = profile.handle ? `@${String(profile.handle).replace(/^@/, "")}` : did;
+      account.name = profile.displayName || account.handle || "Bluesky";
+      account.displayName = profile.displayName || account.name;
+      account.connectedAt = new Date().toISOString();
+      account.oauthProvider = "bluesky";
+      Object.assign(account, ownerPatch);
+      account.providerAccountId = did;
+      account.scopes = ["atproto", "transition:generic"];
+      account.credential = encryptedToken(token.access_token);
+      if (token.refresh_token) account.refreshCredential = encryptedToken(token.refresh_token);
+      account.dpopPrivateJwk = encryptedJson(privateJwk);
+      storeBlueskyDpopKey(sharedModel, owner, account);
+      storeBlueskyDpopKey(model, owner, account);
+      account.pdsUrl = pending.pdsUrl;
+      account.authServerIssuer = pending.issuer;
+      account.tokenEndpoint = pending.tokenEndpoint;
+      account.tokenType = token.token_type || "DPoP";
+      account.tokenExpiresAt = blueskyTokenExpiry(token.expires_in);
+      account.connectionEvidence = `Bluesky OAuth verified ${account.handle} as ${did}.`;
+      clearProviderTokenErrors(account);
+      model.activeProviderAccounts = { ...(model.activeProviderAccounts || {}), bluesky: account.providerAccountId };
+      model.integrations.bluesky = "Bluesky connected and token stored";
+      exchangeSucceeded = true;
+    } catch (exchangeError) {
+      account.status = "not connected";
+      account.connectedAt = null;
+      account.oauthProvider = "bluesky";
+      Object.assign(account, ownerPatch);
+      account.connectionEvidence = `Bluesky token exchange failed: ${exchangeError.message}`;
+      model.integrations.bluesky = account.connectionEvidence;
+    }
+    renewOAuthReturnSession(res, sharedModel, model, owner, stateCheck.record, req, session);
+    if (owner && model !== sharedModel && !localWorkspacePersistence) await saveModel(sharedModel);
+    await saveModelForUser(model, owner);
+    if (exchangeSucceeded && owner) {
+      await confirmPersistedProviderAccount(owner, "bluesky", account.providerAccountId, sharedModel, account);
+    }
+    recordOAuthEvent(sharedModel, {
+      provider: "bluesky",
+      platform: "bluesky",
+      event: "callback_complete",
+      outcome: exchangeSucceeded ? "connected" : "error",
+      record: stateCheck.record,
+      error: exchangeSucceeded ? "" : model.integrations.bluesky
+    });
+    if (!localWorkspacePersistence) await saveModel(sharedModel);
+    return html(res, 200, oauthReturnBody("Bluesky", model.integrations.bluesky, {
+      provider: "bluesky",
+      status: exchangeSucceeded ? "connected" : "error",
+      title: exchangeSucceeded ? "Bluesky connected" : "Bluesky connection failed"
+    }), "/app");
+  }
+
+  if (url.pathname === "/api/oauth/mastodon/start" && req.method === "GET") {
+    const model = await getModel();
+    const session = await oauthStartSession(model, req);
+    if (runtimeMode === "vercel" && !session) return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then connect Mastodon from inside the app.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    try {
+      const started = await issueMastodonOAuth({ model, session, url });
+      await saveModel(model);
+      res.writeHead(302, { Location: started.authorizationUrl });
+      return res.end();
+    } catch (error) {
+      const failure = sanitizeMastodonOAuthError(error);
+      return html(res, failure.status, `<h1>Mastodon connection could not start</h1><p>${escapeHtml(failure.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+  }
+
+  if (url.pathname === "/api/oauth/mastodon/callback" && req.method === "GET") {
+    const error = url.searchParams.get("error_description") || url.searchParams.get("error");
+    const code = url.searchParams.get("code");
+    const state = url.searchParams.get("state") || "";
+    if (error) return html(res, 200, `<h1>Mastodon connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    if (!code) return html(res, 200, `<h1>No Mastodon code received</h1><p>Mastodon did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    const sharedModel = await getModel();
+    const session = await sessionFromRequest(sharedModel, req);
+    const stateCheck = consumeOAuthState(sharedModel, "mastodon", state, {
+      session,
+      allowSignedRecovery: false,
+      requireSessionOwner: true
+    });
+    if (!stateCheck.ok) {
+      if (!localWorkspacePersistence) await saveModel(sharedModel);
+      return html(res, 400, `<h1>Mastodon OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    const pending = (sharedModel.mastodonOAuthStates || []).find(item => item.state === state);
+    sharedModel.mastodonOAuthStates = (sharedModel.mastodonOAuthStates || []).filter(item => item.state !== state);
+    if (!pending) {
+      if (!localWorkspacePersistence) await saveModel(sharedModel);
+      return html(res, 400, `<h1>Mastodon OAuth state rejected</h1><p>Mastodon pending OAuth state is missing. Start the connection again.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
+    if (!owner?.id) {
+      if (!localWorkspacePersistence) await saveModel(sharedModel);
+      return html(res, 400, `<h1>Mastodon workspace could not be recovered</h1><p>Sign in to Social Cues and start the Mastodon connection again from Accounts.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
+    const model = await modelForSession({ user: owner }, sharedModel);
+    const ownerPatch = accountOwnerPatch(owner);
+    model.connectedAccounts = model.connectedAccounts || [];
+    let account = model.connectedAccounts.find(item => item.platform === "mastodon" && ownedByUser(item, owner.id));
+    if (!account) {
+      account = { id: uid("acct"), platform: "mastodon", name: "Mastodon", handle: "", status: "not connected", connectedAt: null, ...ownerPatch };
+      model.connectedAccounts.push(account);
+    }
+    model.integrations = model.integrations || {};
+    let exchangeSucceeded = false;
+    try {
+      const cached = sharedModel.mastodonOAuthClients?.[pending.instanceOrigin];
+      const clientSecret = decryptedToken(cached?.clientSecret);
+      const verifier = decryptedToken(pending.codeVerifier);
+      if (!cached?.clientId || !clientSecret || !verifier) throw new Error("Mastodon client registration or PKCE verifier is missing.");
+      const token = await exchangeMastodonAuthorizationCode({
+        instanceOrigin: pending.instanceOrigin,
+        clientId: cached.clientId,
+        clientSecret,
+        redirectUri: pending.redirectUri,
+        code,
+        codeVerifier: verifier,
+        fetchImpl: (...args) => fetch(...args)
+      });
+      const profile = await verifyMastodonCredentials({
+        instanceOrigin: pending.instanceOrigin,
+        accessToken: token.access_token,
+        fetchImpl: (...args) => fetch(...args)
+      });
+      account.status = "connected";
+      account.handle = profile.acct ? `@${String(profile.acct).replace(/^@/, "")}` : profile.username || "Mastodon";
+      account.name = profile.display_name || account.handle || "Mastodon";
+      account.displayName = profile.display_name || account.name;
+      account.connectedAt = new Date().toISOString();
+      account.oauthProvider = "mastodon";
+      Object.assign(account, ownerPatch);
+      account.providerAccountId = String(profile.id);
+      account.scopes = ["read", "write:statuses"];
+      account.credential = encryptedToken(token.access_token);
+      account.instanceOrigin = pending.instanceOrigin;
+      account.tokenType = token.token_type || "Bearer";
+      account.tokenExpiresAt = mastodonTokenExpiry(token.expires_in);
+      account.profile = { username: profile.username, acct: profile.acct, displayName: profile.display_name, url: profile.url };
+      account.connectionEvidence = `Mastodon OAuth verified ${account.handle} on ${pending.instanceOrigin}.`;
+      clearProviderTokenErrors(account);
+      model.activeProviderAccounts = { ...(model.activeProviderAccounts || {}), mastodon: account.providerAccountId };
+      model.integrations.mastodon = "Mastodon connected and token stored";
+      exchangeSucceeded = true;
+    } catch (exchangeError) {
+      account.status = "not connected";
+      account.connectedAt = null;
+      account.oauthProvider = "mastodon";
+      Object.assign(account, ownerPatch);
+      account.connectionEvidence = `Mastodon token exchange failed: ${exchangeError.message}`;
+      model.integrations.mastodon = account.connectionEvidence;
+    }
+    renewOAuthReturnSession(res, sharedModel, model, owner, stateCheck.record, req, session);
+    if (owner && model !== sharedModel && !localWorkspacePersistence) await saveModel(sharedModel);
+    await saveModelForUser(model, owner);
+    if (exchangeSucceeded && owner) {
+      await confirmPersistedProviderAccount(owner, "mastodon", account.providerAccountId, sharedModel, account);
+    }
+    recordOAuthEvent(sharedModel, {
+      provider: "mastodon",
+      platform: "mastodon",
+      event: "callback_complete",
+      outcome: exchangeSucceeded ? "connected" : "error",
+      record: stateCheck.record,
+      error: exchangeSucceeded ? "" : model.integrations.mastodon
+    });
+    if (!localWorkspacePersistence) await saveModel(sharedModel);
+    return html(res, 200, oauthReturnBody("Mastodon", model.integrations.mastodon, {
+      provider: "mastodon",
+      status: exchangeSucceeded ? "connected" : "error",
+      title: exchangeSucceeded ? "Mastodon connected" : "Mastodon connection failed"
     }), "/app");
   }
 
@@ -34091,6 +34750,46 @@ async function route(req, res) {
     });
   }
 
+  if (url.pathname === "/api/bluesky/account" && req.method === "GET") {
+    const sharedModel = await getModel();
+    const session = await entitledSessionFromRequest(sharedModel, req);
+    if ((runtimeMode === "vercel" || localWorkspacePersistence) && !session) return appAccessRequiredResponse(res);
+    const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    let account = null;
+    let refreshError = null;
+    try {
+      account = await usableBlueskyAccount(model, { refresh: true, user: session?.user || null });
+    } catch (error) {
+      refreshError = error.message;
+      account = usableProviderAccount(model, "bluesky", { user: session?.user || null });
+    }
+    return json(res, 200, { ok: true, account: account ? publicAccount(account) : null, refreshError });
+  }
+
+  if (url.pathname === "/api/mastodon/account" && req.method === "GET") {
+    const sharedModel = await getModel();
+    const session = await entitledSessionFromRequest(sharedModel, req);
+    if ((runtimeMode === "vercel" || localWorkspacePersistence) && !session) return appAccessRequiredResponse(res);
+    const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    let account = usableProviderAccount(model, "mastodon", { user: session?.user || null });
+    if (account && tokenForMastodonAccount(account) && account.instanceOrigin) {
+      try {
+        const profile = await verifyMastodonCredentials({
+          instanceOrigin: account.instanceOrigin,
+          accessToken: tokenForMastodonAccount(account),
+          fetchImpl: (...args) => fetch(...args)
+        });
+        account.handle = profile.acct ? `@${String(profile.acct).replace(/^@/, "")}` : account.handle;
+        account.displayName = profile.display_name || account.displayName;
+        account.profile = { username: profile.username, acct: profile.acct, displayName: profile.display_name, url: profile.url };
+        if (session?.user) await saveModelForUser(model, session.user);
+      } catch {
+        // Keep the stored public projection if the instance is temporarily unavailable.
+      }
+    }
+    return json(res, 200, { ok: true, account: account ? publicAccount(account) : null });
+  }
+
   if (url.pathname === "/api/x/account" && req.method === "GET") {
     const sharedModel = await getModel();
     const session = await entitledSessionFromRequest(sharedModel, req);
@@ -34365,6 +35064,80 @@ async function route(req, res) {
     recordXPublishUsage(account, textValue);
     await saveModelForUser(model, session.user);
     return json(res, 200, { ok: true, provider: "x", response, providerPostId: String(response.data.id), cost, usage: xWorkspaceGuardStatus(account) });
+  }
+
+  if ((url.pathname === "/api/bluesky/post" || url.pathname === "/api/mastodon/post") && req.method === "POST") {
+    const platform = url.pathname.includes("bluesky") ? "bluesky" : "mastodon";
+    const input = await bodyJson(req);
+    const sharedModel = await getModel();
+    const session = await hostedWriteRequiresSession(req, sharedModel);
+    if (!session) return json(res, 401, { ok: false, error: `Sign in before publishing or previewing ${platform === "bluesky" ? "Bluesky" : "Mastodon"} posts.` });
+    const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    const textValue = String(input.text || input.message || input.status || "").trim();
+    if (!textValue) return json(res, 400, { ok: false, error: "Post text is required." });
+    try {
+      if (platform === "bluesky") {
+        const account = await usableBlueskyAccount(model, { refresh: true, user: session.user });
+        if (!account || !isRealConnectedAccount(account)) {
+          return json(res, 409, { ok: false, error: "Connect Bluesky OAuth before Social Cues can publish to Bluesky.", connectRoute: "/api/oauth/bluesky/start" });
+        }
+        if (input.live !== true) {
+          return json(res, 200, { ok: true, dryRun: true, provider: "bluesky", account: publicAccount(account), wouldPost: { text: textValue } });
+        }
+        const posted = await createBlueskyPost({
+          pdsUrl: account.pdsUrl,
+          did: account.providerAccountId,
+          accessToken: tokenForBlueskyAccount(account),
+          privateJwk: dpopKeyForBlueskyAccount(account, model, session.user || {}),
+          text: textValue,
+          fetchImpl: (...args) => fetch(...args)
+        });
+        return json(res, 200, { ok: true, provider: "bluesky", response: posted, providerPostId: posted.uri });
+      }
+      const account = usableProviderAccount(model, "mastodon", { user: session.user });
+      if (!account || !isRealConnectedAccount(account)) {
+        return json(res, 409, { ok: false, error: "Connect Mastodon OAuth before Social Cues can publish to Mastodon.", connectRoute: "/api/oauth/mastodon/start" });
+      }
+      if (input.live !== true) {
+        return json(res, 200, { ok: true, dryRun: true, provider: "mastodon", account: publicAccount(account), wouldPost: { status: textValue, visibility: input.visibility || "public" } });
+      }
+      const posted = await createMastodonStatus({
+        instanceOrigin: account.instanceOrigin,
+        accessToken: tokenForMastodonAccount(account),
+        status: textValue,
+        visibility: input.visibility || "public",
+        idempotencyKey: String(input.idempotencyKey || `mastodon:${account.providerAccountId}:${hashSecret(textValue)}`),
+        fetchImpl: (...args) => fetch(...args)
+      });
+      return json(res, 200, { ok: true, provider: "mastodon", response: posted, providerPostId: String(posted.id) });
+    } catch (error) {
+      const failure = platform === "bluesky" ? sanitizeBlueskyOAuthError(error) : sanitizeMastodonOAuthError(error);
+      return json(res, failure.status === 400 ? 502 : failure.status, { ok: false, error: failure.error });
+    }
+  }
+
+  if ((url.pathname === "/api/bluesky/disconnect" || url.pathname === "/api/mastodon/disconnect") && req.method === "POST") {
+    const platform = url.pathname.includes("bluesky") ? "bluesky" : "mastodon";
+    const sharedModel = await getModel();
+    const session = await hostedWriteRequiresSession(req, sharedModel);
+    if (!session) return json(res, 401, { ok: false, error: "Sign in before disconnecting a social account." });
+    const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    const matches = (model.connectedAccounts || []).filter(item => item.platform === platform && (!session?.user || ownedByUser(item, session.user.id)));
+    for (const item of matches) {
+      if (platform === "bluesky") {
+        clearBlueskyDpopKey(model, session.user, item);
+        clearBlueskyDpopKey(sharedModel, session.user, item);
+      }
+      item.status = "not connected";
+      item.connectedAt = null;
+      item.connected = false;
+      item.connectionEvidence = "disconnected by user";
+      for (const key of ["credential", "refreshCredential", "providerAccountId", "dpopPrivateJwk", "pdsUrl", "authServerIssuer", "tokenEndpoint", "instanceOrigin", "scopes", "profile"]) delete item[key];
+    }
+    if (platform === "bluesky" && !localWorkspacePersistence) await saveModel(sharedModel);
+    await saveModelForUser(model, session.user);
+    const normalizedCleanup = session?.user ? await clearNormalizedProviderRowsForPlatform(session.user, platform) : null;
+    return json(res, 200, { ok: true, account: matches[0] ? publicAccount(matches[0]) : null, normalizedCleanup });
   }
 
   if (url.pathname === "/api/meta/catalog/readiness" && req.method === "GET") {
@@ -34899,8 +35672,12 @@ async function route(req, res) {
     }
     if (input.status === "not connected" || input.disconnect === true) {
       const matches = model.connectedAccounts.filter(item => item.platform === platform && (!session?.user || ownedByUser(item, session.user.id) || !hasOwnerMarker(item)));
-      const clearKeys = ["credential", "refreshCredential", "token", "accessToken", "refreshToken", "oauthCode", "providerAccountId", "tokenType", "tokenExpiresAt", "refreshTokenExpiresAt", "profile", "scopes", "tokenStored", "connected", "needsReconnect", "lastTokenError", "refreshError", "tiktokPublishReceipts", "publicPostId", "postId", "providerPostId", "publishedUrl"];
+      const clearKeys = ["credential", "refreshCredential", "token", "accessToken", "refreshToken", "oauthCode", "providerAccountId", "tokenType", "tokenExpiresAt", "refreshTokenExpiresAt", "profile", "scopes", "tokenStored", "connected", "needsReconnect", "lastTokenError", "refreshError", "tiktokPublishReceipts", "publicPostId", "postId", "providerPostId", "publishedUrl", "dpopPrivateJwk", "pdsUrl", "authServerIssuer", "tokenEndpoint", "instanceOrigin"];
       for (const item of matches.length ? matches : [account]) {
+        if (platform === "bluesky") {
+          clearBlueskyDpopKey(model, session?.user || {}, item);
+          clearBlueskyDpopKey(sharedModel, session?.user || {}, item);
+        }
         item.status = "not connected";
         item.connectedAt = null;
         item.connected = false;
@@ -34912,6 +35689,7 @@ async function route(req, res) {
           delete item[key];
         }
       }
+      if (platform === "bluesky" && !localWorkspacePersistence) await saveModel(sharedModel);
       const cleanup = input.disabled ? clearProviderWorkspaceCache(model, session?.user || null, platform) : null;
       const normalizedCleanup = input.disabled && session?.user ? await clearNormalizedProviderRowsForPlatform(session.user, platform) : null;
       await saveModelForUser(model, session?.user || null);
@@ -34929,6 +35707,8 @@ async function route(req, res) {
         instagram: "/api/oauth/instagram/start",
         threads: "/api/oauth/threads/start",
         x: "/api/oauth/x/start",
+        bluesky: "/api/oauth/bluesky/start",
+        mastodon: "/api/oauth/mastodon/start",
         pinterest: "/api/oauth/pinterest/start",
         canva: "/api/oauth/canva/start",
         etsy: "/api/oauth/etsy/start",
