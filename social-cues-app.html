@@ -2478,6 +2478,7 @@
             <div class="actions">
               <button class="secondary" id="saveCommentToDmRule">Save rule</button>
               <button class="secondary" id="previewCommentToDmRule">Preview</button>
+              <button class="secondary hidden" id="cancelCommentToDmEdit" type="button">Cancel edit</button>
             </div>
             <div class="notice" id="commentToDmResult">No Comment-to-DM rule has been saved yet.</div>
           </div>
@@ -11488,7 +11489,10 @@
 
     function commentToDmRulePayload() {
       const name = clean($("#commentToDmName")?.value);
-      const existing = (customerSurfaceState.commentToDmRules || []).find(rule => rule.id === customerSurfaceState.editingCommentToDmRuleId)
+      const editingId = customerSurfaceState.editingCommentToDmRuleId || "";
+      const existing = (editingId
+        ? (customerSurfaceState.commentToDmRules || []).find(rule => rule.id === editingId)
+        : null)
         || (customerSurfaceState.commentToDmRules || []).find(rule => clean(rule.name) === name);
       return {
         ...(existing?.id ? { id: existing.id } : {}),
@@ -11503,10 +11507,38 @@
       };
     }
 
+    function syncCommentToDmEditControls() {
+      const cancel = $("#cancelCommentToDmEdit");
+      if (cancel) cancel.classList.toggle("hidden", !customerSurfaceState.editingCommentToDmRuleId);
+    }
+
+    function resetCommentToDmForm() {
+      customerSurfaceState.editingCommentToDmRuleId = "";
+      if ($("#commentToDmName")) $("#commentToDmName").value = "";
+      if ($("#commentToDmKeywords")) $("#commentToDmKeywords").value = "";
+      if ($("#commentToDmMatchMode")) $("#commentToDmMatchMode").value = "contains";
+      if ($("#commentToDmPlatform")) $("#commentToDmPlatform").value = "instagram";
+      if ($("#commentToDmTargetAccountSelect")) $("#commentToDmTargetAccountSelect").value = "";
+      if ($("#commentToDmTargetAccountId")) $("#commentToDmTargetAccountId").value = "";
+      if ($("#commentToDmStatus")) $("#commentToDmStatus").value = "active";
+      if ($("#commentToDmTemplate")) $("#commentToDmTemplate").value = "";
+      if ($("#commentToDmPublicReply")) $("#commentToDmPublicReply").value = "";
+      if ($("#commentToDmPreviewText")) $("#commentToDmPreviewText").value = "";
+      renderCommentToDmAccountOptions();
+      syncCommentToDmEditControls();
+    }
+
+    function cancelCommentToDmEdit() {
+      resetCommentToDmForm();
+      const result = $("#commentToDmResult");
+      if (result) result.textContent = "Ready to add a new Comment-to-DM rule.";
+    }
+
     function renderCommentToDmRules() {
       const element = $("#commentToDmRuleList");
       if (!element) return;
       renderCommentToDmAccountOptions();
+      syncCommentToDmEditControls();
       const rules = customerSurfaceState.commentToDmRules || [];
       if (!rules.length) {
         element.innerHTML = `<div class="empty">Connect Facebook or Instagram in Accounts, then add a keyword rule.</div>`;
@@ -11522,6 +11554,7 @@
       const rule = (customerSurfaceState.commentToDmRules || []).find(item => item.id === ruleId);
       if (!rule) return;
       customerSurfaceState.editingCommentToDmRuleId = rule.id;
+      syncCommentToDmEditControls();
       if ($("#commentToDmName")) $("#commentToDmName").value = rule.name || "";
       if ($("#commentToDmKeywords")) $("#commentToDmKeywords").value = (rule.keywords || []).join(", ");
       if ($("#commentToDmMatchMode")) $("#commentToDmMatchMode").value = rule.matchMode || "contains";
@@ -11559,7 +11592,7 @@
         const payload = await response.json().catch(() => ({}));
         if (!response.ok || payload.ok === false) throw new Error(payload.error || "The Comment-to-DM rule could not be deleted.");
         customerSurfaceState.commentToDmRules = payload.rules || [];
-        if (customerSurfaceState.editingCommentToDmRuleId === ruleId) customerSurfaceState.editingCommentToDmRuleId = "";
+        if (customerSurfaceState.editingCommentToDmRuleId === ruleId) resetCommentToDmForm();
         renderCommentToDmRules();
       } catch (error) {
         showAppResult("Comment-to-DM delete failed", error.message, "error");
@@ -11587,7 +11620,7 @@
         const payload = await response.json().catch(() => ({}));
         if (!response.ok || payload.ok === false) throw new Error(payload.error || "The Comment-to-DM rule could not be saved.");
         customerSurfaceState.commentToDmRules = payload.rules || [];
-        customerSurfaceState.editingCommentToDmRuleId = payload.rule?.id || "";
+        resetCommentToDmForm();
         renderCommentToDmRules();
         if (result) result.textContent = `Saved ${payload.rule?.name || "rule"}.`;
       } catch (error) {
@@ -17403,6 +17436,7 @@
     $("#loadCommentToDmRules").addEventListener("click", loadCommentToDmRules);
     $("#saveCommentToDmRule").addEventListener("click", saveCommentToDmRule);
     $("#previewCommentToDmRule").addEventListener("click", previewCommentToDmRule);
+    $("#cancelCommentToDmEdit")?.addEventListener("click", cancelCommentToDmEdit);
     $("#previewMetaMarketingMessage").addEventListener("click", previewMetaMarketingMessage);
     $("#saveAdDraft").addEventListener("click", saveAdDraft);
     $("#loadAdDrafts").addEventListener("click", loadAdDrafts);

@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { chromium } from "playwright";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 
@@ -171,6 +172,117 @@ test("public data-deletion, privacy, and terms pages return readable HTML", asyn
     assert.match(termsHtml, /href="\/data-deletion"/);
     assert.match(termsHtml, /Social Cues Terms of Service/);
   } finally {
+    await stopChild(child);
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("Comment-to-DM saves create new rules and Edit updates only the targeted rule", async () => {
+  const appHtml = await readFile(path.join(root, "social-cues-app.html"), "utf8");
+  assert.match(appHtml, /id="cancelCommentToDmEdit"/);
+  assert.match(appHtml, /function resetCommentToDmForm/);
+  const saveFn = appHtml.slice(appHtml.indexOf("async function saveCommentToDmRule"), appHtml.indexOf("async function previewCommentToDmRule"));
+  assert.match(saveFn, /resetCommentToDmForm\(\)/);
+  assert.doesNotMatch(saveFn, /editingCommentToDmRuleId = payload\.rule\?\.id/);
+  const payloadFn = appHtml.slice(appHtml.indexOf("function commentToDmRulePayload"), appHtml.indexOf("function syncCommentToDmEditControls"));
+  assert.match(payloadFn, /editingCommentToDmRuleId/);
+  assert.match(payloadFn, /clean\(rule\.name\) === name/);
+
+  const dataDir = await mkdtemp(path.join(tmpdir(), "social-cues-comment-to-dm-ui-"));
+  const port = await availablePort();
+  const base = `http://127.0.0.1:${port}`;
+  let output = "";
+  const child = spawn(process.execPath, ["server.mjs"], {
+    cwd: root,
+    env: {
+      ...process.env,
+      PORT: String(port),
+      SOCIAL_CUES_DATA_DIR: dataDir,
+      AUTH_PROVIDER: "alpha-local",
+      AUTH_SESSION_SECRET: "ui-workflow-upgrade-session-secret",
+      OAUTH_TOKEN_ENCRYPTION_KEY: "ui-workflow-upgrade-encryption-key"
+    },
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  child.stdout.on("data", chunk => { output += chunk; });
+  child.stderr.on("data", chunk => { output += chunk; });
+  const browser = await chromium.launch({
+    executablePath: "/usr/bin/google-chrome",
+    args: ["--no-sandbox", "--disable-dev-shm-usage"]
+  });
+  try {
+    await waitForServer(base, child, () => output);
+    const email = `mr.barton+comment-to-dm-ui-${Date.now()}@socialcuesapp.com`;
+    const page = await browser.newPage();
+    await page.goto(`${base}/app`, { waitUntil: "domcontentloaded" });
+    await page.click("#createAccountButton");
+    await page.fill("#loginNameInput", "Comment DM Tester");
+    await page.fill("#loginEmailInput", email);
+    await page.fill("#loginPasswordInput", "test-password-2026");
+    await page.click("#createAccountButton");
+    await page.waitForSelector("#completeOnboarding", { timeout: 15000 });
+    await page.fill("#businessNameInput", "Comment DM Brand");
+    await page.fill("#purposeInput", "Reply to audience questions");
+    await page.click("#completeOnboarding");
+    await page.waitForSelector("#nav button[data-view='responses']", { timeout: 15000 });
+    await page.click("#nav button[data-view='responses']");
+    await page.waitForSelector("#commentToDmName", { timeout: 10000 });
+
+    async function fillRule({ name, keywords, template }) {
+      await page.fill("#commentToDmName", name);
+      await page.fill("#commentToDmKeywords", keywords);
+      await page.fill("#commentToDmTemplate", template);
+    }
+
+    await fillRule({ name: "Rule Alpha", keywords: "alpha", template: "Alpha reply" });
+    await page.click("#saveCommentToDmRule");
+    await page.waitForFunction(() => document.querySelector("#commentToDmRuleList")?.textContent?.includes("Rule Alpha"));
+    assert.equal(await page.inputValue("#commentToDmName"), "");
+    assert.equal(await page.locator("#cancelCommentToDmEdit").isHidden(), true);
+
+    await fillRule({ name: "Rule Beta", keywords: "beta", template: "Beta reply" });
+    await page.click("#saveCommentToDmRule");
+    await page.waitForFunction(() => {
+      const text = document.querySelector("#commentToDmRuleList")?.textContent || "";
+      return text.includes("Rule Alpha") && text.includes("Rule Beta");
+    });
+
+    const afterCreate = await page.evaluate(async () => {
+      const response = await fetch("/api/comment-to-dm/rules", { credentials: "same-origin" });
+      return response.json();
+    });
+    assert.deepEqual((afterCreate.rules || []).map(rule => rule.name).sort(), ["Rule Alpha", "Rule Beta"]);
+
+    const alphaId = afterCreate.rules.find(rule => rule.name === "Rule Alpha")?.id;
+    await page.click(`[data-comment-to-dm-edit="${alphaId}"]`);
+    await page.waitForSelector("#cancelCommentToDmEdit:not(.hidden)");
+    assert.equal(await page.inputValue("#commentToDmName"), "Rule Alpha");
+    await page.fill("#commentToDmKeywords", "alpha-updated");
+    await page.click("#saveCommentToDmRule");
+    await page.waitForFunction(() => document.querySelector("#commentToDmResult")?.textContent?.includes("Saved Rule Alpha"));
+
+    const afterEdit = await page.evaluate(async () => {
+      const response = await fetch("/api/comment-to-dm/rules", { credentials: "same-origin" });
+      return response.json();
+    });
+    assert.equal(afterEdit.rules.length, 2);
+    assert.deepEqual(afterEdit.rules.find(rule => rule.name === "Rule Alpha")?.keywords, ["alpha-updated"]);
+    assert.deepEqual(afterEdit.rules.find(rule => rule.name === "Rule Beta")?.keywords, ["beta"]);
+    assert.equal(await page.locator("#cancelCommentToDmEdit").isHidden(), true);
+
+    await fillRule({ name: "Rule Gamma", keywords: "gamma", template: "Gamma reply" });
+    await page.click("#saveCommentToDmRule");
+    await page.waitForFunction(() => {
+      const text = document.querySelector("#commentToDmRuleList")?.textContent || "";
+      return text.includes("Rule Alpha") && text.includes("Rule Beta") && text.includes("Rule Gamma");
+    });
+    const afterGamma = await page.evaluate(async () => {
+      const response = await fetch("/api/comment-to-dm/rules", { credentials: "same-origin" });
+      return response.json();
+    });
+    assert.deepEqual((afterGamma.rules || []).map(rule => rule.name).sort(), ["Rule Alpha", "Rule Beta", "Rule Gamma"]);
+  } finally {
+    await browser.close();
     await stopChild(child);
     await rm(dataDir, { recursive: true, force: true });
   }
