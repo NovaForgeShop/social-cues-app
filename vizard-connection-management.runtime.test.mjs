@@ -623,8 +623,13 @@ async function startDisposableRuntime(inputs) {
       "exec", containerName, "pg_isready", "-U", "postgres", "-d", "postgres"
     ], { allowFailure: true, timeoutMs: 5_000 });
     if (readiness.code === 0) {
-      ready = true;
-      break;
+      const accepting = await runDocker([
+        "exec", containerName, "psql", "-U", "postgres", "-d", "postgres", "-tAc", "select 1"
+      ], { allowFailure: true, timeoutMs: 5_000 });
+      if (accepting.code === 0 && lastOutputLine(accepting.stdout) === "1") {
+        ready = true;
+        break;
+      }
     }
     await delay(250);
   }

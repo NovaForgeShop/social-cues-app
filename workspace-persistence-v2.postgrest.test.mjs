@@ -659,13 +659,23 @@ function revisionFrom(body) {
   return { epoch: row.persistence_epoch, revision: row.revision };
 }
 
+async function postgresNetworkAddress(context) {
+  const result = await docker(context, [
+    "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", context.postgres
+  ]);
+  const address = String(result.stdout || "").trim();
+  checkOk(/^(?:\d{1,3}\.){3}\d{1,3}$/.test(address), "PostgreSQL container has no IPv4 address");
+  return address;
+}
+
 async function startPostgrest(context) {
   context.port = await freePort();
+  const postgresAddress = await postgresNetworkAddress(context);
   await docker(context, [
     "create", "--name", context.postgrest, "--label", RESOURCE_LABEL,
     "--network", context.network,
     "-p", `127.0.0.1:${context.port}:3000`,
-    "-e", `PGRST_DB_URI=postgres://authenticator:${context.password}@postgres:5432/${DATABASES.migration}`,
+    "-e", `PGRST_DB_URI=postgres://authenticator:${context.password}@${postgresAddress}:5432/${DATABASES.migration}`,
     "-e", "PGRST_DB_SCHEMAS=public",
     "-e", "PGRST_DB_ANON_ROLE=anon",
     "-e", `PGRST_JWT_SECRET=${context.jwtSecret}`,
@@ -712,7 +722,12 @@ async function setupContext(context, { faultAfterPostgresStart = false } = {}) {
       allowFailure: true,
       timeoutMs: 5000
     });
-    if (ready.code === 0) break;
+    if (ready.code === 0) {
+      const accepting = await docker(context, [
+        "exec", context.postgres, "psql", "-U", "postgres", "-d", "postgres", "-tAc", "select 1"
+      ], { allowFailure: true, timeoutMs: 5000 });
+      if (accepting.code === 0 && lastLine(accepting.stdout) === "1") break;
+    }
     if (attempt === 99) throw new Error("PostgreSQL 17 did not become ready");
     await delay(200);
   }

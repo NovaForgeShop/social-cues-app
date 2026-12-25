@@ -15,6 +15,7 @@ import { pathToFileURL } from "node:url";
 const ENCRYPTION_KEY = "woocommerce-oauth-test-encryption-key";
 const SESSION_SECRET = "woocommerce-oauth-test-session-secret";
 const STORE_HOST = "wordpress.org";
+const INTERCEPTED_DNS_HREF = new URL("./test-support/intercepted-dns.mjs", import.meta.url).href;
 const STORE_URL = `https://${STORE_HOST}`;
 const CONSUMER_KEY = "ck_socialcueswoocommercekey01";
 const CONSUMER_SECRET = "cs_socialcueswoocommercesecret01";
@@ -102,6 +103,7 @@ function assertNoSecrets(value, label) {
 
 async function writeStoreGuard(guardPath) {
   await writeFile(guardPath, `
+import ${JSON.stringify(INTERCEPTED_DNS_HREF)};
 const originalFetch = globalThis.fetch;
 const loopback = new Set(["127.0.0.1", "localhost", "[::1]"]);
 function jsonResponse(body, status = 200) {

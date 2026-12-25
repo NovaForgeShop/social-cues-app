@@ -6,8 +6,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import net from "node:net";
 
-export const DOCKER_CONTEXT = "desktop-linux";
+export const WINDOWS_DOCKER_CONTEXT = "desktop-linux";
 export const LOCAL_DOCKER_HOST = "npipe:////./pipe/dockerDesktopLinuxEngine";
+export const DOCKER_CONTEXT = process.platform === "win32" ? WINDOWS_DOCKER_CONTEXT : "default";
+const LOCAL_DOCKER_HOSTS = new Set([
+  LOCAL_DOCKER_HOST,
+  "unix:///var/run/docker.sock",
+  "unix:///run/docker.sock"
+]);
 export const POSTGRES_RUNTIME_IMAGE = "postgres:15-alpine";
 export const POSTGRES_POSTGREST_IMAGE = "postgres:17-alpine";
 export const POSTGREST_IMAGE = "postgrest/postgrest:v14.12";
@@ -125,7 +131,10 @@ export async function assertLocalDockerContext(state) {
     "context", "inspect", DOCKER_CONTEXT, "--format", "{{json .Endpoints.docker.Host}}"
   ]);
   const host = JSON.parse(result.stdout.trim());
-  assert.equal(host, LOCAL_DOCKER_HOST, "desktop-linux must resolve to the local Docker Desktop named pipe");
+  assert.equal(LOCAL_DOCKER_HOSTS.has(host), true, `Docker context must resolve to a local engine, got ${host}`);
+  if (process.platform === "win32") {
+    assert.equal(host, LOCAL_DOCKER_HOST, "desktop-linux must resolve to the local Docker Desktop named pipe");
+  }
   return host;
 }
 
@@ -196,7 +205,12 @@ export async function waitForPostgres(state) {
     const result = await docker(state, [
       "exec", state.postgresContainer, "pg_isready", "-U", "postgres", "-d", "postgres"
     ], { allowFailure: true, timeoutMs: 5_000 });
-    if (result.code === 0) return;
+    if (result.code === 0) {
+      const accepting = await docker(state, [
+        "exec", state.postgresContainer, "psql", "-U", "postgres", "-d", "postgres", "-tAc", "select 1"
+      ], { allowFailure: true, timeoutMs: 5_000 });
+      if (accepting.code === 0 && String(accepting.stdout || "").trim().split(/\r?\n/u).filter(Boolean).at(-1) === "1") return;
+    }
     await new Promise(resolve => setTimeout(resolve, 500));
   }
   throw new Error("local PostgreSQL did not become ready");
@@ -210,16 +224,31 @@ export async function createNetwork(state) {
   state.created.network = true;
 }
 
+export async function postgresNetworkAddress(state) {
+  const result = await docker(state, [
+    "inspect",
+    "--format",
+    "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+    state.postgresContainer
+  ]);
+  const address = String(result.stdout || "").trim();
+  if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(address)) {
+    throw new Error("local PostgreSQL container has no IPv4 address");
+  }
+  return address;
+}
+
 export async function startPostgrest(state) {
   await ensureImage(state, POSTGREST_IMAGE);
   state.port = await freeLoopbackPort();
+  const postgresAddress = await postgresNetworkAddress(state);
   await docker(state, [
     "create",
     "--name", state.postgrestContainer,
     "--label", "social-cues.test=stripe-b0",
     "--network", state.network,
     "-p", `127.0.0.1:${state.port}:3000`,
-    "-e", `PGRST_DB_URI=postgres://authenticator:${state.postgresPassword}@postgres:5432/postgres`,
+    "-e", `PGRST_DB_URI=postgres://authenticator:${state.postgresPassword}@${postgresAddress}:5432/postgres`,
     "-e", "PGRST_DB_SCHEMAS=public",
     "-e", "PGRST_DB_ANON_ROLE=anon",
     "-e", `PGRST_JWT_SECRET=${state.jwtSecret}`,

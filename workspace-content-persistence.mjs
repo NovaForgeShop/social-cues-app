@@ -50,6 +50,13 @@ function canonical(value, ancestors = new Set()) {
 
 const copy = value => JSON.parse(canonical(value));
 const digest = value => createHash("sha256").update(canonical(value)).digest("hex");
+const derivedContentKeys = new Set(["analytics"]);
+function revisionRelevantContent(content) {
+  if (!record(content)) return content;
+  const next = { ...content };
+  for (const key of derivedContentKeys) delete next[key];
+  return next;
+}
 const validId = value => typeof value === "string" && ID.test(value);
 const validToken = value => record(value) && Object.keys(value).length === 2
   && typeof value.epoch === "string" && UUID.test(value.epoch) && typeof value.revision === "string" && DECIMAL.test(value.revision);
@@ -283,9 +290,14 @@ export async function openWorkspaceContentStore({
             let target = updated.workspaces[id];
             if (!target) {
               target = updated.workspaces[id] = { content: copy(content), epoch: randomUUID(), revision: "0", receipts: {} };
-            } else if (digest(target.content) !== digest(content) || (client && id === workspaceId)) {
+            } else if (digest(revisionRelevantContent(target.content)) !== digest(revisionRelevantContent(content)) || (client && id === workspaceId)) {
               target.content = copy(content);
               target.revision = String(BigInt(target.revision) + 1n);
+            } else if (digest(target.content) !== digest(content)) {
+              target.content = copy(content);
+              for (const receipt of Object.values(target.receipts)) {
+                if (receipt.revision === target.revision) receipt.contentHash = digest(target.content);
+              }
             }
           }
           if (client) {

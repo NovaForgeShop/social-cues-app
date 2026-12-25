@@ -18,6 +18,7 @@ const ACCESS_TOKEN = "synthetic-mastodon-access-ok";
 const CLIENT_ID = "mastodon-client-id";
 const CLIENT_SECRET = "mastodon-client-secret";
 const ACCOUNT_ID = "10987654321";
+const INTERCEPTED_DNS_HREF = new URL("./test-support/intercepted-dns.mjs", import.meta.url).href;
 
 function decryptCredential(record, keyMaterial = ENCRYPTION_KEY) {
   const key = crypto.createHash("sha256").update(keyMaterial).digest();
@@ -97,6 +98,7 @@ test("Mastodon dynamic registration, PKCE callback, posting, client reuse, and S
   const mockLog = path.join(dataDir, "mastodon-mock.ndjson");
   const guardPath = path.join(dataDir, "external-request-guard.mjs");
   await writeFile(guardPath, `
+import ${JSON.stringify(INTERCEPTED_DNS_HREF)};
 import { appendFile } from "node:fs/promises";
 const originalFetch = globalThis.fetch;
 const logPath = process.env.MASTODON_OAUTH_MOCK_LOG || "";
@@ -475,6 +477,7 @@ test("hosted Mastodon disconnect clears normalized rows and stays disconnected",
   const dataDir = await mkdtemp(path.join(tmpdir(), "mastodon-hosted-e2e-"));
   const guardPath = path.join(dataDir, "external-request-guard.mjs");
   await writeFile(guardPath, `
+import ${JSON.stringify(INTERCEPTED_DNS_HREF)};
 const originalFetch = globalThis.fetch;
 const loopback = new Set(["127.0.0.1", "localhost", "[::1]"]);
 function jsonResponse(body, status = 200) {

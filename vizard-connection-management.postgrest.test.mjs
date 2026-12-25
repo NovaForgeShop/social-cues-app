@@ -15,7 +15,7 @@ const POSTGRES_IMAGE = "postgres:17-alpine";
 const POSTGREST_IMAGE = "postgrest/postgrest:v14.12";
 const EXPECTED_MIGRATION_BLOB = "71cf307fc059c32a017c4b53aaa9a774ec83bd11";
 const EXPECTED_MIGRATION_SHA256 = "3a34d91e4217d66f86ed1e54dbdd6675796c4410ea7ab43d2637d0bb7e63a9bc";
-const EXPECTED_RUNTIME_HARNESS_BLOB = "ad730ae48874294d7512b016c8e500acf1f039b9";
+const EXPECTED_RUNTIME_HARNESS_BLOB = "880585f931166dd208c044d4f0a7d392bf4099c3";
 const MIGRATION_PATH = "SUPABASE-VIZARD-CONNECTION-MANAGEMENT.sql";
 const STARTER_SCHEMA_PATH = "supabase-schema.sql";
 const PER_USER_MIGRATION_PATH = "SUPABASE-PER-USER-MIGRATION.sql";
@@ -1029,14 +1029,27 @@ function postgresCreateArgs(context) {
   ];
 }
 
-function postgrestCreateArgs(context) {
+async function postgresNetworkAddress(context) {
+  const result = await docker(context, [
+    "inspect",
+    "--format",
+    "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+    context.postgresContainer
+  ]);
+  const address = String(result.stdout || "").trim();
+  expectOk(/^(?:\d{1,3}\.){3}\d{1,3}$/.test(address), "PostgreSQL container has no IPv4 address");
+  return address;
+}
+
+async function postgrestCreateArgs(context) {
+  const postgresAddress = await postgresNetworkAddress(context);
   return [
     "create",
     "--name", context.postgrestContainer,
     "--label", RESOURCE_LABEL,
     "--network", context.network,
     "-p", `127.0.0.1:${context.port}:3000`,
-    "-e", `PGRST_DB_URI=postgres://authenticator:${context.postgresPassword}@postgres:5432/postgres`,
+    "-e", `PGRST_DB_URI=postgres://authenticator:${context.postgresPassword}@${postgresAddress}:5432/postgres`,
     "-e", "PGRST_DB_SCHEMAS=public",
     "-e", "PGRST_DB_ANON_ROLE=anon",
     "-e", `PGRST_JWT_SECRET=${context.jwtSecret}`,
@@ -1051,8 +1064,13 @@ async function waitForPostgres(context) {
       "exec", context.postgresContainer, "pg_isready", "-U", "postgres", "-d", "postgres"
     ], { allowFailure: true, timeoutMs: 5_000 });
     if (result.code === 0) {
-      context.postgresReady = true;
-      return;
+      const accepting = await docker(context, [
+        "exec", context.postgresContainer, "psql", "-U", "postgres", "-d", "postgres", "-tAc", "select 1"
+      ], { allowFailure: true, timeoutMs: 5_000 });
+      if (accepting.code === 0 && lastOutputLine(accepting.stdout) === "1") {
+        context.postgresReady = true;
+        return;
+      }
     }
     await delay(250);
   }
@@ -1144,7 +1162,7 @@ async function provisionRuntime(context, inputs, { faultAt = null } = {}) {
 
   context.port = await freeLoopbackPort();
   expectEqual(await isPortListening(context.port), false, "allocated loopback port is unexpectedly occupied");
-  await docker(context, postgrestCreateArgs(context), { timeoutMs: 60_000 });
+  await docker(context, await postgrestCreateArgs(context), { timeoutMs: 60_000 });
   checkpoint(faultAt, "after_postgrest_container_creation");
   await docker(context, ["start", context.postgrestContainer], { timeoutMs: 60_000 });
   await waitForPostgrest(context);

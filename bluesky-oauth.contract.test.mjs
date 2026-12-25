@@ -21,6 +21,7 @@ const REFRESHED_TOKEN = "synthetic-bluesky-access-refreshed";
 const DID = "did:plc:socialcuestestacct1";
 const HANDLE = "socialcues.bsky.social";
 const CANONICAL_ORIGIN = "https://socialcuesapp.com";
+const INTERCEPTED_DNS_HREF = new URL("./test-support/intercepted-dns.mjs", import.meta.url).href;
 
 function decryptCredential(record, keyMaterial = ENCRYPTION_KEY) {
   const key = crypto.createHash("sha256").update(keyMaterial).digest();
@@ -154,6 +155,7 @@ test("Bluesky PAR, DPoP nonce retry, PKCE callback, profile, post, refresh, and 
   const mockLog = path.join(dataDir, "bluesky-mock.ndjson");
   const guardPath = path.join(dataDir, "external-request-guard.mjs");
   await writeFile(guardPath, `
+import ${JSON.stringify(INTERCEPTED_DNS_HREF)};
 import { appendFile } from "node:fs/promises";
 const originalFetch = globalThis.fetch;
 const logPath = process.env.BLUESKY_OAUTH_MOCK_LOG || "";
@@ -609,6 +611,7 @@ test("hosted Bluesky connect survives workspace reload, model save, live post, r
   const dataDir = await mkdtemp(path.join(tmpdir(), "bluesky-hosted-e2e-"));
   const guardPath = path.join(dataDir, "external-request-guard.mjs");
   await writeFile(guardPath, `
+import ${JSON.stringify(INTERCEPTED_DNS_HREF)};
 const originalFetch = globalThis.fetch;
 const loopback = new Set(["127.0.0.1", "localhost", "[::1]"]);
 let parNonceIssued = false;
