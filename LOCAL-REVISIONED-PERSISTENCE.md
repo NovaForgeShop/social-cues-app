@@ -84,11 +84,12 @@ does not certify live provider flows. The local pilot dispatch guard blocks them
 Workspace content comprises campaigns, quick posts, actions, proof, media assets,
 render jobs, publish queue, analytics/provider snapshots, activity, connected
 accounts, and per-workspace editing/settings fields (including brand kit).
-Derived `analytics` and the account/provider/billing registry remain shared.
-Three-way shared changes apply only actual caller edits, preserving newer content;
-changed content compares its captured revision. Simultaneous conflicting shared
-fields reject. A health refresh changing derived analytics alone does not bump the
-editable-content revision.
+Derived `analytics` is workspace content. The account/provider/billing registry
+remains shared. Three-way shared changes apply only actual caller edits,
+preserving newer content; changed content compares its captured revision.
+Simultaneous conflicting shared fields reject. A health refresh that changes
+derived analytics bumps the workspace revision so a stale server-side save cannot
+overwrite the newer analytics.
 
 ## Offline Synthetic Conversion Only
 

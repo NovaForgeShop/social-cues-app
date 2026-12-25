@@ -7789,6 +7789,11 @@
         model.activity.unshift({ at: model.updatedAt, message: "Configured the workspace from first-run onboarding." });
         model.activity = model.activity.slice(0, 20);
         if (SERVER_MODE) {
+          const latest = await authedFetch("/api/model");
+          if (latest.ok) {
+            const serverModel = normalizeModel(await latest.json());
+            if (serverModel.persistence?.revision) model.persistence = serverModel.persistence;
+          }
           const response = await enqueueHostedModelSave(sanitizedModelSnapshot(model));
           const saved = await response.json().catch(() => ({}));
           if (!response.ok) throw new Error(saved.error || "The workspace could not be saved.");
