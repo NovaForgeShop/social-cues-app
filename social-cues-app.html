@@ -163,6 +163,10 @@
       color: #fff;
       outline: 1px solid var(--line);
     }
+    html[data-theme="light"] .nav button.active {
+      color: var(--text);
+      background: rgba(199, 31, 83, .12);
+    }
     .nav-badge {
       min-width: 22px;
       height: 22px;
@@ -593,6 +597,18 @@
       background: linear-gradient(90deg, var(--signal), var(--lime));
     }
     .signal-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    .signal-actions .primary { box-shadow: 0 0 0 1px var(--signal); }
+    .audience-digest { display: grid; gap: 12px; }
+    .audience-digest-question { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--subtle-bg); }
+    .audience-digest-question p { margin: 0; color: var(--text); }
+    .usage-meter { display: grid; gap: 6px; }
+    .usage-meter-bar { height: 8px; border-radius: 999px; background: var(--control-bg); overflow: hidden; }
+    .usage-meter-bar > i { display: block; height: 100%; background: linear-gradient(90deg, var(--signal), var(--lime)); }
+    .quick-connect-row { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--signal-ghost); }
+    .quick-connect-row.highlight { outline: 2px solid var(--signal); box-shadow: 0 0 0 4px var(--signal-glow); }
+    .quick-connect-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    .mobile-tab-bar { display: none; }
+    .account-available-open { display: grid; gap: 10px; }
 
     .variant {
       position: relative;
@@ -742,6 +758,7 @@
       color: var(--chip-text);
       max-width: 100%;
       overflow-wrap: anywhere;
+      white-space: nowrap;
     }
     .tag {
       border: 1px solid color-mix(in srgb, var(--accent, var(--cyan)) 42%, transparent);
@@ -1082,11 +1099,13 @@
     }
 
     @media (max-width: 1120px) {
-      .app { grid-template-columns: 82px 1fr; }
-      .brand div:last-child, .nav span:last-child, .campaigns-small { display: none; }
+      .app { grid-template-columns: 176px 1fr; }
+      .brand div:last-child, .campaigns-small { display: none; }
+      .nav span:last-child { display: inline; overflow: visible; white-space: nowrap; }
+      .nav button { padding: 10px 8px; font-size: 13px; }
       .right { display: none; }
       body[data-current-view="dashboard"] .app,
-      body[data-current-view="approvals"] .app { grid-template-columns: 82px minmax(0, 1fr); }
+      body[data-current-view="approvals"] .app { grid-template-columns: 176px minmax(0, 1fr); }
       body[data-current-view="dashboard"] .right,
       body[data-current-view="approvals"] .right { display: none; }
       .hero, .grid-2 { grid-template-columns: 1fr; }
@@ -1094,7 +1113,7 @@
       body[data-current-view="accounts"] .app,
       body[data-current-view="integrations"] .app,
       body[data-current-view="help"] .app,
-      body[data-current-view="settings"] .app { grid-template-columns: 82px minmax(0, 1fr); }
+      body[data-current-view="settings"] .app { grid-template-columns: 176px minmax(0, 1fr); }
     }
 
     @media (max-width: 760px) {
@@ -1107,7 +1126,27 @@
       .nav { display: none; }
       .mobile-view-menu { display: grid; gap: 6px; margin: 0; }
       .mobile-view-menu select { width: 100%; min-height: 44px; }
-      main { padding: 16px 12px 40px; }
+      .mobile-tab-bar {
+        display: grid;
+        grid-template-columns: repeat(5, minmax(0, 1fr));
+        position: sticky;
+        bottom: 0;
+        z-index: 20;
+        gap: 4px;
+        padding: 8px 8px calc(8px + env(safe-area-inset-bottom));
+        background: var(--sidebar-bg);
+        border-top: 1px solid var(--line);
+      }
+      .mobile-tab-bar button {
+        min-height: 46px;
+        border-radius: 8px;
+        background: transparent;
+        color: var(--muted);
+        font-size: 11px;
+        font-weight: 800;
+      }
+      .mobile-tab-bar button.active { color: var(--text); background: var(--signal-ghost); }
+      main { padding: 16px 12px 88px; }
       .hero { padding: 16px; }
       .hero h1 { font-size: 27px; }
       .grid-4, .form-grid { grid-template-columns: 1fr 1fr; }
@@ -1223,29 +1262,29 @@
       </div>
 
       <nav class="nav" id="nav">
-        <button class="active" data-view="dashboard"><span class="dot"></span><span>Dashboard</span></button>
-        <button data-view="onboarding" data-onboarding-nav><span class="dot"></span><span>Get started</span></button>
-        <button data-view="studio"><span class="dot"></span><span>Create</span></button>
-        <button data-view="approvals"><span class="dot"></span><span>Approvals</span><span class="nav-badge hidden" id="approvalNavBadge">0</span></button>
-        <button data-view="calendar"><span class="dot"></span><span>Plan</span></button>
-        <button data-view="proof"><span class="dot"></span><span>Results</span></button>
-        <button data-view="growth"><span class="dot"></span><span>Audience</span></button>
-        <button data-view="responses"><span class="dot"></span><span>Responses</span></button>
-        <button data-view="accounts"><span class="dot"></span><span>Accounts</span></button>
-        <button data-view="help"><span class="dot"></span><span>Help</span></button>
-        <button data-view="settings"><span class="dot"></span><span>Settings</span></button>
+        <button class="active" data-view="dashboard" title="Dashboard" aria-label="Dashboard"><span class="dot"></span><span>Dashboard</span></button>
+        <button data-view="onboarding" data-onboarding-nav title="Get started" aria-label="Get started"><span class="dot"></span><span>Get started</span></button>
+        <button data-view="studio" title="Create" aria-label="Create"><span class="dot"></span><span>Create</span></button>
+        <button data-view="approvals" title="Approvals" aria-label="Approvals"><span class="dot"></span><span>Approvals</span><span class="nav-badge hidden" id="approvalNavBadge">0</span></button>
+        <button data-view="calendar" title="Plan" aria-label="Plan"><span class="dot"></span><span>Plan</span></button>
+        <button data-view="proof" title="Results" aria-label="Results"><span class="dot"></span><span>Results</span></button>
+        <button data-view="growth" title="Audience" aria-label="Audience"><span class="dot"></span><span>Audience</span></button>
+        <button data-view="responses" title="Responses" aria-label="Responses"><span class="dot"></span><span>Responses</span></button>
+        <button data-view="accounts" title="Accounts" aria-label="Accounts"><span class="dot"></span><span>Accounts</span></button>
+        <button data-view="help" title="Help" aria-label="Help"><span class="dot"></span><span>Help</span></button>
+        <button data-view="settings" title="Settings" aria-label="Settings"><span class="dot"></span><span>Settings</span></button>
         <details class="nav-more" id="moreNavigation">
           <summary>More</summary>
           <div class="nav nav-sub">
-            <button data-view="brandkit"><span class="dot"></span><span>Brand</span></button>
-            <button data-view="library"><span class="dot"></span><span>Library</span></button>
-            <button data-view="automation" data-feature-module="automation"><span class="dot"></span><span>Automation</span></button>
-            <button data-view="commerce" data-feature-module="commerce"><span class="dot"></span><span>Commerce</span></button>
-            <button data-view="ads" data-feature-module="ads"><span class="dot"></span><span>Ads</span></button>
-            <button data-view="actionlab"><span class="dot"></span><span>Next steps</span></button>
-            <button data-view="devices"><span class="dot"></span><span>Devices</span></button>
-            <button data-view="billing"><span class="dot"></span><span>Billing</span></button>
-            <button class="hidden" data-view="integrations"><span class="dot"></span><span>Admin</span></button>
+            <button data-view="brandkit" title="Brand" aria-label="Brand"><span class="dot"></span><span>Brand</span></button>
+            <button data-view="library" title="Library" aria-label="Library"><span class="dot"></span><span>Library</span></button>
+            <button data-view="automation" data-feature-module="automation" title="Automation" aria-label="Automation"><span class="dot"></span><span>Automation</span></button>
+            <button data-view="commerce" data-feature-module="commerce" title="Commerce" aria-label="Commerce"><span class="dot"></span><span>Commerce</span></button>
+            <button data-view="ads" data-feature-module="ads" title="Ads" aria-label="Ads"><span class="dot"></span><span>Ads</span></button>
+            <button data-view="actionlab" title="Next steps" aria-label="Next steps"><span class="dot"></span><span>Next steps</span></button>
+            <button data-view="devices" title="Devices" aria-label="Devices"><span class="dot"></span><span>Devices</span></button>
+            <button data-view="billing" title="Billing" aria-label="Billing"><span class="dot"></span><span>Billing</span></button>
+            <button class="hidden" data-view="integrations" title="Admin" aria-label="Admin"><span class="dot"></span><span>Admin</span></button>
           </div>
         </details>
       </nav>
@@ -1256,13 +1295,13 @@
           <option value="dashboard">Dashboard</option>
           <option value="onboarding" data-onboarding-nav>Get started</option>
           <option value="brandkit">Brand</option>
-          <option value="studio">Studio</option>
+          <option value="studio">Create</option>
           <option value="library">Library</option>
           <option value="approvals">Approvals</option>
-          <option value="calendar">Calendar</option>
-          <option value="proof">Manual results</option>
+          <option value="calendar">Plan</option>
+          <option value="proof">Results</option>
           <option value="automation">Automation</option>
-          <option value="growth">Growth</option>
+          <option value="growth">Audience</option>
           <option value="commerce">Commerce</option>
           <option value="ads">Ads</option>
           <option value="responses">Responses</option>
@@ -1275,6 +1314,13 @@
           <option value="settings">Settings</option>
         </select>
       </label>
+      <nav class="mobile-tab-bar" id="mobileTabBar" aria-label="Daily views">
+        <button type="button" data-view="dashboard">Dashboard</button>
+        <button type="button" data-view="studio">Create</button>
+        <button type="button" data-view="calendar">Plan</button>
+        <button type="button" data-view="growth">Audience</button>
+        <button type="button" data-view="responses">Responses</button>
+      </nav>
 
       <div class="campaigns-small">
         <div class="row" style="margin-bottom:10px">
@@ -1308,10 +1354,35 @@
             <h2 id="activeCampaignTitle">No campaign</h2>
             <p id="activeCampaignMeta">Create or select a campaign to begin.</p>
             <div class="actions">
-              <button class="primary" data-jump="studio">Open Studio</button>
+              <button class="primary" data-jump="studio">Open Create</button>
             </div>
           </div>
         </div>
+
+        <div class="panel">
+          <div class="signal-score-card" id="signalScoreCard">
+            <div class="signal-score-hero">
+              <div>
+                <p class="small-label">Audience Cue Engine</p>
+                <h2>Signal Score</h2>
+                <p>Four live pillars, 0–100. Manual, computed, and placeholder counts never raise this score.</p>
+              </div>
+              <div class="signal-score-value" id="signalScoreValue">—<span>/100</span></div>
+            </div>
+            <div class="tags" id="signalScoreMeta"><span class="tag">Evidence tier loading</span></div>
+            <div class="stack" id="signalScorePillars"></div>
+            <p class="small-label">Act on this cue</p>
+            <div class="signal-actions" id="signalScoreActions"></div>
+          </div>
+        </div>
+        <div style="height:14px"></div>
+        <div class="panel" id="dashboardAudienceDigestPanel">
+          <h2>What your audience is asking</h2>
+          <p>Questions, repeated themes, and replies from the last 7 days.</p>
+          <div style="height:12px"></div>
+          <div class="audience-digest" id="dashboardAudienceDigest"><div class="empty">Audience questions appear here after connected accounts send real comments, mentions, or messages.</div></div>
+        </div>
+        <div style="height:14px"></div>
 
         <div class="grid-4">
           <div class="metric"><span>Campaigns</span><strong id="metricCampaigns">0</strong><em>stored here</em></div>
@@ -1368,12 +1439,13 @@
           <div class="panel">
             <div class="row">
               <div>
-                <h2>You, the brand, and the outcome</h2>
-                <p>This becomes the private operating profile for this workspace.</p>
+                <h2>Three quick steps</h2>
+                <p>Who you are, what you want, and where you publish. Everything else can wait.</p>
               </div>
               <button class="primary" id="completeOnboarding" type="button">Build my workspace</button>
             </div>
             <div style="height:12px"></div>
+            <p class="small-label">1. Who you are</p>
             <div class="form-grid">
               <label>
                 <span class="small-label">Account type</span>
@@ -1394,6 +1466,10 @@
                   <option value="agency">Several brands or clients</option>
                 </select>
               </label>
+              <label>
+                <span class="small-label">Business name</span>
+                <input id="businessNameInput" placeholder="Brand, LLC, personal brand, or shop">
+              </label>
             </div>
             <label>
               <span class="small-label">Bio</span>
@@ -1402,7 +1478,7 @@
             <div style="height:10px"></div>
             <label>
               <span class="small-label">Purpose</span>
-              <textarea id="purposeInput" placeholder="What are we trying to grow and why?"></textarea>
+              <textarea id="purposeInput" placeholder="What do you want Social Cues to help you grow?"></textarea>
             </label>
             <div class="form-grid">
               <label>
@@ -1413,10 +1489,21 @@
                 <span class="small-label">Audience</span>
                 <input id="audienceDescInput" placeholder="Creators, local businesses, agencies...">
               </label>
-              <label>
-                <span class="small-label">Business name</span>
-                <input id="businessNameInput" placeholder="Brand, LLC, personal brand, or shop">
-              </label>
+            </div>
+            <div style="height:14px"></div>
+            <p class="small-label">2. Primary goal</p>
+            <span class="small-label">What should Social Cues help accomplish?</span>
+            <div class="choice-grid" id="onboardingGoalChoices">
+              <label><input type="checkbox" value="awareness" data-onboarding-goal><span>Build awareness</span></label>
+              <label><input type="checkbox" value="audience" data-onboarding-goal><span>Understand my audience</span></label>
+              <label><input type="checkbox" value="community" data-onboarding-goal><span>Grow a community</span></label>
+              <label><input type="checkbox" value="leads" data-onboarding-goal><span>Generate leads</span></label>
+              <label><input type="checkbox" value="sales" data-onboarding-goal><span>Increase sales</span></label>
+              <label><input type="checkbox" value="support" data-onboarding-goal><span>Manage responses</span></label>
+            </div>
+            <details class="notice" id="onboardingMoreDetails">
+              <summary>More details (optional)</summary>
+              <div class="form-grid" style="margin-top:12px">
               <label>
                 <span class="small-label">Legal setup</span>
                 <select id="legalStructureInput">
@@ -1476,17 +1563,8 @@
                   <option value="manual">Prepare content, publish manually</option>
                 </select>
               </label>
-            </div>
-            <div style="height:14px"></div>
-            <span class="small-label">What should Social Cues help accomplish?</span>
-            <div class="choice-grid" id="onboardingGoalChoices">
-              <label><input type="checkbox" value="awareness" data-onboarding-goal><span>Build awareness</span></label>
-              <label><input type="checkbox" value="audience" data-onboarding-goal><span>Understand my audience</span></label>
-              <label><input type="checkbox" value="community" data-onboarding-goal><span>Grow a community</span></label>
-              <label><input type="checkbox" value="leads" data-onboarding-goal><span>Generate leads</span></label>
-              <label><input type="checkbox" value="sales" data-onboarding-goal><span>Increase sales</span></label>
-              <label><input type="checkbox" value="support" data-onboarding-goal><span>Manage responses</span></label>
-            </div>
+              </div>
+            </details>
           </div>
           <div class="panel">
             <h2>What this setup changes</h2>
@@ -1498,13 +1576,21 @@
         <div class="onboarding-account-setup">
           <div class="row">
             <div>
-              <h2>Prepare your accounts</h2>
-              <p>Choose the platforms this workspace will use and confirm each public posting asset is ready before connecting it.</p>
+              <h2>3. Platforms</h2>
+              <p>Choose the platforms this workspace will use. Bluesky, Mastodon, and WooCommerce connect without developer setup.</p>
             </div>
             <span class="pill" id="onboardingAccountProgress">0 selected</span>
           </div>
           <div style="height:12px"></div>
-          <div class="notice"><strong>Choose only what you use now.</strong> Unselected services stay available through Accounts and Help without filling your daily workspace. Facebook uses a personal profile to authorize a managed Page, while Google can authorize several YouTube channels; Social Cues binds to the public asset that will actually publish.</div>
+          <div class="notice"><strong>Choose only what you use now.</strong> Unselected services stay available through Accounts and Help without filling your daily workspace.</div>
+          <div id="onboardingQuickConnects" class="quick-connect-row">
+            <strong>Quick connect — no developer setup</strong>
+            <div class="quick-connect-actions">
+              <button type="button" class="secondary" data-onboarding-connect="bluesky">Connect Bluesky</button>
+              <button type="button" class="secondary" data-onboarding-connect="mastodon">Connect Mastodon</button>
+              <button type="button" class="secondary" data-onboarding-connect="woocommerce">Connect WooCommerce</button>
+            </div>
+          </div>
           <div class="onboarding-platform-grid" id="onboardingPlatformChoices"></div>
           <div class="onboarding-requirements" id="onboardingAccountRequirements"></div>
         </div>
@@ -1588,7 +1674,7 @@
           <div class="row">
             <div>
               <h2>Quick post</h2>
-              <p>Prepare one ready image or video for one connected account or every compatible account.</p>
+              <p>Prepare a caption, with an optional image or video, for one connected account or every compatible account.</p>
             </div>
             <div class="actions">
               <button class="secondary" id="prepareQuickPostOne" type="button">Prepare one place</button>
@@ -1598,7 +1684,7 @@
           <div style="height:14px"></div>
           <div class="form-grid">
             <label>
-              <span class="small-label">Ready image or video</span>
+              <span class="small-label">Ready image or video (optional for text posts)</span>
               <input id="quickPostMediaInput" type="file" accept="image/*,video/*">
             </label>
             <label>
@@ -1641,7 +1727,18 @@
           <div style="height:10px"></div>
           <label class="check-row"><input id="quickPostIncludeLinks" type="checkbox" checked> <span>Include useful connected profile links</span></label>
           <div style="height:14px"></div>
-          <div class="notice" id="quickPostUploadStatus">Choose an image or video to begin.</div>
+          <div class="notice" id="quickPostUploadStatus">Write a caption to begin. Add an image or video when the destination needs media.</div>
+          <div id="quickPostTikTokPrivacy" hidden>
+            <label>
+              <span class="small-label">TikTok privacy level</span>
+              <select id="quickPostTikTokPrivacySelect" required>
+                <option value="">Choose privacy level…</option>
+                <option value="PUBLIC_TO_EVERYONE">Public to everyone</option>
+                <option value="MUTUAL_FOLLOW_FRIENDS">Mutual follow friends</option>
+                <option value="SELF_ONLY">Only me</option>
+              </select>
+            </label>
+          </div>
           <progress class="upload-progress" id="quickPostUploadProgress" max="100" value="0" hidden></progress>
           <div class="actions" id="quickPostUploadActions" hidden>
             <button class="danger" id="cancelQuickPostUpload" type="button">Cancel upload</button>
@@ -1853,13 +1950,52 @@
           <div class="stack" id="rawVideoPlanList"></div>
         </div>
         <div style="height:14px"></div>
+        <div class="panel" id="opusclipStudio" data-studio-lane="video">
+          <div class="row">
+            <div>
+              <h2>Clip with OpusClip</h2>
+              <p>Turn a long video into ranked short clips, then send the keepers to Approvals.</p>
+            </div>
+            <button class="secondary" id="refreshOpusClipStudio" type="button">Refresh status</button>
+          </div>
+          <div style="height:12px"></div>
+          <div class="form-grid">
+            <label>
+              <span class="small-label">Library or uploaded video</span>
+              <select id="opusclipLibrarySelect">
+                <option value="">Choose a library video</option>
+              </select>
+            </label>
+            <label>
+              <span class="small-label">Or paste a video URL</span>
+              <input id="opusclipVideoUrl" type="url" placeholder="https://youtube.com/watch?v=...">
+            </label>
+            <label>
+              <span class="small-label">Project title</span>
+              <input id="opusclipProjectTitle" maxlength="200" placeholder="Optional clip project title">
+            </label>
+          </div>
+          <div class="actions">
+            <button class="primary" id="submitOpusClipStudio" type="button">Clip with OpusClip</button>
+          </div>
+          <div style="height:12px"></div>
+          <div class="notice" id="opusclipStudioStatus">Connect OpusClip in Accounts to start clipping.</div>
+          <div class="stack" id="opusclipClipList"></div>
+        </div>
+        <div style="height:14px"></div>
         <div class="panel" id="voiceoverStudio" data-studio-lane="voice" hidden>
           <div class="row">
             <div>
               <h2>Campaign voiceover</h2>
               <p id="elevenlabsVoiceoverStatus">Platform-funded voiceovers load this workspace's voices and monthly character allowance. Advanced: Use your own ElevenLabs API key is optional.</p>
             </div>
-            <button class="secondary" id="loadElevenlabsCatalog">Load voices</button>
+            <button class="secondary" id="loadElevenlabsCatalog">Refresh voices</button>
+          </div>
+          <div style="height:12px"></div>
+          <div class="usage-meter" id="elevenlabsUsageMeter">
+            <div class="row"><span class="small-label">Character usage</span><span id="elevenlabsUsageLabel">Loading allowance…</span></div>
+            <div class="usage-meter-bar"><i id="elevenlabsUsageBar" style="width:0%"></i></div>
+            <span class="small-label" id="elevenlabsUsageReset">Monthly allowance resets at the start of next month.</span>
           </div>
           <div style="height:12px"></div>
           <label>
@@ -2105,19 +2241,27 @@
 
       <section id="growth" class="section">
         <div class="panel">
-          <div class="signal-score-card" id="signalScoreCard">
+          <div class="signal-score-card" id="audienceSignalScoreCard">
             <div class="signal-score-hero">
               <div>
                 <p class="small-label">Audience Cue Engine</p>
                 <h2>Signal Score</h2>
                 <p>Four live pillars, 0–100. Manual, computed, and placeholder counts never raise this score.</p>
               </div>
-              <div class="signal-score-value" id="signalScoreValue">—<span>/100</span></div>
+              <div class="signal-score-value" data-signal-score-value>—<span>/100</span></div>
             </div>
-            <div class="tags" id="signalScoreMeta"><span class="tag">Evidence tier loading</span></div>
-            <div class="stack" id="signalScorePillars"></div>
-            <div class="signal-actions" id="signalScoreActions"></div>
+            <div class="tags" data-signal-score-meta><span class="tag">Evidence tier loading</span></div>
+            <div class="stack" data-signal-score-pillars></div>
+            <p class="small-label">Act on this cue</p>
+            <div class="signal-actions" data-signal-score-actions></div>
           </div>
+        </div>
+        <div style="height:14px"></div>
+        <div class="panel">
+          <h2>What your audience is asking</h2>
+          <p>Questions, repeated themes, and replies from the last 7 days.</p>
+          <div style="height:12px"></div>
+          <div class="audience-digest" id="audienceDigest"><div class="empty">Audience questions appear here after connected accounts send real comments, mentions, or messages.</div></div>
         </div>
         <div style="height:14px"></div>
         <div class="panel">
@@ -2134,55 +2278,59 @@
           <div class="stack" id="audienceBrief"><div class="empty">Refresh insights, then build the first evidence-backed brief.</div></div>
         </div>
         <div style="height:14px"></div>
-        <div class="grid-2">
-          <div class="panel">
-            <h2>Growth diagnosis</h2>
-            <p>Live source data and computed account state are separated so growth never reads like unsourced platform analytics.</p>
-            <div style="height:14px"></div>
-            <div class="stack" id="growthList"></div>
+        <details class="panel" id="audienceDetails">
+          <summary><strong>Details</strong> — growth diagnosis, data readiness, listening, and channel signals</summary>
+          <div style="height:14px"></div>
+          <div class="grid-2">
+            <div class="panel">
+              <h2>Growth diagnosis</h2>
+              <p>Live source data and computed account state are separated so growth never reads like unsourced platform analytics.</p>
+              <div style="height:14px"></div>
+              <div class="stack" id="growthList"></div>
+            </div>
+            <div class="panel">
+              <h2>Data readiness</h2>
+              <p>Connected providers become analytics sources only after OAuth, permissions, and asset discovery all agree.</p>
+              <div style="height:14px"></div>
+              <div class="stack" id="growthReadiness"></div>
+            </div>
           </div>
-          <div class="panel">
-            <h2>Data readiness</h2>
-            <p>Connected providers become analytics sources only after OAuth, permissions, and asset discovery all agree.</p>
-            <div style="height:14px"></div>
-            <div class="stack" id="growthReadiness"></div>
-          </div>
-        </div>
-        <div style="height:14px"></div>
-        <div class="grid-2">
-          <div class="panel">
-            <div class="row">
-              <div>
-                <h2>Audience listening</h2>
-                <p>Search connected conversation and discovery APIs for real audience language and campaign opportunities.</p>
+          <div style="height:14px"></div>
+          <div class="grid-2">
+            <div class="panel">
+              <div class="row">
+                <div>
+                  <h2>Audience listening</h2>
+                  <p>Search connected conversation and discovery APIs for real audience language and campaign opportunities.</p>
+                </div>
+                <button class="secondary" id="runListeningSearch">Search</button>
               </div>
-              <button class="secondary" id="runListeningSearch">Search</button>
+              <div class="form-grid">
+                <label>
+                  <span class="small-label">Search</span>
+                  <input id="listeningQuery" maxlength="120" placeholder="Topic, phrase, audience question, or competitor">
+                </label>
+                <label>
+                  <span class="small-label">Source</span>
+                  <select id="listeningProvider">
+                    <option value="threads">Threads</option>
+                    <option value="youtube">YouTube</option>
+                  </select>
+                </label>
+              </div>
+              <div style="height:14px"></div>
+              <div class="stack" id="listeningResult"><div class="empty">Run a search to collect live language from a connected source.</div></div>
             </div>
-            <div class="form-grid">
-              <label>
-                <span class="small-label">Search</span>
-                <input id="listeningQuery" maxlength="120" placeholder="Topic, phrase, audience question, or competitor">
-              </label>
-              <label>
-                <span class="small-label">Source</span>
-                <select id="listeningProvider">
-                  <option value="threads">Threads</option>
-                  <option value="youtube">YouTube</option>
-                </select>
-              </label>
+            <div class="panel">
+              <h2>Channel signals</h2>
+              <p>Open the provider metrics and creator signals that feed the diagnosis.</p>
+              <div style="height:14px"></div>
+              <div class="stack" id="growthSourceList"></div>
+              <div style="height:14px"></div>
+              <div class="stack" id="growthSourceResult"><div class="empty">Choose a signal source.</div></div>
             </div>
-            <div style="height:14px"></div>
-            <div class="stack" id="listeningResult"><div class="empty">Run a search to collect live language from a connected source.</div></div>
           </div>
-          <div class="panel">
-            <h2>Channel signals</h2>
-            <p>Open the provider metrics and creator signals that feed the diagnosis.</p>
-            <div style="height:14px"></div>
-            <div class="stack" id="growthSourceList"></div>
-            <div style="height:14px"></div>
-            <div class="stack" id="growthSourceResult"><div class="empty">Choose a signal source.</div></div>
-          </div>
-        </div>
+        </details>
       </section>
 
       <section id="commerce" class="section">
@@ -2220,6 +2368,7 @@
               <select id="commerceSignalSource">
                 <option>Shopify</option>
                 <option>Etsy</option>
+                <option>WooCommerce</option>
                 <option>Meta</option>
                 <option>Website</option>
                 <option>Manual customer report</option>
@@ -2246,24 +2395,19 @@
       </section>
 
       <section id="responses" class="section">
-        <div class="grid-2">
-          <div class="panel">
-            <div class="row">
-              <div>
-                <h2>Response inbox</h2>
-                <p>Read, review, reply to, and moderate audience conversations from connected accounts.</p>
-              </div>
+        <div class="panel">
+          <div class="row">
+            <div>
+              <h2>Response inbox</h2>
+              <p>Read, review, reply to, and moderate audience conversations from connected accounts.</p>
+            </div>
+            <div class="actions">
+              <label class="check-row"><input id="responseNeedsReplyFilter" type="checkbox"> <span>Needs reply</span></label>
               <button class="secondary" id="refreshResponses">Refresh</button>
             </div>
-            <div style="height:14px"></div>
-            <div class="stack" id="responseInbox"></div>
           </div>
-          <div class="panel">
-            <h2>Response readiness</h2>
-            <p>Social Cues separates read access, reply drafting, moderation actions, and live sending gates.</p>
-            <div style="height:14px"></div>
-            <div class="stack" id="responseReadiness"></div>
-          </div>
+          <div style="height:14px"></div>
+          <div class="stack" id="responseInbox"></div>
         </div>
         <div style="height:14px"></div>
         <div class="grid-2">
@@ -2271,7 +2415,7 @@
             <div class="row">
               <div>
                 <h2>Comment-to-DM rules</h2>
-                <p>Keyword automations send a Private Reply from the connected Facebook Page or Instagram account. No ManyChat API key is required.</p>
+                <p>Keyword automations send a private reply from the connected Facebook Page or Instagram account.</p>
               </div>
               <button class="secondary" id="loadCommentToDmRules">Load rules</button>
             </div>
@@ -2280,7 +2424,7 @@
           </div>
           <div class="panel">
             <h2>Keyword rule</h2>
-            <p>Preview first. Live Private Replies use Meta's official comment_id recipient and stay inside the 7-day window.</p>
+            <p>Preview first. Live private replies stay inside Meta's 7-day comment window.</p>
             <div class="form-grid">
               <label>
                 <span class="small-label">Rule name</span>
@@ -2305,8 +2449,11 @@
                 </select>
               </label>
               <label>
-                <span class="small-label">Page or Instagram account id</span>
-                <input id="commentToDmTargetAccountId" maxlength="64" placeholder="Optional provider account id">
+                <span class="small-label">Connected Page or Instagram account</span>
+                <select id="commentToDmTargetAccountSelect">
+                  <option value="">Choose a connected account</option>
+                </select>
+                <input id="commentToDmTargetAccountId" maxlength="64" placeholder="Or paste an account id if none are listed yet">
               </label>
               <label>
                 <span class="small-label">Status</span>
@@ -2331,10 +2478,18 @@
             <div class="actions">
               <button class="secondary" id="saveCommentToDmRule">Save rule</button>
               <button class="secondary" id="previewCommentToDmRule">Preview</button>
+              <button class="secondary hidden" id="cancelCommentToDmEdit" type="button">Cancel edit</button>
             </div>
             <div class="notice" id="commentToDmResult">No Comment-to-DM rule has been saved yet.</div>
           </div>
         </div>
+        <div style="height:14px"></div>
+        <details class="panel" id="responseReadinessDetails">
+          <summary><strong>Response readiness</strong> — connection and sending checks</summary>
+          <p>Social Cues separates read access, reply drafting, moderation actions, and live sending gates.</p>
+          <div style="height:14px"></div>
+          <div class="stack" id="responseReadiness"></div>
+        </details>
         <div style="height:14px"></div>
         <div class="panel">
           <div class="row">
@@ -3083,7 +3238,7 @@
       { id: "etsy", account: "Etsy seller account that owns the shop", prepare: "Authorize the member account that owns the intended Etsy shop. Listing management needs listing scopes, while orders and receipts require transaction access.", actsAs: "The selected Etsy shop", linkage: "The Etsy member signs in; the shop ID is the commerce asset Social Cues uses." },
       { id: "woocommerce", account: "WooCommerce store administrator on the creator's own WordPress site", prepare: "Enter the store URL, then approve Social Cues on the WooCommerce authorize screen. No WooCommerce developer portal registration is required.", actsAs: "The selected WooCommerce store", linkage: "The store owner approves 1-click auth; Social Cues stores the returned REST keys on the server only." },
       { id: "canva", account: "Canva account that owns the brand designs and folders", prepare: "Authorize the account or team containing the intended brand assets, templates, folders, and exports. Select the correct Canva team when the user belongs to more than one.", actsAs: "The authorized Canva user or team asset library", linkage: "Canva Connect account access is separate from the Social Cues Canva developer application." },
-      { id: "comment_to_dm", account: "Facebook Page or Instagram professional account already connected by Meta or Instagram Login", prepare: "Connect the Page or Instagram account that should send Private Replies. No ManyChat API key is required.", actsAs: "The selected Facebook Page or Instagram professional account", linkage: "Comment-to-DM uses the existing Meta / Instagram OAuth tokens stored for this workspace." },
+      { id: "comment_to_dm", account: "Facebook Page or Instagram professional account already connected by Meta or Instagram Login", prepare: "Connect the Page or Instagram account that should send private replies.", actsAs: "The selected Facebook Page or Instagram professional account", linkage: "Comment-to-DM uses the existing Meta / Instagram connection stored for this workspace." },
       { id: "elevenlabs", account: "Platform-funded Social Cues voiceovers; no customer ElevenLabs key is required", prepare: "Open Campaign Studio and generate an approval-gated voiceover. Advanced: Use your own ElevenLabs API key only if this workspace wants a separate customer-owned restricted API key.", actsAs: "The Social Cues platform voice workspace, or the customer's ElevenLabs workspace when an optional own key is connected", linkage: "Monthly character metering stays server-owned. Social Cues never needs an ElevenLabs password." },
       { id: "heygen", account: "Customer-owned HeyGen account connected by OAuth", prepare: "Use the HeyGen account and plan that should supply this workspace's video capabilities and credits, then authorize from Social Cues.", actsAs: "The authenticated HeyGen account returned by the MCP current-user capability", linkage: "HeyGen bills the customer for their own plan and credits; Social Cues stores OAuth tokens server-side and never asks the customer for a HeyGen key." },
       { id: "opusclip", account: "Customer-owned OpusClip account connected by OAuth", prepare: "Use the OpusClip account and plan that should supply this workspace's clipping credits, then authorize from Social Cues.", actsAs: "The authenticated OpusClip organization returned by the MCP whoami capability", linkage: "OpusClip bills the customer for their own plan and credits; Social Cues stores OAuth tokens server-side and never asks the customer for an OpusClip key." }
@@ -5429,6 +5584,14 @@
         showAppResult("Content approval needed", "Complete step 1 by approving this post before the final queue confirmation.", "error");
         return;
       }
+      if (variant.platform === "tiktok" && ["approved", "queued"].includes(status) && !clean(variant.privacyLevel || document.querySelector(`[data-tiktok-privacy="${CSS.escape(id)}"]`)?.value || "")) {
+        showAppResult("Choose a TikTok privacy level", "TikTok requires an explicit privacy choice before this post can be approved or queued.", "error");
+        return;
+      }
+      if (variant.platform === "tiktok") {
+        const selectedPrivacy = clean(document.querySelector(`[data-tiktok-privacy="${CSS.escape(id)}"]`)?.value || variant.privacyLevel || "");
+        if (selectedPrivacy) variant.privacyLevel = selectedPrivacy;
+      }
       if (status === "queued" && !confirm(`Final check: queue the approved ${platformName(variant.platform)} post for delivery?`)) return;
       if (status === "queued" && variant.platform === "youtube") {
         alert("YouTube reminder: Social Cues prepares uploads private-first. Public automated publishing needs Google OAuth, YouTube upload scope, and Google API compliance/audit clearance.");
@@ -6615,6 +6778,8 @@
       $$('[data-studio-lane]').forEach(lane => {
         lane.hidden = lane.dataset.studioLane !== studioMode;
       });
+      if (studioMode === "voice") loadElevenlabsCatalog({ quiet: true });
+      if (studioMode === "video") renderOpusClipStudio();
     }
 
     function providerDisplayName(account) {
@@ -7480,9 +7645,23 @@
       }
     }
 
+    function oauthConnectQuery(provider) {
+      const params = new URLSearchParams({ provider, platform: provider });
+      if (provider === "bluesky") {
+        const handle = clean(document.querySelector("[data-bluesky-handle]")?.value || "");
+        if (handle) params.set("handle", handle.replace(/^@/, ""));
+      }
+      if (provider === "mastodon") {
+        const instance = clean(document.querySelector("[data-mastodon-server]")?.value || "");
+        if (instance) params.set("instance", instance.replace(/^https?:\/\//, "").replace(/\/$/, ""));
+      }
+      return params.toString();
+    }
+
     async function startProviderOAuth(provider, platform = provider) {
       try {
-        const response = await authedFetch(`/api/oauth/connect-url?provider=${encodeURIComponent(provider)}&platform=${encodeURIComponent(platform)}`);
+        const extra = provider === "bluesky" || provider === "mastodon" ? oauthConnectQuery(provider) : `provider=${encodeURIComponent(provider)}&platform=${encodeURIComponent(platform)}`;
+        const response = await authedFetch(`/api/oauth/connect-url?${extra}`);
         const data = await response.json().catch(() => ({}));
         if (!response.ok || data.ok === false) throw new Error(data.error || `${platformName(platform)} did not return a connect URL.`);
         if (data.url) {
@@ -8322,6 +8501,8 @@
       if (actions) actions.hidden = !busy;
     }
 
+    const textOnlyQuickPostPlatformIds = new Set(["bluesky", "mastodon", "x", "threads", "facebook", "linkedin"]);
+
     function quickPostMediaKind(file = null) {
       if (file?.type?.startsWith("video/")) return "video";
       if (file?.type?.startsWith("image/")) return "image";
@@ -8357,6 +8538,7 @@
     }
 
     function quickPostCompatiblePlatforms(kind = "", format = "auto") {
+      if (kind === "text") return [...textOnlyQuickPostPlatformIds];
       const preferred = kind === "video" && format !== "standard"
         ? ["instagram", "youtube", "tiktok", "threads", "facebook"]
         : ["facebook", "instagram", "threads", "youtube", "tiktok"];
@@ -8392,7 +8574,7 @@
       const select = $("#quickPostPlatformInput");
       if (!select) return;
       const file = $("#quickPostMediaInput")?.files?.[0] || null;
-      const kind = quickPostMediaKind(file);
+      const kind = quickPostMediaKind(file) || "text";
       const format = $("#quickPostFormatInput")?.value || "auto";
       const previous = select.value;
       const rows = quickPostConnectedTargets(kind, format);
@@ -8401,6 +8583,8 @@
         : `<option value="">Connect a compatible posting account first</option>`;
       select.disabled = !rows.length;
       if (rows.some(row => row.platformId === previous)) select.value = previous;
+      const tiktokPrivacy = $("#quickPostTikTokPrivacy");
+      if (tiktokPrivacy) tiktokPrivacy.hidden = select.value !== "tiktok";
     }
 
     function safeQuickPostUrl(value = "") {
@@ -8525,14 +8709,14 @@
 
     async function prepareQuickPost(mode = "single") {
       const file = $("#quickPostMediaInput")?.files?.[0] || null;
-      const kind = quickPostMediaKind(file);
-      if (!file || !kind) {
-        showAppResult("Choose media first", "Quick Post accepts any image or video supported by your browser.", "error");
-        return;
-      }
+      const kind = quickPostMediaKind(file) || "text";
       const caption = clean($("#quickPostCaptionInput")?.value || "");
       if (!caption) {
         showAppResult("Add the post message", "Write the caption or description before preparing platform drafts.", "error");
+        return;
+      }
+      if (kind !== "text" && (!file || !quickPostMediaKind(file))) {
+        showAppResult("Choose media first", "Add an image or video, or prepare a text-only post for Bluesky, Mastodon, X, Threads, Facebook, or LinkedIn.", "error");
         return;
       }
       const titleInput = clean($("#quickPostTitleInput")?.value || "");
@@ -8540,7 +8724,7 @@
       const destinationCta = $("#quickPostCtaInput")?.value || "learn_more";
       const includeConnectedLinks = Boolean($("#quickPostIncludeLinks")?.checked);
       const selectedPlatformBeforeSync = $("#quickPostPlatformInput")?.value || "";
-      const format = kind === "video" ? ($("#quickPostFormatInput")?.value || "auto") : "image";
+      const format = kind === "video" ? ($("#quickPostFormatInput")?.value || "auto") : kind === "text" ? "text" : "image";
       if (SERVER_MODE) {
         await refreshConnectedAccountsFromServer();
         mergeProviderEvidenceIntoModel(metaState);
@@ -8550,14 +8734,20 @@
       const selectedPlatform = $("#quickPostPlatformInput")?.value || selectedPlatformBeforeSync;
       const targets = mode === "everywhere" ? allTargets : allTargets.filter(row => row.platformId === selectedPlatform).slice(0, 1);
       if (!targets.length) {
-        showAppResult("No compatible posting account", "Connect and select an account that can publish this media type.", "error");
+        showAppResult("No compatible posting account", kind === "text" ? "Connect Bluesky, Mastodon, X, Threads, Facebook, or LinkedIn to prepare a text post." : "Connect and select an account that can publish this media type.", "error");
+        return;
+      }
+      if (targets.some(row => row.platformId === "tiktok") && !clean($("#quickPostTikTokPrivacySelect")?.value || "")) {
+        showAppResult("Choose a TikTok privacy level", "TikTok requires an explicit privacy choice before a post can be prepared.", "error");
+        $("#quickPostTikTokPrivacy")?.removeAttribute("hidden");
+        $("#quickPostTikTokPrivacySelect")?.focus();
         return;
       }
       const buttons = [$("#prepareQuickPostOne"), $("#prepareQuickPostEverywhere")].filter(Boolean);
       buttons.forEach(button => { button.disabled = true; });
       try {
         let asset = null;
-        if (SERVER_MODE) {
+        if (SERVER_MODE && file) {
           setQuickPostUploadState(`Preparing private storage for ${file.name}...`, { progress: 0, busy: true });
           const reservation = await reserveMediaAsset(file, `Quick post: ${file.name}`);
           quickPostUploadController = new AbortController();
@@ -8565,7 +8755,7 @@
           if (asset?.status !== "uploaded") throw new Error("Private media storage is not ready for provider publishing.");
         }
         const now = new Date().toISOString();
-        const media = quickPostMediaRecord(file, asset);
+        const media = file ? quickPostMediaRecord(file, asset) : { type: "text", name: "Text post", provider: "Social Cues", suggestion: "Text-only post." };
         const input = {
           destinationUrl,
           cta: destinationCta,
@@ -8574,7 +8764,7 @@
         const batch = {
           id: uid("quick"),
           type: "quick-post",
-          title: titleInput || file.name.replace(/\.[^.]+$/, "") || "Quick post",
+          title: titleInput || (file?.name ? file.name.replace(/\.[^.]+$/, "") : "") || caption.slice(0, 60) || "Quick post",
           brief: caption,
           mode,
           mediaKind: kind,
@@ -8592,7 +8782,8 @@
             postingIdentity: row.identity,
             deliveryMode: row.deliveryMode || quickPostDeliveryMode(row.platformId, row.account),
             status: "draft",
-            title: titleInput || (row.platformId === "youtube" ? file.name.replace(/\.[^.]+$/, "") : ""),
+            title: titleInput || (row.platformId === "youtube" && file?.name ? file.name.replace(/\.[^.]+$/, "") : ""),
+            privacyLevel: row.platformId === "tiktok" ? clean($("#quickPostTikTokPrivacySelect")?.value || "") : "",
             copy: quickPostDescription(row.platformId, caption, input),
             contentFormat: quickPostFormatName(row.platformId, kind, format),
             destinationUrl: safeQuickPostUrl(input.destinationUrl),
@@ -8606,7 +8797,7 @@
         model.quickPosts.unshift(batch);
         model.quickPosts = model.quickPosts.slice(0, 50);
         saveModel(`Prepared ${batch.variants.length} one-shot ${kind} post${batch.variants.length === 1 ? "" : "s"}.`);
-        setQuickPostUploadState(`${file.name} is private, verified, and ready for approval.`, { progress: 100, busy: false, tone: "success" });
+        setQuickPostUploadState(file ? `${file.name} is private, verified, and ready for approval.` : "Text post is ready for approval.", { progress: 100, busy: false, tone: "success" });
         showAppResult("Quick post prepared", `${batch.variants.length} platform-native draft${batch.variants.length === 1 ? " is" : "s are"} ready for approval.`, "success");
       } catch (error) {
         setQuickPostUploadState(error.name === "AbortError" ? "Upload canceled." : error.message, { progress: 0, busy: false, tone: "error" });
@@ -8940,40 +9131,132 @@
       const subscription = byokConnected ? (readiness.subscription || account?.profile?.subscription || {}) : usage;
       const remaining = Number(subscription.charactersRemaining || 0);
       const limit = Number(subscription.characterLimit || 0);
+      const used = Number(subscription.charactersUsed ?? Math.max(0, limit - remaining));
       status.textContent = connected
         ? `${byokConnected ? (account.displayName || "ElevenLabs") : "Platform-funded ElevenLabs"}${subscription.tier ? ` - ${subscription.tier} plan` : ""}${limit ? ` - ${remaining.toLocaleString()} of ${limit.toLocaleString()} characters remain` : ""}.`
         : (readiness.nextAction || "Platform voiceovers are awaiting the server ElevenLabs key. Advanced: Use your own ElevenLabs API key is optional.");
+      const usageLabel = $("#elevenlabsUsageLabel");
+      const usageBar = $("#elevenlabsUsageBar");
+      const usageReset = $("#elevenlabsUsageReset");
+      if (usageLabel) usageLabel.textContent = limit ? `${used.toLocaleString()} / ${limit.toLocaleString()} characters used` : "Allowance will appear after voices load.";
+      if (usageBar) usageBar.style.width = `${limit ? Math.max(0, Math.min(100, Math.round((used / limit) * 100))) : 0}%`;
+      if (usageReset) usageReset.textContent = subscription.nextResetAt ? `Resets ${new Date(subscription.nextResetAt).toLocaleDateString()}` : "Monthly allowance resets at the start of next month.";
       loadButton.disabled = !connected;
       voiceSelect.disabled = !connected || !elevenlabsCatalog.voices.length;
       modelSelect.disabled = !connected || !elevenlabsCatalog.models.length;
       generateButton.disabled = !connected || !voiceSelect.value || !modelSelect.value;
     }
 
-    async function loadElevenlabsCatalog() {
+    async function loadElevenlabsCatalog(options = {}) {
       const button = $("#loadElevenlabsCatalog");
       const voiceSelect = $("#elevenlabsVoiceSelect");
       const modelSelect = $("#elevenlabsModelSelect");
-      if (!button || !voiceSelect || !modelSelect) return;
-      button.disabled = true;
-      button.textContent = "Loading...";
+      if (!voiceSelect || !modelSelect) return;
+      if (button) {
+        button.disabled = true;
+        button.textContent = "Loading...";
+      }
       try {
-        const response = await authedFetch("/api/elevenlabs/catalog");
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok || !data.ok) throw new Error(data.error || "ElevenLabs voices could not be loaded.");
+        const [catalogResponse, usageResponse] = await Promise.all([
+          authedFetch("/api/elevenlabs/catalog"),
+          authedFetch("/api/elevenlabs/usage")
+        ]);
+        const data = await catalogResponse.json().catch(() => ({}));
+        const usagePayload = await usageResponse.json().catch(() => ({}));
+        if (!catalogResponse.ok || !data.ok) throw new Error(data.error || "ElevenLabs voices could not be loaded.");
         elevenlabsCatalog = { voices: data.voices || [], models: data.models || [] };
+        if (usagePayload?.usage) {
+          metaState.elevenlabsStatus = { ...(metaState.elevenlabsStatus || {}), usage: usagePayload.usage, subscription: usagePayload.subscription || usagePayload.usage };
+        }
         voiceSelect.innerHTML = elevenlabsCatalog.voices.length
           ? elevenlabsCatalog.voices.map(voice => `<option value="${escapeHtml(voice.id)}">${escapeHtml(voice.name)}${voice.category ? ` - ${escapeHtml(voice.category)}` : ""}</option>`).join("")
-          : `<option value="">No voices available to this key</option>`;
+          : `<option value="">Voices will appear here when this workspace can generate audio.</option>`;
         modelSelect.innerHTML = elevenlabsCatalog.models.length
           ? elevenlabsCatalog.models.map(item => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.name)}</option>`).join("")
           : `<option value="">No text-to-speech models available</option>`;
-        showAppResult("ElevenLabs catalog loaded", `${elevenlabsCatalog.voices.length} voices and ${elevenlabsCatalog.models.length} text-to-speech models are available.`, "success");
+        if (!options.quiet) showAppResult("Voices ready", `${elevenlabsCatalog.voices.length} voices and ${elevenlabsCatalog.models.length} text-to-speech models are available.`, "success");
       } catch (error) {
-        showAppResult("ElevenLabs catalog failed", error.message, "error");
+        if (!options.quiet) showAppResult("Voices could not be loaded", error.message, "error");
       } finally {
-        button.textContent = "Load voices";
+        if (button) button.textContent = "Refresh voices";
         renderElevenlabsVoiceoverStudio();
       }
+    }
+
+    function renderOpusClipStudio() {
+      const status = $("#opusclipStudioStatus");
+      const list = $("#opusclipClipList");
+      const select = $("#opusclipLibrarySelect");
+      if (!status || !list) return;
+      const opus = metaState.opusclipStatus || {};
+      const connected = Boolean(opus.authenticatedAccount?.connected);
+      status.textContent = connected
+        ? (opus.clipping?.ready ? "OpusClip is ready. Choose a library video or paste a URL." : "OpusClip is connected. Refresh status if clipping is still warming up.")
+        : "Connect OpusClip in Accounts to start clipping.";
+      if (select) {
+        const videos = (model.mediaAssets || model.library || []).filter(asset => /video/i.test(asset.kind || asset.type || asset.mimeType || asset.name || ""));
+        select.innerHTML = `<option value="">Choose a library video</option>${videos.map(asset => `<option value="${escapeHtml(asset.publicUrl || asset.hostedUrl || asset.url || "")}">${escapeHtml(asset.name || asset.title || "Library video")}</option>`).join("")}`;
+      }
+      const jobs = Array.isArray(opus.jobs) ? opus.jobs : Array.isArray(customerSurfaceState.opusclipJobs) ? customerSurfaceState.opusclipJobs : [];
+      list.innerHTML = jobs.length ? jobs.map((job, index) => `
+        <article class="variant">
+          <div class="variant-head"><div><h3>${escapeHtml(job.title || job.projectId || "OpusClip project")}</h3><p>${escapeHtml(job.status || job.state || "processing")}</p></div></div>
+          ${(job.clips || []).map(clip => `<p>${escapeHtml(clip.title || clip.id || "Clip")}</p>`).join("")}
+          <div class="actions"><button type="button" class="primary" data-opusclip-send-approvals="${index}">Send to Approvals</button></div>
+        </article>
+      `).join("") : "";
+      list.querySelectorAll("[data-opusclip-send-approvals]").forEach(button => {
+        button.addEventListener("click", () => sendOpusClipJobToApprovals(jobs[Number(button.dataset.opusclipSendApprovals)]));
+      });
+    }
+
+    async function submitOpusClipStudio() {
+      const libraryUrl = clean($("#opusclipLibrarySelect")?.value || "");
+      const pastedUrl = clean($("#opusclipVideoUrl")?.value || "");
+      const videoUrl = pastedUrl || libraryUrl;
+      const title = clean($("#opusclipProjectTitle")?.value || "");
+      if (!videoUrl) return showAppResult("Add a video", "Choose a library video or paste a video URL before clipping.", "error");
+      try {
+        const response = await authedFetch("/api/opusclip/jobs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "submit_project", args: { videoUrl, ...(title ? { title } : {}) } })
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || data.ok === false) throw new Error(data.error || "OpusClip could not start this clipping project.");
+        customerSurfaceState.opusclipJobs = [{ ...(data.outcome || {}), title: title || "OpusClip project", status: data.outcome?.status || "processing", videoUrl }, ...(customerSurfaceState.opusclipJobs || [])];
+        showAppResult("OpusClip clipping started", data.outcome?.projectId ? "The clipping project is processing." : "The clipping project was submitted.", "success");
+        await refreshOpusClipState().catch(() => null);
+        renderOpusClipStudio();
+      } catch (error) {
+        showAppResult("OpusClip clipping failed", error.message, "error");
+      }
+    }
+
+    function sendOpusClipJobToApprovals(job = {}) {
+      const clip = (job.clips || [])[0] || {};
+      const copy = clip.title || job.title || "OpusClip short";
+      model.quickPosts = Array.isArray(model.quickPosts) ? model.quickPosts : [];
+      model.quickPosts.unshift({
+        id: uid("quick"),
+        type: "quick-post",
+        title: copy,
+        brief: copy,
+        mode: "single",
+        mediaKind: "video",
+        createdAt: new Date().toISOString(),
+        variants: [{
+          id: uid("quick-variant"),
+          platform: "tiktok",
+          status: "draft",
+          copy,
+          media: { type: "video", name: copy, url: clip.url || job.videoUrl || "" },
+          privacyLevel: "",
+          scheduledFor: new Date(Date.now() + 15 * 60 * 1000).toISOString()
+        }]
+      });
+      saveModel("OpusClip clip sent to Approvals.");
+      jump("approvals");
     }
 
     async function generateElevenlabsVoiceover() {
@@ -9601,7 +9884,8 @@
         $("#accountTypeInput").value = model.onboarding?.accountType || "business";
         $("#teamSizeInput").value = model.onboarding?.teamSize || "solo";
         $("#bioInput").value = model.onboarding?.bio || "";
-        $("#purposeInput").value = model.onboarding?.purpose || "";
+        const savedPurpose = model.onboarding?.purpose || "";
+        $("#purposeInput").value = /set up this account around the user's own brand/i.test(savedPurpose) ? "" : savedPurpose;
         $("#offerInput").value = model.onboarding?.offer || "";
         $("#audienceDescInput").value = model.onboarding?.audience || "";
         $("#businessNameInput").value = model.onboarding?.businessName || "";
@@ -9617,11 +9901,21 @@
         const savedGoals = new Set(Array.isArray(model.onboarding?.primaryGoals) ? model.onboarding.primaryGoals : []);
         $$('[data-onboarding-goal]').forEach(input => { input.checked = savedGoals.has(input.value); });
         const savedPlatforms = new Set(Array.isArray(model.onboarding?.selectedPlatforms) ? model.onboarding.selectedPlatforms : []);
-        $("#onboardingPlatformChoices").innerHTML = platforms.map(platform => `
-          <label class="onboarding-platform-choice">
-            <input type="checkbox" value="${escapeHtml(platform.id)}" data-onboarding-platform ${savedPlatforms.has(platform.id) ? "checked" : ""}>
-            <span>${escapeHtml(platform.name)}</span>
-          </label>
+        const onboardingGroups = [
+          ["Social networks", ["facebook", "instagram", "threads", "youtube", "tiktok", "x", "bluesky", "mastodon", "linkedin", "pinterest", "twitch", "discord", "reddit", "google_business", "google_growth"]],
+          ["Stores", ["shopify", "etsy", "woocommerce", "patreon"]],
+          ["Creative tools", ["canva", "elevenlabs", "heygen", "opusclip", "comment_to_dm"]]
+        ];
+        $("#onboardingPlatformChoices").innerHTML = onboardingGroups.map(([title, ids]) => `
+          <div class="onboarding-platform-group">
+            <strong>${escapeHtml(title)}</strong>
+            ${ids.map(id => platforms.find(platform => platform.id === id)).filter(Boolean).map(platform => `
+              <label class="onboarding-platform-choice">
+                <input type="checkbox" value="${escapeHtml(platform.id)}" data-onboarding-platform ${savedPlatforms.has(platform.id) ? "checked" : ""}>
+                <span>${escapeHtml(platform.name)}${["bluesky", "mastodon", "woocommerce"].includes(platform.id) ? " · Quick connect — no developer setup" : ""}</span>
+              </label>
+            `).join("")}
+          </div>
         `).join("");
         onboardingFormHydrated = true;
         onboardingRequirementsSignature = "";
@@ -9709,12 +10003,21 @@
       }).join("");
     }
 
+    function storeAccountConnected() {
+      return ["woocommerce", "shopify", "etsy", "patreon"].some(platformId => {
+        const account = authoritativeProviderAccount(platformId);
+        return Boolean(account && accountConnectionState(account).connected && account.disabled !== true);
+      });
+    }
+
     function effectiveModulePreferences() {
-      return {
+      const preferences = {
         ...clone(defaultModel.onboarding.modulePreferences),
         ...suggestedModulePreferences(model.onboarding?.selectedPlatforms || [], model.onboarding?.primaryGoals || []),
         ...(model.onboarding?.modulePreferences || {})
       };
+      if (storeAccountConnected()) preferences.commerce = true;
+      return preferences;
     }
 
     function featureForView(view) {
@@ -9999,6 +10302,7 @@
           <span class="pill ${redditHandoff ? "approved" : statusClass(v.status)}">${escapeHtml(displayStatus)}</span>
         </div>
         <textarea data-copy="${id}">${escapeHtml(v.copy)}</textarea>
+        ${v.platform === "tiktok" ? `<label class="field-label">TikTok privacy level<select data-tiktok-privacy="${id}" required><option value="">Choose privacy level…</option><option value="PUBLIC_TO_EVERYONE" ${v.privacyLevel === "PUBLIC_TO_EVERYONE" ? "selected" : ""}>Public to everyone</option><option value="MUTUAL_FOLLOW_FRIENDS" ${v.privacyLevel === "MUTUAL_FOLLOW_FRIENDS" ? "selected" : ""}>Mutual follow friends</option><option value="SELF_ONLY" ${v.privacyLevel === "SELF_ONLY" ? "selected" : ""}>Only me</option></select></label>` : ""}
         ${destinationHtml}
         ${redditHandoff ? `<div class="notice"><strong>Reddit-hosted workflow.</strong> Social Cues keeps the copy approval here, while live comments, replies, and moderator actions stay inside the installed Reddit app.</div>` : ""}
         ${mediaHtml}
@@ -10156,6 +10460,14 @@
       if (status === "queued" && item.variant.status !== "approved") {
         showAppResult("Content approval needed", "Complete step 1 by approving this one-shot post before the final queue confirmation.", "error");
         return;
+      }
+      if (item.variant.platform === "tiktok" && ["approved", "queued"].includes(status) && !clean(item.variant.privacyLevel || document.querySelector(`[data-tiktok-privacy="${CSS.escape(variantId)}"]`)?.value || $("#quickPostTikTokPrivacySelect")?.value || "")) {
+        showAppResult("Choose a TikTok privacy level", "TikTok requires an explicit privacy choice before this post can be approved or queued.", "error");
+        return;
+      }
+      if (item.variant.platform === "tiktok") {
+        const selectedPrivacy = clean(document.querySelector(`[data-tiktok-privacy="${CSS.escape(variantId)}"]`)?.value || item.variant.privacyLevel || $("#quickPostTikTokPrivacySelect")?.value || "");
+        if (selectedPrivacy) item.variant.privacyLevel = selectedPrivacy;
       }
       if (status === "queued" && !confirm(`Final check: queue the approved ${platformName(item.variant.platform)} post for delivery?`)) return;
       item.variant.status = status;
@@ -10325,6 +10637,7 @@
           <span class="pill ${escapeHtml(statusClass(variant.status))}">${escapeHtml(displayStatus)}</span>
         </div>
         <textarea data-quick-copy="${escapeHtml(variant.id)}">${escapeHtml(variant.copy || "")}</textarea>
+        ${variant.platform === "tiktok" ? `<label class="field-label">TikTok privacy level<select data-tiktok-privacy="${escapeHtml(variant.id)}" required><option value="">Choose privacy level…</option><option value="PUBLIC_TO_EVERYONE" ${variant.privacyLevel === "PUBLIC_TO_EVERYONE" ? "selected" : ""}>Public to everyone</option><option value="MUTUAL_FOLLOW_FRIENDS" ${variant.privacyLevel === "MUTUAL_FOLLOW_FRIENDS" ? "selected" : ""}>Mutual follow friends</option><option value="SELF_ONLY" ${variant.privacyLevel === "SELF_ONLY" ? "selected" : ""}>Only me</option></select></label>` : ""}
         ${mediaPreview}
         ${variant.destinationUrl ? `<div class="notice"><strong>Primary link</strong><br><a href="${escapeHtml(variant.destinationUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(variant.destinationUrl)}</a></div>` : ""}
         ${redditHandoff ? `<div class="notice"><strong>Reddit-hosted workflow.</strong> Live comments, replies, and moderation stay inside the installed Reddit app.</div>` : ""}
@@ -10924,10 +11237,11 @@
       if (!payload) return element.innerHTML = `<span class="tag">AI allowance has not loaded</span>`;
       if (!payload.configured) return element.innerHTML = `<span class="tag">Social Cues AI is not configured</span>`;
       const usage = payload.usage || payload;
+      const monthlyRequests = Number(usage.remaining?.monthlyRequests ?? usage.monthlyRequests ?? 0);
+      const briefsLeft = Number.isFinite(monthlyRequests) ? monthlyRequests : 0;
       element.innerHTML = `
         <span class="tag">${escapeHtml(usage.remaining?.dailyRequests ?? 0)} AI requests left today</span>
-        <span class="tag">${escapeHtml(usage.remaining?.monthlyRequests ?? 0)} left this month</span>
-        <span class="tag">${escapeHtml(usage.remaining?.monthlyTokens ?? 0)} tokens left this month</span>
+        <span class="tag">${escapeHtml(briefsLeft)} AI briefs left this month</span>
       `;
     }
 
@@ -10942,25 +11256,85 @@
       renderOpenaiUsage();
     }
 
+    function audienceDigestFromPayload(payload = customerSurfaceState.signalScore) {
+      return payload?.digest || payload?.brief?.digest || customerSurfaceState.audienceBrief?.digest || model.audienceIntelligence?.digest || {};
+    }
+
+    function renderAudienceDigest(target, digest = {}) {
+      if (!target) return;
+      const questions = Array.isArray(digest.audienceQuestions) ? digest.audienceQuestions : [];
+      const terms = Array.isArray(digest.repeatedTerms) ? digest.repeatedTerms : [];
+      const breakdown = digest.providerBreakdown && typeof digest.providerBreakdown === "object" ? digest.providerBreakdown : {};
+      const replyNeeded = Number(digest.replyNeeded || 0);
+      const eventCount = Number(digest.eventCount || 0);
+      if (!questions.length && !terms.length && !eventCount) {
+        target.innerHTML = `<div class="empty">Audience questions appear here after connected accounts send real comments, mentions, or messages.</div>`;
+        return;
+      }
+      target.innerHTML = `
+        <div class="tags">
+          <span class="tag">${escapeHtml(eventCount)} conversations / 7d</span>
+          <span class="tag">${escapeHtml(replyNeeded)} still need a reply</span>
+        </div>
+        ${terms.length ? `<div class="tags">${terms.map(item => `<span class="tag">${escapeHtml(item.term || item)} · ${escapeHtml(item.count ?? "")}</span>`).join("")}</div>` : ""}
+        ${Object.keys(breakdown).length ? `<div class="tags">${Object.entries(breakdown).map(([provider, count]) => `<span class="tag">${escapeHtml(platformName(provider) || provider)} · ${escapeHtml(count)}</span>`).join("")}</div>` : ""}
+        ${questions.length ? questions.map((question, index) => `
+          <article class="audience-digest-question">
+            <p>${escapeHtml(question)}</p>
+            <div class="actions">
+              <button class="primary" type="button" data-digest-action="compose_post" data-digest-index="${index}">Draft a post answering this</button>
+              <button class="secondary" type="button" data-digest-action="setup_comment_to_dm" data-digest-index="${index}">Set up Comment-to-DM</button>
+              <button class="secondary" type="button" data-digest-action="review_replies" data-digest-index="${index}">Reply</button>
+            </div>
+          </article>
+        `).join("") : `<div class="empty">No audience questions were captured in the last 7 days.</div>`}
+      `;
+      target.querySelectorAll("[data-digest-action]").forEach(button => {
+        button.addEventListener("click", () => {
+          const question = questions[Number(button.dataset.digestIndex)] || "";
+          const keyword = (String(question).match(/\b(price|cost|link|guide)\b/i) || [])[0] || "";
+          actOnAudienceCue({
+            actionType: button.dataset.digestAction,
+            prefill: { text: question, keyword, platform: "" }
+          });
+        });
+      });
+    }
+
     function renderSignalScore(payload = customerSurfaceState.signalScore) {
-      const card = $("#signalScoreCard");
-      if (!card) return;
+      const cards = $$(".signal-score-card");
+      if (!cards.length) return;
       const signal = payload?.signal || payload || model.audienceIntelligence?.signal;
       const score = Number(signal?.score ?? payload?.signalScore ?? model.audienceIntelligence?.signalScore);
-      $("#signalScoreValue").innerHTML = `${Number.isFinite(score) ? score : "—"}<span>/100</span>`;
+      const scoreHtml = `${Number.isFinite(score) ? score : "—"}<span>/100</span>`;
       const tier = signal?.evidenceTier || payload?.evidenceTier || "limited";
-      $("#signalScoreMeta").innerHTML = `<span class="tag">Evidence: ${escapeHtml(tier)}</span>${signal?.liveMetricCount != null ? `<span class="tag">${escapeHtml(signal.liveMetricCount)} live metrics</span>` : ""}${signal?.responseCount != null ? `<span class="tag">${escapeHtml(signal.responseCount)} responses / 7d</span>` : ""}`;
+      const metaHtml = `<span class="tag">Evidence: ${escapeHtml(tier)}</span>${signal?.liveMetricCount != null ? `<span class="tag">${escapeHtml(signal.liveMetricCount)} live metrics</span>` : ""}${signal?.responseCount != null ? `<span class="tag">${escapeHtml(signal.responseCount)} responses / 7d</span>` : ""}`;
       const pillars = signal?.pillars || {};
-      $("#signalScorePillars").innerHTML = ["platforms", "metrics", "responses", "responsiveness"].map(key => {
+      const pillarsHtml = ["platforms", "metrics", "responses", "responsiveness"].map(key => {
         const pillar = pillars[key] || { label: key, score: 0, max: 25, hint: "Waiting for live evidence." };
         const width = Math.max(0, Math.min(100, Math.round(((pillar.score || 0) / (pillar.max || 25)) * 100)));
         return `<div class="signal-pillar"><div class="signal-pillar-head"><strong>${escapeHtml(pillar.label || key)}</strong><span>${escapeHtml(pillar.score || 0)}/${escapeHtml(pillar.max || 25)} · ${escapeHtml(pillar.count ?? 0)}</span></div><div class="signal-bar"><i style="width:${width}%"></i></div><p>${escapeHtml(pillar.hint || "")}</p></div>`;
       }).join("");
       const actions = signal?.actions || [];
-      $("#signalScoreActions").innerHTML = actions.map((item, index) => `<button class="secondary" data-cue-action="${index}">${escapeHtml(item.ctaLabel || item.action || "Act on this cue")}</button>`).join("");
-      $("#signalScoreActions").querySelectorAll("[data-cue-action]").forEach(button => {
-        button.addEventListener("click", () => actOnAudienceCue(actions[Number(button.dataset.cueAction)]));
+      const actionsHtml = actions.map((item, index) => `<button class="${index === 0 ? "primary" : "secondary"}" data-cue-action="${index}">${escapeHtml(item.ctaLabel || item.action || "Act on this cue")}</button>`).join("");
+      cards.forEach(card => {
+        const value = card.querySelector("#signalScoreValue, [data-signal-score-value]");
+        const meta = card.querySelector("#signalScoreMeta, [data-signal-score-meta]");
+        const pillarBox = card.querySelector("#signalScorePillars, [data-signal-score-pillars]");
+        const actionBox = card.querySelector("#signalScoreActions, [data-signal-score-actions]");
+        if (value) value.innerHTML = scoreHtml;
+        if (meta) meta.innerHTML = metaHtml;
+        if (pillarBox) pillarBox.innerHTML = pillarsHtml;
+        if (actionBox) {
+          actionBox.innerHTML = actionsHtml;
+          actionBox.querySelectorAll("[data-cue-action]").forEach(button => {
+            button.addEventListener("click", () => actOnAudienceCue(actions[Number(button.dataset.cueAction)]));
+          });
+        }
       });
+      const digest = audienceDigestFromPayload(payload);
+      renderAudienceDigest($("#dashboardAudienceDigest"), digest);
+      renderAudienceDigest($("#audienceDigest"), digest);
     }
 
     async function loadSignalScore() {
@@ -10973,7 +11347,9 @@
         renderSignalScore(payload);
         renderAudienceBrief();
       } catch (error) {
-        $("#signalScoreMeta").innerHTML = `<span class="tag">${escapeHtml(error.message)}</span>`;
+        $$("#signalScoreMeta, [data-signal-score-meta]").forEach(element => {
+          element.innerHTML = `<span class="tag">${escapeHtml(error.message)}</span>`;
+        });
       }
     }
 
@@ -10993,9 +11369,15 @@
       }
       if (actionType === "connect_platform") {
         jump("accounts");
+        const row = $("#quickConnectRow");
+        if (row) {
+          row.classList.add("highlight");
+          row.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
         return;
       }
       jump("studio");
+      setStudioMode("post");
       if ($("#quickPostCaptionInput") && prefill.text) $("#quickPostCaptionInput").value = prefill.text;
       if ($("#quickPostPlatformInput") && prefill.platform) $("#quickPostPlatformInput").value = prefill.platform;
       $("#quickPostCaptionInput")?.focus();
@@ -11032,7 +11414,7 @@
         const payload = await response.json().catch(() => ({}));
         if (!response.ok || payload.ok === false) throw new Error(payload.error || "The audience brief could not be built.");
         customerSurfaceState.audienceBrief = payload.brief;
-        customerSurfaceState.signalScore = payload.signal ? { signal: payload.signal, signalScore: payload.signal.score, evidenceTier: payload.signal.evidenceTier, brief: payload.brief } : customerSurfaceState.signalScore;
+        customerSurfaceState.signalScore = payload.signal ? { signal: payload.signal, signalScore: payload.signal.score, evidenceTier: payload.signal.evidenceTier, brief: payload.brief, digest: payload.digest || payload.brief?.digest } : customerSurfaceState.signalScore;
         customerSurfaceState.openaiUsage = payload.usage?.allowance ? { configured: true, usage: payload.usage.allowance } : customerSurfaceState.openaiUsage;
         renderSignalScore(customerSurfaceState.signalScore);
         renderAudienceBrief();
@@ -11083,9 +11465,34 @@
       }
     }
 
+    function commentToDmConnectedAccounts(platform = $("#commentToDmPlatform")?.value || "instagram") {
+      return mergedConnectedAccounts().filter(account => {
+        const id = String(account.platform || "").toLowerCase();
+        if (platform === "facebook") return ["facebook", "meta"].includes(id);
+        return ["instagram", "meta"].includes(id);
+      }).filter(account => accountConnectionState(account).connected);
+    }
+
+    function renderCommentToDmAccountOptions() {
+      const select = $("#commentToDmTargetAccountSelect");
+      const fallback = $("#commentToDmTargetAccountId");
+      if (!select) return;
+      const platform = $("#commentToDmPlatform")?.value || "instagram";
+      const accounts = commentToDmConnectedAccounts(platform);
+      const previous = select.value || fallback?.value || "";
+      select.innerHTML = accounts.length
+        ? `<option value="">Choose a connected account</option>${accounts.map(account => `<option value="${escapeHtml(account.providerAccountId || account.id || "")}">${escapeHtml(account.displayName || account.name || account.handle || account.providerAccountId || "Connected account")}</option>`).join("")}`
+        : `<option value="">No connected ${platform === "facebook" ? "Facebook Page" : "Instagram account"} yet</option>`;
+      if (previous && [...select.options].some(option => option.value === previous)) select.value = previous;
+      if (fallback) fallback.hidden = accounts.length > 0;
+    }
+
     function commentToDmRulePayload() {
       const name = clean($("#commentToDmName")?.value);
-      const existing = (customerSurfaceState.commentToDmRules || []).find(rule => rule.id === customerSurfaceState.editingCommentToDmRuleId)
+      const editingId = customerSurfaceState.editingCommentToDmRuleId || "";
+      const existing = (editingId
+        ? (customerSurfaceState.commentToDmRules || []).find(rule => rule.id === editingId)
+        : null)
         || (customerSurfaceState.commentToDmRules || []).find(rule => clean(rule.name) === name);
       return {
         ...(existing?.id ? { id: existing.id } : {}),
@@ -11093,22 +11500,103 @@
         keywords: clean($("#commentToDmKeywords")?.value),
         matchMode: $("#commentToDmMatchMode")?.value || "contains",
         targetPlatform: $("#commentToDmPlatform")?.value || "instagram",
-        targetAccountId: clean($("#commentToDmTargetAccountId")?.value),
+        targetAccountId: clean($("#commentToDmTargetAccountSelect")?.value || $("#commentToDmTargetAccountId")?.value),
         status: $("#commentToDmStatus")?.value || "active",
         dmTemplate: clean($("#commentToDmTemplate")?.value),
         publicReply: clean($("#commentToDmPublicReply")?.value)
       };
     }
 
+    function syncCommentToDmEditControls() {
+      const cancel = $("#cancelCommentToDmEdit");
+      if (cancel) cancel.classList.toggle("hidden", !customerSurfaceState.editingCommentToDmRuleId);
+    }
+
+    function resetCommentToDmForm() {
+      customerSurfaceState.editingCommentToDmRuleId = "";
+      if ($("#commentToDmName")) $("#commentToDmName").value = "";
+      if ($("#commentToDmKeywords")) $("#commentToDmKeywords").value = "";
+      if ($("#commentToDmMatchMode")) $("#commentToDmMatchMode").value = "contains";
+      if ($("#commentToDmPlatform")) $("#commentToDmPlatform").value = "instagram";
+      if ($("#commentToDmTargetAccountSelect")) $("#commentToDmTargetAccountSelect").value = "";
+      if ($("#commentToDmTargetAccountId")) $("#commentToDmTargetAccountId").value = "";
+      if ($("#commentToDmStatus")) $("#commentToDmStatus").value = "active";
+      if ($("#commentToDmTemplate")) $("#commentToDmTemplate").value = "";
+      if ($("#commentToDmPublicReply")) $("#commentToDmPublicReply").value = "";
+      if ($("#commentToDmPreviewText")) $("#commentToDmPreviewText").value = "";
+      renderCommentToDmAccountOptions();
+      syncCommentToDmEditControls();
+    }
+
+    function cancelCommentToDmEdit() {
+      resetCommentToDmForm();
+      const result = $("#commentToDmResult");
+      if (result) result.textContent = "Ready to add a new Comment-to-DM rule.";
+    }
+
     function renderCommentToDmRules() {
       const element = $("#commentToDmRuleList");
       if (!element) return;
+      renderCommentToDmAccountOptions();
+      syncCommentToDmEditControls();
       const rules = customerSurfaceState.commentToDmRules || [];
       if (!rules.length) {
         element.innerHTML = `<div class="empty">Connect Facebook or Instagram in Accounts, then add a keyword rule.</div>`;
         return;
       }
-      element.innerHTML = rules.map(rule => `<article class="variant"><div class="variant-head"><h3>${escapeHtml(rule.name || "Comment to DM")}</h3><span class="pill ${rule.status === "paused" ? "revision" : "approved"}">${escapeHtml(rule.status || "active")}</span></div><p>${escapeHtml((rule.keywords || []).join(", "))} · ${escapeHtml(rule.matchMode || "contains")} · ${escapeHtml(rule.targetPlatform || "instagram")}</p><p>${escapeHtml(rule.dmTemplate || "")}</p></article>`).join("");
+      element.innerHTML = rules.map(rule => `<article class="variant"><div class="variant-head"><h3>${escapeHtml(rule.name || "Comment to DM")}</h3><span class="pill ${rule.status === "paused" ? "revision" : "approved"}">${escapeHtml(rule.status || "active")}</span></div><p>${escapeHtml((rule.keywords || []).join(", "))} · ${escapeHtml(rule.matchMode || "contains")} · ${escapeHtml(rule.targetPlatform || "instagram")}</p><p>${escapeHtml(rule.dmTemplate || "")}</p><div class="variant-tools"><button type="button" data-comment-to-dm-edit="${escapeHtml(rule.id)}">Edit</button><button type="button" data-comment-to-dm-toggle="${escapeHtml(rule.id)}">${rule.status === "paused" ? "Resume" : "Pause"}</button><button type="button" class="danger" data-comment-to-dm-delete="${escapeHtml(rule.id)}">Delete</button></div></article>`).join("");
+      element.querySelectorAll("[data-comment-to-dm-edit]").forEach(button => button.addEventListener("click", () => editCommentToDmRule(button.dataset.commentToDmEdit)));
+      element.querySelectorAll("[data-comment-to-dm-toggle]").forEach(button => button.addEventListener("click", () => toggleCommentToDmRule(button.dataset.commentToDmToggle)));
+      element.querySelectorAll("[data-comment-to-dm-delete]").forEach(button => button.addEventListener("click", () => deleteCommentToDmRule(button.dataset.commentToDmDelete)));
+    }
+
+    function editCommentToDmRule(ruleId) {
+      const rule = (customerSurfaceState.commentToDmRules || []).find(item => item.id === ruleId);
+      if (!rule) return;
+      customerSurfaceState.editingCommentToDmRuleId = rule.id;
+      syncCommentToDmEditControls();
+      if ($("#commentToDmName")) $("#commentToDmName").value = rule.name || "";
+      if ($("#commentToDmKeywords")) $("#commentToDmKeywords").value = (rule.keywords || []).join(", ");
+      if ($("#commentToDmMatchMode")) $("#commentToDmMatchMode").value = rule.matchMode || "contains";
+      if ($("#commentToDmPlatform")) $("#commentToDmPlatform").value = rule.targetPlatform || "instagram";
+      renderCommentToDmAccountOptions();
+      if ($("#commentToDmTargetAccountSelect")) $("#commentToDmTargetAccountSelect").value = rule.targetAccountId || "";
+      if ($("#commentToDmTargetAccountId")) $("#commentToDmTargetAccountId").value = rule.targetAccountId || "";
+      if ($("#commentToDmStatus")) $("#commentToDmStatus").value = rule.status || "active";
+      if ($("#commentToDmTemplate")) $("#commentToDmTemplate").value = rule.dmTemplate || "";
+      if ($("#commentToDmPublicReply")) $("#commentToDmPublicReply").value = rule.publicReply || "";
+    }
+
+    async function toggleCommentToDmRule(ruleId) {
+      const rule = (customerSurfaceState.commentToDmRules || []).find(item => item.id === ruleId);
+      if (!rule) return;
+      try {
+        const response = await authedFetch(`/api/comment-to-dm/rules/${encodeURIComponent(ruleId)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: rule.status === "paused" ? "active" : "paused" })
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok || payload.ok === false) throw new Error(payload.error || "The Comment-to-DM rule could not be updated.");
+        customerSurfaceState.commentToDmRules = payload.rules || [];
+        renderCommentToDmRules();
+      } catch (error) {
+        showAppResult("Comment-to-DM update failed", error.message, "error");
+      }
+    }
+
+    async function deleteCommentToDmRule(ruleId) {
+      if (!confirm("Delete this Comment-to-DM rule?")) return;
+      try {
+        const response = await authedFetch(`/api/comment-to-dm/rules/${encodeURIComponent(ruleId)}`, { method: "DELETE" });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok || payload.ok === false) throw new Error(payload.error || "The Comment-to-DM rule could not be deleted.");
+        customerSurfaceState.commentToDmRules = payload.rules || [];
+        if (customerSurfaceState.editingCommentToDmRuleId === ruleId) resetCommentToDmForm();
+        renderCommentToDmRules();
+      } catch (error) {
+        showAppResult("Comment-to-DM delete failed", error.message, "error");
+      }
     }
 
     async function loadCommentToDmRules() {
@@ -11132,7 +11620,7 @@
         const payload = await response.json().catch(() => ({}));
         if (!response.ok || payload.ok === false) throw new Error(payload.error || "The Comment-to-DM rule could not be saved.");
         customerSurfaceState.commentToDmRules = payload.rules || [];
-        customerSurfaceState.editingCommentToDmRuleId = payload.rule?.id || "";
+        resetCommentToDmForm();
         renderCommentToDmRules();
         if (result) result.textContent = `Saved ${payload.rule?.name || "rule"}.`;
       } catch (error) {
@@ -11151,7 +11639,7 @@
         const payload = await response.json().catch(() => ({}));
         if (!response.ok || payload.ok === false) throw new Error(payload.error || "The Comment-to-DM preview could not be built.");
         const preview = payload.preview || {};
-        if (result) result.textContent = preview.matched ? `Preview matched. Private Reply recipient.comment_id=${preview.privateReply?.body?.recipient?.comment_id || "preview-comment"}.` : "Preview did not match this comment.";
+        if (result) result.textContent = preview.matched ? "Preview matched. A private reply would be sent to the person who commented." : "Preview did not match this comment.";
       } catch (error) {
         if (result) result.textContent = error.message;
       }
@@ -12041,6 +12529,7 @@
         observedAt: item.observedAt || null,
         durable: true
       }));
+      const needsReplyOnly = Boolean($("#responseNeedsReplyFilter")?.checked);
       const inboxItems = mergeResponseInboxItems([
         ...youtubeItems,
         ...threadItems,
@@ -12048,7 +12537,7 @@
         ...linkedinItems,
         ...discordItems,
         ...durableItems
-      ]);
+      ]).filter(item => !needsReplyOnly || ["unread", "needs_reply", "drafted", "needs review"].includes(String(item.status || "").toLowerCase()));
       const groupedItems = new Map();
       inboxItems.forEach(item => {
         const existing = groupedItems.get(item.groupKey) || [];
@@ -14719,7 +15208,7 @@
         const chips = [
           ["OAuth", status.authenticatedAccount?.connected ? "connected" : "not connected", status.authenticatedAccount?.connected ? "published" : "draft"],
           ["MCP", supportedTools.length ? `${supportedTools.length} tools` : "not discovered", supportedTools.length ? "approved" : "draft"],
-          ["clipping", status.clipping?.state || "account_not_connected", status.clipping?.ready ? "approved" : "draft"]
+          ["clipping", status.clipping?.ready ? "ready" : "connect account", status.clipping?.ready ? "approved" : "draft"]
         ];
         return `<div class="tags provider-state-chips">${chips.map(([label, value, css]) => `<span class="pill ${css}" data-provider-state="${escapeHtml(label)}">${escapeHtml(label)}: ${escapeHtml(value)}</span>`).join("")}</div>`;
       }
@@ -15113,7 +15602,7 @@
         const addLabel = platform.id === "youtube" ? "Add channel" : platform.id === "facebook" ? "Add Page" : "Add account";
         const manychatConnectForm = "";
         const manychatProfileForm = "";
-        const manychatSetupHint = platform.id === "comment_to_dm" ? `<div class="notice"><strong>Uses existing Meta / Instagram Login.</strong> Connect Facebook or Instagram in Accounts, then add keyword rules in Responses. No ManyChat API key is required.</div>` : "";
+        const manychatSetupHint = platform.id === "comment_to_dm" ? `<div class="notice"><strong>Uses existing Meta / Instagram Login.</strong> Connect Facebook or Instagram in Accounts, then add keyword rules in Responses.</div>` : "";
         const woocommerceConnectForm = platform.id === "woocommerce" ? `
           <form data-woocommerce-connect>
             <label>
@@ -15123,6 +15612,18 @@
             <button type="submit" class="primary">Connect WooCommerce</button>
             ${connected ? `<button type="button" data-woocommerce-disconnect>Disconnect</button>` : ""}
           </form>
+        ` : "";
+        const blueskyHandleField = platform.id === "bluesky" ? `
+          <label>
+            <span class="small-label">Your handle, e.g. you.bsky.social</span>
+            <input data-bluesky-handle type="text" autocomplete="off" spellcheck="false" placeholder="Your handle, e.g. you.bsky.social">
+          </label>
+        ` : "";
+        const mastodonServerField = platform.id === "mastodon" ? `
+          <label>
+            <span class="small-label">Your server, e.g. mastodon.social</span>
+            <input data-mastodon-server type="text" autocomplete="off" spellcheck="false" placeholder="Your server, e.g. mastodon.social">
+          </label>
         ` : "";
         const elevenlabsConnectForm = platform.id === "elevenlabs" ? `
           <details class="manychat-connect-form">
@@ -15151,11 +15652,13 @@
           ${manychatProfileForm}
           ${elevenlabsConnectForm}
           ${woocommerceConnectForm}
+          ${blueskyHandleField}
+          ${mastodonServerField}
           <div class="variant-tools">
             ${primaryAction.route && platform.id !== "woocommerce" ? `<button class="connector-route" data-route="${escapeHtml(primaryAction.route)}">${escapeHtml(primaryAction.label)}</button>` : ""}
             ${primaryAction.gateLabel ? `<span class="tag">${escapeHtml(primaryAction.gateLabel)}</span>` : ""}
             ${readiness.statusRoute && readiness.statusRoute !== primaryAction.route ? `<button class="connector-route" data-route="${escapeHtml(readiness.statusRoute)}">Refresh status</button>` : ""}
-            ${connected && ["youtube", "facebook", "instagram", "x", "tiktok", "pinterest", "linkedin", "patreon", "twitch", "discord", "etsy", "shopify", "woocommerce", "canva"].includes(platform.id) ? `<button data-account-action="connect" data-platform="${escapeHtml(platform.id)}">${addLabel}</button>` : ""}
+            ${connected && ["youtube", "facebook", "instagram", "x", "tiktok", "pinterest", "linkedin", "patreon", "twitch", "discord", "etsy", "shopify", "woocommerce", "canva", "bluesky", "mastodon"].includes(platform.id) ? `<button data-account-action="connect" data-platform="${escapeHtml(platform.id)}">${addLabel}</button>` : ""}
             ${known ? `<button class="toggle-button" aria-pressed="${laneActive ? "true" : "false"}" data-account-action="toggle" data-platform="${escapeHtml(actionPlatform)}" title="Turning this account off clears its cached data and stored token evidence from this workspace.">${laneActive ? "Active" : "Off"}</button>` : ""}
           </div>
         </article>`;
@@ -15226,6 +15729,7 @@
       const availablePlatformIds = new Set(availablePlatforms.map(platform => platform.id));
       const setupGatedPlatforms = disconnectedPlatforms.filter(platform => !availablePlatformIds.has(platform.id));
       const connectedCount = primaryPlatforms.filter(platform => accountEvidence(platform).connection.connected).length;
+      const zeroConnected = mergedConnectedAccounts().filter(account => accountConnectionState(account).connected && account.disabled !== true).length === 0;
       const attentionCount = primaryPlatforms.length - connectedCount;
       const accountHealthSummary = $("#accountHealthSummary");
       if (accountHealthSummary) {
@@ -15252,20 +15756,37 @@
         withoutWooCommerce.splice(etsyIndex >= 0 ? etsyIndex + 1 : withoutWooCommerce.length, 0, wooCommerceSetup);
         accountSetupPlatforms.splice(0, accountSetupPlatforms.length, ...withoutWooCommerce);
       }
-      const availableConnections = accountSetupPlatforms.length ? `
+      const quickConnectIds = ["bluesky", "mastodon", "woocommerce", "instagram", "facebook", "youtube", "tiktok"];
+      const quickConnectPlatforms = quickConnectIds.map(id => customerPlatforms.find(platform => platform.id === id)).filter(Boolean);
+      const quickConnectRow = `
+        <div class="quick-connect-row" id="quickConnectRow">
+          <strong>Start here — quick connects</strong>
+          <p>Bluesky, Mastodon, and WooCommerce connect without developer setup. Then connect Instagram, Facebook, YouTube, or TikTok.</p>
+          <div class="account-card-grid">${quickConnectPlatforms.map(providerCard).join("")}</div>
+        </div>
+      `;
+      const remainingSetupPlatforms = accountSetupPlatforms.filter(platform => !quickConnectIds.includes(platform.id));
+      const availableConnections = remainingSetupPlatforms.length ? (zeroConnected ? `
+        <div class="account-available-open">
+          <div class="notice"><strong>Add or set up accounts</strong><span>${escapeHtml(`${availablePlatforms.length} connectable, ${setupGatedPlatforms.length} setup gated`)}</span></div>
+          <div class="account-card-grid">${remainingSetupPlatforms.map(providerCard).join("")}</div>
+        </div>
+      ` : `
         <details class="account-available">
           <summary><strong>Add or set up accounts</strong><span>${escapeHtml(`${availablePlatforms.length} connectable, ${setupGatedPlatforms.length} setup gated`)}</span></summary>
-          <div class="account-card-grid">${accountSetupPlatforms.map(providerCard).join("")}</div>
+          <div class="account-card-grid">${remainingSetupPlatforms.map(providerCard).join("")}</div>
         </details>
-      ` : "";
+      `) : "";
       $("#socialAccountList").innerHTML = `
+        ${zeroConnected ? quickConnectRow : ""}
         <div class="account-group-header">
           <strong>Accounts and posting identities</strong>
           <span class="tag">${escapeHtml(`${primaryPlatforms.length} selected or saved`)}</span>
         </div>
         <div class="account-card-grid">
-          ${primaryPlatforms.map(providerCard).join("") || `<div class="empty">Choose services in workspace setup, then connect their public posting identities here.</div>`}
+          ${primaryPlatforms.map(providerCard).join("") || (zeroConnected ? "" : `<div class="empty">Choose services in workspace setup, then connect their public posting identities here.</div>`)}
         </div>
+        ${zeroConnected ? "" : quickConnectRow}
         ${availableConnections}
       `;
       $$("#socialAccountList [data-elevenlabs-connect]").forEach(form => {
@@ -15721,7 +16242,7 @@
         const domainApproved = Boolean(status.domainApproval?.approved);
         const registrationConfigured = Boolean(status.oauthRegistration?.configured);
         const durable = Boolean(status.durableRepository?.ready);
-        const generationState = status.generation?.state || "account_not_connected";
+        const generationState = status.generation?.state || "connect account";
         const label = connected
           ? generationState === "ready" ? "connected / generation ready" : generationState === "credits_depleted" ? "connected / credits depleted" : generationState === "credits_unverified" ? "connected / verify credits" : generationState === "durable_repository_pending" ? "connected / workflow held" : "connected / MCP gated"
           : !domainApproved ? "approval pending" : !registrationConfigured ? "needs config" : "needs OAuth";
@@ -15883,7 +16404,7 @@
           label: metaState.blueskyStatus?.refreshError ? "needs reconnect" : "needs OAuth",
           pill: metaState.blueskyStatus?.refreshError ? "revision" : "draft",
           detail: "Connect Bluesky with one click. A handle is optional and no developer portal registration is required.",
-          tags: ["AT Protocol OAuth", "/api/oauth/bluesky/start"],
+          tags: ["One-click Bluesky connect", "Handle optional"],
           connectRoute: "/api/oauth/bluesky/start"
         };
       }
@@ -15903,7 +16424,7 @@
           label: "needs OAuth",
           pill: "draft",
           detail: "Connect Mastodon with one click. Social Cues defaults to mastodon.social and registers the app on that instance automatically.",
-          tags: ["Dynamic OAuth", "/api/oauth/mastodon/start"],
+          tags: ["One-click Mastodon connect", "Server optional"],
           connectRoute: "/api/oauth/mastodon/start"
         };
       }
@@ -16389,7 +16910,7 @@
         return {
           label: ready ? "Private Replies ready" : ruleCount ? "rules saved" : "connect Meta or Instagram",
           pill: ready ? "published" : ruleCount ? "approved" : "draft",
-          detail: commentToDmStatus.nextAction || "Connect Facebook Page or Instagram Login, then add a keyword-to-DM rule. No ManyChat API key is required.",
+          detail: commentToDmStatus.nextAction || "Connect Facebook Page or Instagram Login, then add a keyword-to-DM rule.",
           tags: ["OAuth native", "Private Replies", "7-day window", `${ruleCount} rules`],
           statusRoute: "/api/comment-to-dm/readiness",
           manualConnect: false
@@ -16488,11 +17009,19 @@
           ].filter(Boolean);
           const nextAction = data.nextAction || data.diagnostic?.nextAction || data.gate?.status || "";
           applyConnectorStatusToUi(route, data);
-          showAppResult(route, `${status}${countParts.length ? ` - ${countParts.join(" - ")}` : ""}${missing.length ? ` - Missing: ${missing.join(", ")}` : ""}${nextAction ? ` - ${nextAction}` : ""}`, response.ok && data.ok !== false ? "success" : "error");
+          showAppResult(data.ready ? "Connection check ready" : "Connection check needs attention", `${status}${countParts.length ? ` - ${countParts.join(" - ")}` : ""}${nextAction ? ` - ${nextAction}` : ""}`, response.ok && data.ok !== false ? "success" : "error");
         } catch (error) {
-          showAppResult(`Could not check ${route}`, error.message, "error");
+          showAppResult("Could not check this connection", error.message, "error");
         }
         return;
+      }
+      if (route.includes("/oauth/bluesky/") || route.includes("provider=bluesky")) {
+        const handle = clean(document.querySelector("[data-bluesky-handle]")?.value || "");
+        if (handle) route += `${route.includes("?") ? "&" : "?"}handle=${encodeURIComponent(handle.replace(/^@/, ""))}`;
+      }
+      if (route.includes("/oauth/mastodon/") || route.includes("provider=mastodon")) {
+        const instance = clean(document.querySelector("[data-mastodon-server]")?.value || "");
+        if (instance) route += `${route.includes("?") ? "&" : "?"}instance=${encodeURIComponent(instance.replace(/^https?:\/\//, "").replace(/\/$/, ""))}`;
       }
       window.location.assign(route);
     }
@@ -16778,7 +17307,10 @@
       $$("#nav button").forEach(b => b.classList.toggle("active", b.dataset.view === view));
       $$(".section").forEach(s => s.classList.toggle("active", s.id === view));
       if ($("#mobileViewSelect")) $("#mobileViewSelect").value = view;
-      if (view === "growth") { loadOpenaiUsage(); loadSignalScore(); }
+      if (view === "dashboard" || view === "growth") { loadOpenaiUsage(); loadSignalScore(); }
+      if (view === "studio" && studioMode === "voice") loadElevenlabsCatalog({ quiet: true });
+      if (view === "studio" && studioMode === "video") renderOpusClipStudio();
+      $$("#mobileTabBar button").forEach(button => button.classList.toggle("active", button.dataset.view === view));
       if (view === "approvals" && SERVER_MODE) refreshPublishQueueState().catch(() => null);
       if (view === "responses") loadCommentToDmRules();
       if (view === "ads" && !customerSurfaceState.adDrafts.length) loadAdDrafts();
@@ -16847,6 +17379,11 @@
       renderGrowthSources();
       renderOpenaiUsage();
       renderAudienceBrief();
+      renderSignalScore(customerSurfaceState.signalScore);
+      if ((document.body.dataset.currentView || "dashboard") === "dashboard" && model.currentUser?.id && !customerSurfaceState.signalScore && !customerSurfaceState.signalScoreLoading) {
+        customerSurfaceState.signalScoreLoading = true;
+        loadSignalScore().finally(() => { customerSurfaceState.signalScoreLoading = false; });
+      }
       renderCommerce();
       renderReactionResponses();
       renderCommentToDmRules();
@@ -16899,6 +17436,7 @@
     $("#loadCommentToDmRules").addEventListener("click", loadCommentToDmRules);
     $("#saveCommentToDmRule").addEventListener("click", saveCommentToDmRule);
     $("#previewCommentToDmRule").addEventListener("click", previewCommentToDmRule);
+    $("#cancelCommentToDmEdit")?.addEventListener("click", cancelCommentToDmEdit);
     $("#previewMetaMarketingMessage").addEventListener("click", previewMetaMarketingMessage);
     $("#saveAdDraft").addEventListener("click", saveAdDraft);
     $("#loadAdDrafts").addEventListener("click", loadAdDrafts);
@@ -17066,7 +17604,14 @@
     });
 
     $$("#nav button").forEach(button => button.addEventListener("click", () => navigateTo(button.dataset.view)));
+    $$("#mobileTabBar button").forEach(button => button.addEventListener("click", () => navigateTo(button.dataset.view)));
     $("#mobileViewSelect").addEventListener("change", event => navigateTo(event.target.value));
+    $("#quickPostPlatformInput")?.addEventListener("change", renderQuickPostTargetOptions);
+    $("#commentToDmPlatform")?.addEventListener("change", renderCommentToDmAccountOptions);
+    $("#responseNeedsReplyFilter")?.addEventListener("change", renderReactionResponses);
+    $$("[data-onboarding-connect]").forEach(button => button.addEventListener("click", () => connectAccount(button.dataset.onboardingConnect)));
+    $("#submitOpusClipStudio")?.addEventListener("click", submitOpusClipStudio);
+    $("#refreshOpusClipStudio")?.addEventListener("click", () => refreshOpusClipState().then(renderOpusClipStudio).catch(error => showAppResult("OpusClip status unavailable", error.message, "error")));
     $$("[data-jump]").forEach(button => button.addEventListener("click", () => navigateTo(button.dataset.jump)));
     document.addEventListener("click", event => {
       const deliveryResolveButton = event.target.closest("[data-delivery-resolve]");
@@ -17335,6 +17880,14 @@
     document.addEventListener("change", event => {
       if (event.target.matches("[data-media-input]")) attachMedia(event.target.dataset.mediaInput, event.target);
       if (event.target.matches("[data-variant-schedule]")) setVariantSchedule(event.target.dataset.variantSchedule, event.target.value);
+      if (event.target.matches("[data-tiktok-privacy]")) {
+        const variantId = event.target.dataset.tiktokPrivacy;
+        const campaignVariant = model.campaigns.flatMap(campaign => campaign.variants || []).find(item => item.id === variantId);
+        const quickItem = typeof quickPostBatchForVariant === "function" ? quickPostBatchForVariant(variantId) : null;
+        if (campaignVariant) campaignVariant.privacyLevel = event.target.value;
+        if (quickItem?.variant) quickItem.variant.privacyLevel = event.target.value;
+        saveModel("Saved TikTok privacy level.");
+      }
       if (event.target.matches("[data-quick-schedule]")) setQuickPostSchedule(event.target.dataset.quickSchedule, event.target.value);
       if (event.target.matches("#discordGuildSelect")) {
         loadDiscordChannelsForGuild(String(event.target.value || "").trim());

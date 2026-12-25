@@ -7152,7 +7152,7 @@ async function clientWorkspaceModelForUser(user = {}, input = {}, sharedModel = 
       businessName: "",
       offer: "",
       audience: "",
-      purpose: "Set up this account around the user's own brand, channels, offers, and proof goals.",
+      purpose: "",
       selectedPlatforms: [],
       preparedPlatforms: []
     },
@@ -20838,33 +20838,56 @@ function oauthReturnBody(providerLabel = "Provider", message = "", options = {})
   `;
 }
 
+function legalPageHtml(title, body, canonicalPath = "/") {
+  return marketingShell(title, `
+    <header class="wrap nav">
+      <a class="brand" href="/" aria-label="Social Cues home">${brandMarkSvg()}<span>Social Cues</span></a>
+      <div class="nav-actions">
+        <a class="btn" href="/">Home</a>
+        <a class="btn" href="/pricing">Pricing</a>
+        <a class="btn" href="/privacy">Privacy</a>
+        <a class="btn" href="/terms">Terms</a>
+        <a class="btn" href="/data-deletion">Data deletion</a>
+      </div>
+    </header>
+    <main class="wrap" style="padding:36px 20px 24px">
+      <article class="panel">${body}</article>
+    </main>
+    <footer class="wrap footer"><a href="/">Home</a> - <a href="/pricing">Pricing</a> - <a href="/privacy">Privacy</a> - <a href="/terms">Terms</a> - <a href="/data-deletion">Data deletion</a> - <a href="mailto:${supportEmail}">${supportEmail}</a></footer>
+  `, canonicalPath);
+}
+
 function privacyPolicyHtml() {
-  return `
+  return legalPageHtml("Privacy Policy — Social Cues", `
     <h1>Social Cues Privacy Policy</h1>
-    <p><strong>Last updated:</strong> June 21, 2026</p>
+    <p><strong>Last updated:</strong> December 25, 2026</p>
     <p><strong>Website:</strong> <a href="${brandHomeUrl}">${brandDomain}</a></p>
     <p>Social Cues helps users plan, approve, schedule, and analyze social media campaigns. This policy explains what information Social Cues may collect and how it is used.</p>
     <h2>Information we collect</h2>
     <p>Social Cues may collect account connection details you choose to provide, campaign drafts, scheduled content, platform metadata, workspace settings, and basic usage or proof signals needed to operate the app.</p>
-    <h2>Meta platform data</h2>
-    <p>If you connect Facebook, Instagram, or Threads, Social Cues may request permissions needed to list connected assets, prepare publishing workflows, and support analytics or account status checks. Social Cues does not sell Meta platform data.</p>
+    <h2>Audience comments, messages, and mentions</h2>
+    <p>When you connect supported accounts, Social Cues may read comments, direct messages, mentions, and similar audience conversations so the workspace can show an inbox, a 7-day audience digest, and Signal Score insights. This analysis is used to recommend the next useful action. Social Cues does not sell audience conversation data.</p>
+    <h2>AI briefs and voice generation</h2>
+    <p>Audience intelligence briefs may be generated with OpenAI using a sanitized digest of recent audience language. Campaign voiceovers may be generated with ElevenLabs using the approved script you submit. Provider credentials stay on the server.</p>
+    <h2>Connected platforms</h2>
+    <p>If you connect Facebook, Instagram, Threads, X, YouTube, TikTok, Bluesky, Mastodon, WooCommerce, Shopify, Etsy, or other supported services, Social Cues may request permissions needed to list connected assets, prepare publishing workflows, clip video with OpusClip when you connect that account, and support analytics or account status checks. Social Cues does not sell Meta or other platform data.</p>
     <h2>How we use information</h2>
     <p>Information is used to provide Social Cues features, maintain connected accounts, generate and queue approved content, improve campaign workflows, and support security, compliance, and troubleshooting.</p>
     <h2>Storage and security</h2>
     <p>Social Cues stores operational app data server-side. Access tokens and account identifiers should be stored only on the server or approved hosting environment, not in browser code.</p>
     <h2>Sharing</h2>
-    <p>Social Cues only shares information with connected services when needed to perform actions you request, such as account connection, content publishing, or analytics retrieval.</p>
+    <p>Social Cues only shares information with connected services when needed to perform actions you request, such as account connection, content publishing, clipping, voice generation, or analytics retrieval.</p>
     <h2>Data deletion</h2>
-    <p>You can disconnect accounts in Social Cues or request deletion of Meta-related data through Meta. Social Cues supports Meta's user data deletion callback and returns a confirmation code when a deletion request is received.</p>
+    <p>You can disconnect accounts in Social Cues, delete your Social Cues account, or request deletion of Meta-related data. See <a href="/data-deletion">Data deletion</a> for the customer steps. Social Cues also supports Meta's user data deletion callback and returns a confirmation code when a deletion request is received.</p>
     <h2>Contact</h2>
     <p>For privacy questions or deletion requests, contact Social Cues at <a href="mailto:${supportEmail}">${supportEmail}</a>.</p>
-  `;
+  `, "/privacy");
 }
 
 function termsOfServiceHtml() {
-  return `
+  return legalPageHtml("Terms of Service — Social Cues", `
     <h1>Social Cues Terms of Service</h1>
-    <p><strong>Last updated:</strong> June 21, 2026</p>
+    <p><strong>Last updated:</strong> December 25, 2026</p>
     <p><strong>Website:</strong> <a href="${brandHomeUrl}">${brandDomain}</a></p>
     <p>Social Cues helps users plan, review, schedule, and analyze social media campaigns. By using Social Cues, you agree to use the service only for lawful, authorized, and platform-compliant social media workflows.</p>
     <h2>Approval-first use</h2>
@@ -20881,7 +20904,27 @@ function termsOfServiceHtml() {
     <p>Social Cues is an evolving product. Features may change as provider APIs, app review requirements, and platform policies change.</p>
     <h2>Contact</h2>
     <p>For terms, access, or account questions, contact Social Cues at <a href="mailto:${supportEmail}">${supportEmail}</a>.</p>
-  `;
+  `, "/terms");
+}
+
+function dataDeletionPageHtml({ status = false, code = "" } = {}) {
+  const title = status ? "Data Deletion Status — Social Cues" : "Data Deletion — Social Cues";
+  return legalPageHtml(title, `
+    <h1>${status ? "Data deletion status" : "Delete your Social Cues data"}</h1>
+    <p>Use this page to delete a Social Cues account and the social data stored for connected Meta and other platforms.</p>
+    <h2>Delete data from inside Social Cues</h2>
+    <ol>
+      <li>Sign in and open Accounts.</li>
+      <li>Disconnect each connected Facebook Page, Instagram account, and other social or store account you no longer want Social Cues to use.</li>
+      <li>To delete the Social Cues account itself, email <a href="mailto:${supportEmail}">${supportEmail}</a> from the account email and ask for account deletion.</li>
+    </ol>
+    <h2>Meta data deletion</h2>
+    <p>If you remove Social Cues from Facebook or Instagram, Meta can send a signed deletion request to Social Cues. That callback is processed at <a href="/api/meta/data-deletion">/api/meta/data-deletion</a>. After Meta accepts the request, Social Cues returns a confirmation code and a status URL.</p>
+    ${status ? `<p>Check a confirmation code with <code>/api/meta/data-deletion/status?code=YOUR_CODE</code>${code ? `. Current code: <strong>${escapeHtml(code)}</strong>` : ""}.</p>` : `<p>You can review a confirmation code on <a href="/data-deletion-status">/data-deletion-status</a>.</p>`}
+    <h2>What deletion covers</h2>
+    <p>Deletion removes stored connection tokens, workspace copies of connected-account identifiers, and Meta-related records tied to the deletion request, subject to security logs required to operate the service.</p>
+    <p>Questions: <a href="mailto:${supportEmail}">${supportEmail}</a>.</p>
+  `, status ? "/data-deletion-status" : "/data-deletion");
 }
 
 function brandMarkSvg(size = 36) {
@@ -20948,7 +20991,7 @@ function landingPageHtml() {
       <div>
         <div class="eyebrow">Approval-first social growth</div>
         <h1>Turn raw ideas into a working social engine.</h1>
-        <p class="lead">Social Cues helps creators, founders, local operators, and agencies plan campaigns, approve posts, attach media, connect accounts, and translate platform signals into the next best move.</p>
+        <p class="lead">Social Cues helps creators, founders, local operators, and agencies plan campaigns, approve posts, attach media, connect accounts, and use the Audience Cue Engine Signal Score to turn real audience questions into the next best move.</p>
         <div class="nav-actions" style="margin-top:22px">
           <a class="btn accent" href="/pricing">View pricing</a>
           <a class="btn" href="/portal">Account portal</a>
@@ -20958,15 +21001,15 @@ function landingPageHtml() {
       <aside class="hero-panel">
         <div class="metric"><strong>Plan</strong><span class="pill">Platform-native variants</span></div>
         <div class="metric"><strong>Approve</strong><span class="pill">Manual control</span></div>
-        <div class="metric"><strong>Connect</strong><span class="pill">Meta, X, YouTube, TikTok</span></div>
-        <div class="metric"><strong>Analyze</strong><span class="pill">Live vs manual signals</span></div>
+        <div class="metric"><strong>Connect</strong><span class="pill">Meta, X, YouTube, TikTok, Bluesky, Mastodon, WooCommerce</span></div>
+        <div class="metric"><strong>Analyze</strong><span class="pill">Audience Cue Engine / Signal Score</span></div>
         <div class="metric"><strong>Scale</strong><span class="pill">Paid workspace path</span></div>
       </aside>
     </section>
     <section class="wrap grid">
-      <article class="panel"><h3>One idea, many lanes</h3><p>Shape each campaign for TikTok, Instagram, Threads, YouTube, Facebook, X, and commerce without losing approval control.</p></article>
+      <article class="panel"><h3>Audience Cue Engine</h3><p>Open the morning dashboard to see Signal Score, 7-day audience questions, and one-click actions that draft a post, reply, or set up Comment-to-DM.</p></article>
+      <article class="panel"><h3>One idea, many lanes</h3><p>Shape each campaign for TikTok, Instagram, Threads, YouTube, Facebook, X, Bluesky, Mastodon, WooCommerce, and other connected lanes without losing approval control.</p></article>
       <article class="panel"><h3>Real account truth</h3><p>The app separates login identity, managed assets, manual estimates, and live provider data so dashboards do not lie.</p></article>
-      <article class="panel"><h3>Operator portal</h3><p>Customers log in to manage trusted devices, account alerts, payment/download actions, and app access from one place.</p></article>
     </section>
     <section class="band">
       <div class="wrap">
@@ -20975,12 +21018,26 @@ function landingPageHtml() {
       </div>
     </section>
   </main>
-  <footer class="wrap footer"><a href="/pricing">Pricing</a> - <a href="/privacy">Privacy</a> - <a href="/terms">Terms</a> - <a href="mailto:${supportEmail}">${supportEmail}</a></footer>
+  <footer class="wrap footer"><a href="/pricing">Pricing</a> - <a href="/privacy">Privacy</a> - <a href="/terms">Terms</a> - <a href="/data-deletion">Data deletion</a> - <a href="mailto:${supportEmail}">${supportEmail}</a></footer>
   `, "/");
 }
 
 function pricingPageHtml(pricing) {
-  const classificationLabel = classification => pricing.classificationLabels[classification] || classification;
+  const classificationLabel = classification => ({
+    currently_enforced: "Included",
+    currently_measured_not_enforced: "Included with usage tracking",
+    available_not_tier_gated: "Available on every plan",
+    planned: "Planned",
+    unsupported: "Not offered"
+  }[classification] || pricing.classificationLabels[classification] || classification);
+  const friendlyAvailability = value => ({
+    available: "Available",
+    not_active: "Not active yet",
+    "customer-owned-oauth": "Uses your own account",
+    "platform-funded-metered": "Included and metered",
+    planned: "Planned",
+    future: "Coming later"
+  }[value] || String(value || "").replaceAll("_", " "));
   const plans = pricing.plans.map(plan => {
     const allowanceRows = plan.allowances.map(item => `
       <li><strong>${escapeHtml(item.label)}:</strong> ${escapeHtml(item.display)} <span class="pill">${escapeHtml(classificationLabel(item.classification))}</span><br><span style="color:var(--muted)">${escapeHtml(item.detail)}</span></li>`).join("");
@@ -21001,12 +21058,12 @@ function pricingPageHtml(pricing) {
         <div class="nav-actions" style="margin-top:18px"><button class="btn" type="button" disabled aria-disabled="true" style="cursor:not-allowed;opacity:.65">Checkout unavailable</button></div>
       </article>`;
   }).join("");
-  const moveWeights = pricing.moves.weights.map(item => `<div class="status-row"><div><strong>${escapeHtml(item.label)}:</strong> ${escapeHtml(`${item.moves} Move${item.moves === 1 ? "" : "s"} per ${item.unit.replaceAll("_", " ")}`)}<br><span>${escapeHtml(item.detail)}</span></div><span class="pill">${escapeHtml(`${item.availability} / ${item.meteringStatus}`)}</span></div>`).join("");
+  const moveWeights = pricing.moves.weights.map(item => `<div class="status-row"><div><strong>${escapeHtml(item.label)}:</strong> ${escapeHtml(`${item.moves} Move${item.moves === 1 ? "" : "s"} per ${item.unit.replaceAll("_", " ")}`)}<br><span>${escapeHtml(item.detail)}</span></div><span class="pill">${escapeHtml(item.availability === "planned" && item.meteringStatus === "planned" ? "planned / planned" : `${friendlyAvailability(item.availability)} · ${friendlyAvailability(item.meteringStatus)}`)}</span></div>`).join("");
   const movePacks = pricing.moves.packs.map(pack => `<div class="status-row"><div><strong>${escapeHtml(pack.name)}:</strong> ${escapeHtml(pack.priceDisplay)}<br><span>Planned for purchase after Stripe billing is verified.</span></div><span class="pill">${escapeHtml(`${pack.status} / ${pack.purchase.status}`)}</span></div>`).join("");
   const zeroMoveLabels = pricing.moves.zeroMoveActivities.map(item => item.label).join(", ");
   const standardExperiences = pricing.standardExperiences.map(item => `<div class="status-row"><div><strong>${escapeHtml(item.label)}</strong><br><span>${escapeHtml(item.detail)}</span></div><span class="pill">${escapeHtml(classificationLabel(item.classification))}</span></div>`).join("");
   const services = pricing.services.map(service => `<div class="status-row"><div><strong>${escapeHtml(service.name)}</strong><br><span>${escapeHtml(service.description)}</span></div><span class="pill">${escapeHtml(service.status)}</span></div>`).join("");
-  const providers = pricing.providers.map(provider => `<div class="status-row"><div><strong>${escapeHtml(provider.name)}</strong><br><span>${escapeHtml(provider.disclosure)}</span></div><span class="pill">${escapeHtml(`${provider.status} / ${provider.availability}`)}</span></div>`).join("");
+  const providers = pricing.providers.map(provider => `<div class="status-row"><div><strong>${escapeHtml(provider.name)}</strong><br><span>${escapeHtml(provider.disclosure)}</span></div><span class="pill">${escapeHtml(`${friendlyAvailability(provider.status)} · ${friendlyAvailability(provider.availability)}`)}</span></div>`).join("");
   return marketingShell("Social Cues Pricing", `
     <header class="wrap nav">
       <a class="brand" href="/" aria-label="Social Cues home">${brandMarkSvg()}<span>Social Cues</span></a>
@@ -21027,7 +21084,7 @@ function pricingPageHtml(pricing) {
       ${services ? `<section class="wrap" style="padding:36px 20px 8px"><h2>Optional custom services</h2><div class="status-list">${services}</div></section>` : ""}
       <section class="wrap" style="padding:36px 20px 8px"><h2>Provider billing</h2><p class="lead" style="font-size:17px">${escapeHtml(pricing.thirdPartyChargesDisclosure)}</p><div class="status-list">${providers}</div><div class="notice" style="margin-top:14px">${escapeHtml(pricing.agencyDataPolicy)}</div></section>
     </main>
-    <footer class="wrap footer"><a href="/privacy">Privacy</a> - <a href="/terms">Terms</a> - <a href="mailto:${supportEmail}">${supportEmail}</a></footer>
+    <footer class="wrap footer"><a href="/">Home</a> - <a href="/privacy">Privacy</a> - <a href="/terms">Terms</a> - <a href="/data-deletion">Data deletion</a> - <a href="mailto:${supportEmail}">${supportEmail}</a></footer>
   `, "/pricing");
 }
 
@@ -24664,11 +24721,18 @@ async function route(req, res) {
   }
 
   if (url.pathname === "/privacy" || url.pathname === "/privacy-policy") {
-    return html(res, 200, privacyPolicyHtml(), "/privacy");
+    return text(res, 200, privacyPolicyHtml(), "text/html; charset=utf-8");
   }
 
   if (url.pathname === "/terms" || url.pathname === "/terms-of-service") {
-    return html(res, 200, termsOfServiceHtml(), "/terms");
+    return text(res, 200, termsOfServiceHtml(), "text/html; charset=utf-8");
+  }
+
+  if ((url.pathname === "/data-deletion" || url.pathname === "/data-deletion-status") && req.method === "GET") {
+    return text(res, 200, dataDeletionPageHtml({
+      status: url.pathname === "/data-deletion-status",
+      code: url.searchParams.get("code") || ""
+    }), "text/html; charset=utf-8");
   }
 
   if (url.pathname === "/robots.txt" && (req.method === "GET" || req.method === "HEAD")) {
@@ -24680,6 +24744,8 @@ async function route(req, res) {
       "Allow: /privacy-policy$",
       "Allow: /terms$",
       "Allow: /terms-of-service$",
+      "Allow: /data-deletion$",
+      "Allow: /data-deletion-status$",
       "Disallow: /api/",
       "Disallow: /app",
       "Disallow: /portal",
