@@ -32,6 +32,20 @@ test("stale non-content writer merges only its actual changes; newer content and
   assert.equal((await view(user)).deviceSessions.length, 1);
   assert.equal((await view(other)).workspaces.length, 2);
 });
+test("stale server save after an analytics-only refresh conflicts and keeps the newer analytics", async t => {
+  const { store, view, dataDir } = await setup(t);
+  const stale = await view(user);
+  const fresh = await view(user);
+  fresh.analytics = { status: "fresh-analytics", marker: "analytics-refresh" };
+  await store.save(fresh, user);
+  stale.settings = { ...(stale.settings || {}), changed: "stale-server-save" };
+  const before = await readFile(path.join(dataDir, "model.json"));
+  await assert.rejects(store.save(stale, user), { code: "workspace_revision_conflict" });
+  assert.deepEqual(await readFile(path.join(dataDir, "model.json")), before);
+  const current = await view(user);
+  assert.equal(current.analytics?.marker, "analytics-refresh");
+  assert.notEqual(current.settings?.changed, "stale-server-save");
+});
 test("stale content writer conflicts; untracked and wrong-owner writers cannot bypass the boundary", async t => {
   const { store, view, dataDir } = await setup(t);
   const stale = await view(user), fresh = await view(user);
