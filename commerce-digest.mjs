@@ -29,6 +29,29 @@ function cleanName(value = "") {
   return sanitizeAudienceText(value, { maxLength: 80 });
 }
 
+const EXCLUDED_WOOCOMMERCE_STATUSES = new Set([
+  "cancelled",
+  "canceled",
+  "refunded",
+  "failed",
+  "trash",
+  "pending",
+  "checkout-draft"
+]);
+
+function wooCommerceOrderCounts(order = {}) {
+  const status = String(order.status || "").trim().toLowerCase();
+  return !status || !EXCLUDED_WOOCOMMERCE_STATUSES.has(status);
+}
+
+function etsyReceiptCounts(receipt = {}) {
+  if (receipt.is_canceled === true || receipt.was_canceled === true || receipt.canceled === true) return false;
+  if (receipt.was_paid === false) return false;
+  if (receipt.is_refunded === true || receipt.refunded === true || receipt.was_refunded === true) return false;
+  const status = String(receipt.status || receipt.receipt_status || "").trim().toLowerCase();
+  return !["canceled", "cancelled", "refunded", "fully refunded", "fully_refunded"].includes(status);
+}
+
 function addProduct(map, { platform, name, units, revenue }) {
   const clean = cleanName(name);
   if (!clean) return;
@@ -104,6 +127,7 @@ export function buildCommerceDigest({
   if (woocommerce && Array.isArray(woocommerce.orders)) {
     const store = emptyStore("woocommerce", { currency: woocommerce.currency || woocommerce.orders[0]?.currency || "" });
     for (const order of woocommerce.orders) {
+      if (!wooCommerceOrderCounts(order)) continue;
       const created = order.dateCreated || order.date_created || order.observedAt;
       const total = money(order.total);
       if (inRange(created, currentStart, now + DAY_MS)) {
@@ -128,6 +152,7 @@ export function buildCommerceDigest({
   if (etsy && Array.isArray(etsy.receipts)) {
     const store = emptyStore("etsy", { currency: etsy.currency || "" });
     for (const receipt of etsy.receipts) {
+      if (!etsyReceiptCounts(receipt)) continue;
       const created = receipt.createdAt || receipt.create_timestamp || receipt.created_timestamp;
       const createdIso = typeof created === "number" ? new Date(created * (created > 1e12 ? 1 : 1000)).toISOString() : created;
       const grand = receipt.grandtotal && typeof receipt.grandtotal === "object"
@@ -219,6 +244,57 @@ export function buildCommerceDigest({
     topProducts,
     memberships,
     observedAt: new Date(now).toISOString()
+  });
+}
+
+function previousStore(digest, platform) {
+  return (Array.isArray(digest?.stores) ? digest.stores : []).find(store => store?.platform === platform) || null;
+}
+
+function previousProducts(digest, platform) {
+  return (Array.isArray(digest?.topProducts) ? digest.topProducts : []).filter(item => item?.platform === platform);
+}
+
+export function finalizeCommerceDigestCollection({
+  previous = null,
+  sources = {},
+  outcomes = {},
+  now = Date.now()
+} = {}) {
+  const platforms = ["woocommerce", "etsy", "patreon", "shopify"];
+  const attempted = platforms.filter(platform => outcomes[platform] === "ok" || outcomes[platform] === "failed");
+  const succeeded = attempted.filter(platform => outcomes[platform] === "ok");
+  const failed = attempted.filter(platform => outcomes[platform] === "failed");
+  if (attempted.length && !succeeded.length) return previous && typeof previous === "object" ? previous : null;
+
+  const built = buildCommerceDigest(sources, { now });
+  if (!failed.length || !previous || typeof previous !== "object") return built;
+
+  const stores = [];
+  for (const platform of platforms) {
+    if (failed.includes(platform)) {
+      const kept = previousStore(previous, platform);
+      if (kept) stores.push(kept);
+      continue;
+    }
+    const fresh = previousStore(built, platform);
+    if (fresh) stores.push(fresh);
+  }
+
+  const topProducts = [
+    ...(Array.isArray(built.topProducts) ? built.topProducts.filter(item => !failed.includes(item.platform)) : []),
+    ...failed.flatMap(platform => previousProducts(previous, platform))
+  ]
+    .sort((left, right) => right.revenue - left.revenue || right.units - left.units || String(left.name || "").localeCompare(String(right.name || "")))
+    .slice(0, 8);
+
+  return capDigest({
+    ...built,
+    stores,
+    topProducts,
+    memberships: failed.includes("patreon") && previous.memberships && typeof previous.memberships === "object"
+      ? previous.memberships
+      : built.memberships
   });
 }
 

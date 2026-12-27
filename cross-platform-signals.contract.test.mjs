@@ -15,6 +15,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   buildCommerceDigest,
   commerceCueMoves,
+  commerceDigestIsFresh,
+  finalizeCommerceDigestCollection,
   publicCommerceDigest
 } from "./commerce-digest.mjs";
 import {
@@ -437,6 +439,151 @@ test("commerce digest scrubs PII, uses a 7-day window, and builds top-product cu
   const openaiInput = cueEngineOpenaiInput({ commerceDigest: digest, digest: scored.digest, signal: scored });
   assert.equal(JSON.stringify(openaiInput).includes("ada@example.com"), false);
   assert.equal(publicCommerceDigest(digest).topProducts.length > 0, true);
+});
+
+test("commerce digest excludes cancelled and refunded WooCommerce and Etsy sales", () => {
+  const now = Date.parse("2026-12-27T12:00:00.000Z");
+  const digest = buildCommerceDigest({
+    woocommerce: {
+      orders: [
+        {
+          status: "completed",
+          total: "40.00",
+          currency: "USD",
+          dateCreated: "2026-12-26T12:00:00.000Z",
+          lineItems: [{ productId: 11, name: "Starter Kit", quantity: 2, total: "40.00" }]
+        },
+        {
+          status: "cancelled",
+          total: "90.00",
+          currency: "USD",
+          dateCreated: "2026-12-26T13:00:00.000Z",
+          lineItems: [{ productId: 13, name: "Cancelled Hoodie", quantity: 1, total: "90.00" }]
+        },
+        {
+          status: "refunded",
+          total: "25.00",
+          currency: "USD",
+          dateCreated: "2026-12-25T13:00:00.000Z",
+          lineItems: [{ productId: 14, name: "Refunded Mug", quantity: 1, total: "25.00" }]
+        },
+        {
+          status: "failed",
+          total: "15.00",
+          dateCreated: "2026-12-25T14:00:00.000Z",
+          lineItems: [{ productId: 15, name: "Failed Print", quantity: 1, total: "15.00" }]
+        },
+        {
+          status: "trash",
+          total: "12.00",
+          dateCreated: "2026-12-25T15:00:00.000Z",
+          lineItems: [{ productId: 16, name: "Trash Item", quantity: 1, total: "12.00" }]
+        }
+      ]
+    },
+    etsy: {
+      receipts: [
+        {
+          grandtotal: { amount: 2500, divisor: 100, currency_code: "USD" },
+          created_timestamp: Math.floor(Date.parse("2026-12-25T12:00:00.000Z") / 1000),
+          was_paid: true,
+          transactions: [{ title: "Linen Tote", quantity: 1, price: { amount: 2500, divisor: 100 } }]
+        },
+        {
+          grandtotal: { amount: 8000, divisor: 100, currency_code: "USD" },
+          created_timestamp: Math.floor(Date.parse("2026-12-25T16:00:00.000Z") / 1000),
+          is_canceled: true,
+          was_paid: true,
+          transactions: [{ title: "Canceled Print", quantity: 1, price: { amount: 8000, divisor: 100 } }]
+        },
+        {
+          grandtotal: { amount: 1800, divisor: 100, currency_code: "USD" },
+          created_timestamp: Math.floor(Date.parse("2026-12-25T17:00:00.000Z") / 1000),
+          was_paid: false,
+          transactions: [{ title: "Unpaid Tote", quantity: 1, price: { amount: 1800, divisor: 100 } }]
+        },
+        {
+          grandtotal: { amount: 2200, divisor: 100, currency_code: "USD" },
+          created_timestamp: Math.floor(Date.parse("2026-12-25T18:00:00.000Z") / 1000),
+          status: "refunded",
+          was_paid: true,
+          transactions: [{ title: "Refunded Tote", quantity: 1, price: { amount: 2200, divisor: 100 } }]
+        }
+      ]
+    }
+  }, { now });
+
+  assert.equal(digest.stores.find(store => store.platform === "woocommerce").orders7d, 1);
+  assert.equal(digest.stores.find(store => store.platform === "woocommerce").revenue7d, 40);
+  assert.equal(digest.stores.find(store => store.platform === "etsy").orders7d, 1);
+  assert.equal(digest.stores.find(store => store.platform === "etsy").revenue7d, 25);
+  assert.equal(digest.topProducts.some(item => /Cancelled|Refunded|Failed|Trash|Canceled|Unpaid/.test(item.name)), false);
+  assert.equal(digest.topProducts.some(item => item.name === "Starter Kit"), true);
+  assert.equal(digest.topProducts.some(item => item.name === "Linen Tote"), true);
+});
+
+test("failed store reads preserve the previous commerce digest and do not refresh observedAt", () => {
+  const previous = {
+    windowDays: 7,
+    stores: [{ platform: "woocommerce", currency: "USD", orders7d: 3, revenue7d: 120, prevOrders7d: 1, prevRevenue7d: 40 }],
+    topProducts: [{ platform: "woocommerce", name: "Starter Kit", units: 3, revenue: 120 }],
+    memberships: { activePatrons: 4, newPatrons7d: 1, cancelled7d: 0 },
+    observedAt: "2026-12-27T06:00:00.000Z"
+  };
+  const failed = finalizeCommerceDigestCollection({
+    previous,
+    sources: { woocommerce: null, etsy: null, patreon: null, shopify: null },
+    outcomes: { woocommerce: "failed", etsy: "skipped", patreon: "skipped", shopify: "skipped" },
+    now: Date.parse("2026-12-27T12:00:00.000Z")
+  });
+  assert.equal(failed, previous);
+  assert.equal(failed.observedAt, "2026-12-27T06:00:00.000Z");
+  assert.equal(failed.stores[0].revenue7d, 120);
+  assert.equal(commerceDigestIsFresh(failed, Date.parse("2026-12-27T12:30:00.000Z")), false);
+
+  const partial = finalizeCommerceDigestCollection({
+    previous: {
+      ...previous,
+      stores: [
+        ...previous.stores,
+        { platform: "etsy", currency: "USD", orders7d: 2, revenue7d: 50, prevOrders7d: 0, prevRevenue7d: 0 }
+      ],
+      topProducts: [
+        ...previous.topProducts,
+        { platform: "etsy", name: "Linen Tote", units: 2, revenue: 50 }
+      ]
+    },
+    sources: {
+      woocommerce: {
+        orders: [{
+          status: "completed",
+          total: "10.00",
+          currency: "USD",
+          dateCreated: "2026-12-26T12:00:00.000Z",
+          lineItems: [{ name: "Mini Kit", quantity: 1, total: "10.00" }]
+        }]
+      }
+    },
+    outcomes: { woocommerce: "ok", etsy: "failed", patreon: "skipped", shopify: "skipped" },
+    now: Date.parse("2026-12-27T12:00:00.000Z")
+  });
+  assert.equal(partial.stores.find(store => store.platform === "woocommerce").revenue7d, 10);
+  assert.equal(partial.stores.find(store => store.platform === "etsy").revenue7d, 50);
+  assert.equal(partial.topProducts.some(item => item.name === "Linen Tote"), true);
+  assert.notEqual(partial.observedAt, previous.observedAt);
+});
+
+test("Meta Graph errors preserve HTTP status so 429 backoff can run", async () => {
+  const source = await readFile(new URL("./server.mjs", import.meta.url), "utf8");
+  const metaGraph = source.slice(source.indexOf("async function metaGraph("), source.indexOf("function instagramJsonObject("));
+  assert.match(metaGraph, /error\.status = response\.status/);
+  assert.match(metaGraph, /retryAfterSeconds/);
+  const backoff = source.slice(source.indexOf("async function providerCallWithBackoff("), source.indexOf("function ownerAccountIds("));
+  assert.match(backoff, /status !== 429/);
+  const collector = source.slice(source.indexOf("async function collectCommerceDigestForWorkspace("), source.indexOf("async function collectAudienceSignalsForWorkspace("));
+  assert.match(collector, /finalizeCommerceDigestCollection/);
+  assert.doesNotMatch(collector, /catch\(\(\) => \(\{ orders: \[\] \}\)\)/);
+  assert.doesNotMatch(collector, /sources\.etsy = \{ receipts: \[\] \}/);
 });
 
 test("live metrics merge by label+source and TikTok privacy requires an allowed explicit choice", () => {

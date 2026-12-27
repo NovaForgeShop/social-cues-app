@@ -48,6 +48,7 @@ import {
 import {
   buildCommerceDigest,
   commerceDigestIsFresh,
+  finalizeCommerceDigestCollection,
   publicCommerceDigest
 } from "./commerce-digest.mjs";
 import {
@@ -7455,6 +7456,7 @@ async function collectCommerceDigestForWorkspace(model, user) {
   const now = Date.now();
   const after = new Date(now - 14 * 24 * 60 * 60 * 1000).toISOString();
   const sources = { woocommerce: null, etsy: null, patreon: null, shopify: null };
+  const outcomes = { woocommerce: "skipped", etsy: "skipped", patreon: "skipped", shopify: "skipped" };
   const hasCommerceAccount = (model.connectedAccounts || []).some(account =>
     ["woocommerce", "etsy", "patreon", "shopify"].includes(account.platform)
     && isRealConnectedAccount(account)
@@ -7466,37 +7468,49 @@ async function collectCommerceDigestForWorkspace(model, user) {
   if (woo) {
     const credentials = woocommerceCredentialsForAccount(woo, model, user || {});
     if (credentials?.consumerKey && credentials?.consumerSecret) {
-      const orders = await fetchWooCommerceOrders({
-        storeUrl: credentials.storeUrl || woo.storeUrl || woo.providerAccountId,
-        consumerKey: credentials.consumerKey,
-        consumerSecret: credentials.consumerSecret,
-        perPage: 100,
-        after,
-        fetchImpl: (...args) => fetch(...args)
-      }).catch(() => ({ orders: [] }));
-      sources.woocommerce = { orders: orders.orders || [], currency: orders.orders?.[0]?.currency || "" };
+      outcomes.woocommerce = "failed";
+      try {
+        const orders = await fetchWooCommerceOrders({
+          storeUrl: credentials.storeUrl || woo.storeUrl || woo.providerAccountId,
+          consumerKey: credentials.consumerKey,
+          consumerSecret: credentials.consumerSecret,
+          perPage: 100,
+          after,
+          fetchImpl: (...args) => fetch(...args)
+        });
+        sources.woocommerce = { orders: orders.orders || [], currency: orders.orders?.[0]?.currency || "" };
+        outcomes.woocommerce = "ok";
+      } catch {
+        sources.woocommerce = null;
+      }
     }
   }
 
-  const etsy = await usableEtsyAccount(model, { refresh: true, user: user || null }).catch(() => null);
-  if (etsy && isRealConnectedAccount(etsy) && hasAnyScope(etsy, ["transactions_r"]) && etsyClientSecret) {
+  const connectedEtsy = (model.connectedAccounts || []).find(account => account.platform === "etsy" && isRealConnectedAccount(account) && (!user?.id || ownedByUser(account, user.id)));
+  if (connectedEtsy && hasAnyScope(connectedEtsy, ["transactions_r"]) && etsyClientSecret) {
+    outcomes.etsy = "failed";
     try {
+      const etsy = await usableEtsyAccount(model, { refresh: true, user: user || null });
+      if (!etsy || !isRealConnectedAccount(etsy)) throw new Error("Etsy account is unavailable.");
       const accessToken = tokenForEtsyAccount(etsy);
       const userId = etsy.providerAccountId || etsyUserIdFromAccessToken(accessToken);
       const shops = await etsyApi(`/application/users/${userId}/shops`, {}, accessToken);
       const shop = (shops.results || shops || [])[0];
-      if (shop?.shop_id) {
-        const receipts = await etsyApi(`/application/shops/${shop.shop_id}/receipts`, { limit: "50" }, accessToken);
-        sources.etsy = { receipts: receipts.results || receipts || [] };
-      }
+      if (!shop?.shop_id) throw new Error("Etsy shop is unavailable.");
+      const receipts = await etsyApi(`/application/shops/${shop.shop_id}/receipts`, { limit: "50" }, accessToken);
+      sources.etsy = { receipts: receipts.results || receipts || [] };
+      outcomes.etsy = "ok";
     } catch {
-      sources.etsy = { receipts: [] };
+      sources.etsy = null;
     }
   }
 
-  const patreon = await usablePatreonAccount(model, { refresh: true, user: user || null }).catch(() => null);
-  if (patreon && isRealConnectedAccount(patreon) && tokenForPatreonAccount(patreon)) {
+  const connectedPatreon = (model.connectedAccounts || []).find(account => account.platform === "patreon" && isRealConnectedAccount(account) && (!user?.id || ownedByUser(account, user.id)));
+  if (connectedPatreon && tokenForPatreonAccount(connectedPatreon)) {
+    outcomes.patreon = "failed";
     try {
+      const patreon = await usablePatreonAccount(model, { refresh: true, user: user || null });
+      if (!patreon || !isRealConnectedAccount(patreon) || !tokenForPatreonAccount(patreon)) throw new Error("Patreon account is unavailable.");
       const accessToken = tokenForPatreonAccount(patreon);
       const campaigns = await patreonApi("/campaigns", { "fields[campaign]": "patron_count,creation_name,name" }, accessToken);
       const campaignId = String(patreon.providerAccountId || campaigns.data?.[0]?.id || "");
@@ -7516,28 +7530,35 @@ async function collectCommerceDigestForWorkspace(model, user) {
         campaigns: (campaigns.data || []).map(campaign => ({ patron_count: campaign.attributes?.patron_count || 0 })),
         members
       };
+      outcomes.patreon = "ok";
     } catch {
-      sources.patreon = { campaigns: [], members: [] };
+      sources.patreon = null;
     }
   }
 
   const shopify = usableProviderAccount(model, "shopify", { user: user || null });
   if (shopify && isRealConnectedAccount(shopify)) {
+    outcomes.shopify = "failed";
     try {
       const accessToken = decryptedToken(shopify.credential || shopify.token);
       const shop = normalizeShopifyShop(shopify.providerAccountId || shopify.shop || shopify.handle || "");
-      if (accessToken && shop) {
-        const body = await shopifyGraphql(shop, `query SocialCuesCatalog($first: Int!) {
-          products(first: $first, sortKey: UPDATED_AT, reverse: true) { nodes { title status } }
-        }`, { first: 20 }, accessToken);
-        sources.shopify = { products: body?.data?.products?.nodes || [] };
-      }
+      if (!accessToken || !shop) throw new Error("Shopify catalog credentials are unavailable.");
+      const body = await shopifyGraphql(shop, `query SocialCuesCatalog($first: Int!) {
+        products(first: $first, sortKey: UPDATED_AT, reverse: true) { nodes { title status } }
+      }`, { first: 20 }, accessToken);
+      sources.shopify = { products: body?.data?.products?.nodes || [] };
+      outcomes.shopify = "ok";
     } catch {
-      sources.shopify = { products: [] };
+      sources.shopify = null;
     }
   }
 
-  model.commerceDigest = buildCommerceDigest(sources, { now });
+  model.commerceDigest = finalizeCommerceDigestCollection({
+    previous: model.commerceDigest,
+    sources,
+    outcomes,
+    now
+  });
   return model.commerceDigest;
 }
 
@@ -12577,7 +12598,11 @@ async function metaGraph(pathname, params = {}, accessToken = "", options = {}) 
   const body = await response.json().catch(() => ({}));
   if (!response.ok || body.error) {
     const message = body.error?.message || `Meta Graph API ${response.status}`;
-    throw new Error(message);
+    const error = new Error(message);
+    error.status = response.status;
+    const retryAfter = Number(response.headers?.get?.("retry-after") || 0);
+    if (Number.isFinite(retryAfter) && retryAfter > 0) error.retryAfterSeconds = retryAfter;
+    throw error;
   }
   return body;
 }
@@ -12680,7 +12705,11 @@ async function instagramGraph(pathname, params = {}, accessToken = "", options =
   });
   const body = await readInstagramJson(response);
   if (instagramTokenRejected(body, response)) {
-    throw new Error(instagramProviderMessage(body, response.status, body ? `Instagram API ${response.status}` : "Instagram returned an unusable response."));
+    const error = new Error(instagramProviderMessage(body, response.status, body ? `Instagram API ${response.status}` : "Instagram returned an unusable response."));
+    error.status = response.status;
+    const retryAfter = Number(response.headers?.get?.("retry-after") || 0);
+    if (Number.isFinite(retryAfter) && retryAfter > 0) error.retryAfterSeconds = retryAfter;
+    throw error;
   }
   if (pathname === "/me") return unwrapInstagramMePayload(body || {});
   return body;
