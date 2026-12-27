@@ -7464,11 +7464,13 @@ async function collectCommerceDigestForWorkspace(model, user) {
   );
   if (!hasCommerceAccount) return model.commerceDigest || null;
 
+  const connected = [];
   const woo = (model.connectedAccounts || []).find(account => account.platform === "woocommerce" && isRealConnectedAccount(account) && (!user?.id || ownedByUser(account, user.id)));
   if (woo) {
+    connected.push("woocommerce");
+    outcomes.woocommerce = "failed";
     const credentials = woocommerceCredentialsForAccount(woo, model, user || {});
     if (credentials?.consumerKey && credentials?.consumerSecret) {
-      outcomes.woocommerce = "failed";
       try {
         const orders = await fetchWooCommerceOrders({
           storeUrl: credentials.storeUrl || woo.storeUrl || woo.providerAccountId,
@@ -7487,57 +7489,64 @@ async function collectCommerceDigestForWorkspace(model, user) {
   }
 
   const connectedEtsy = (model.connectedAccounts || []).find(account => account.platform === "etsy" && isRealConnectedAccount(account) && (!user?.id || ownedByUser(account, user.id)));
-  if (connectedEtsy && hasAnyScope(connectedEtsy, ["transactions_r"]) && etsyClientSecret) {
+  if (connectedEtsy) {
+    connected.push("etsy");
     outcomes.etsy = "failed";
-    try {
-      const etsy = await usableEtsyAccount(model, { refresh: true, user: user || null });
-      if (!etsy || !isRealConnectedAccount(etsy)) throw new Error("Etsy account is unavailable.");
-      const accessToken = tokenForEtsyAccount(etsy);
-      const userId = etsy.providerAccountId || etsyUserIdFromAccessToken(accessToken);
-      const shops = await etsyApi(`/application/users/${userId}/shops`, {}, accessToken);
-      const shop = (shops.results || shops || [])[0];
-      if (!shop?.shop_id) throw new Error("Etsy shop is unavailable.");
-      const receipts = await etsyApi(`/application/shops/${shop.shop_id}/receipts`, { limit: "50" }, accessToken);
-      sources.etsy = { receipts: receipts.results || receipts || [] };
-      outcomes.etsy = "ok";
-    } catch {
-      sources.etsy = null;
+    if (hasAnyScope(connectedEtsy, ["transactions_r"]) && etsyClientSecret) {
+      try {
+        const etsy = await usableEtsyAccount(model, { refresh: true, user: user || null });
+        if (!etsy || !isRealConnectedAccount(etsy)) throw new Error("Etsy account is unavailable.");
+        const accessToken = tokenForEtsyAccount(etsy);
+        const userId = etsy.providerAccountId || etsyUserIdFromAccessToken(accessToken);
+        const shops = await etsyApi(`/application/users/${userId}/shops`, {}, accessToken);
+        const shop = (shops.results || shops || [])[0];
+        if (!shop?.shop_id) throw new Error("Etsy shop is unavailable.");
+        const receipts = await etsyApi(`/application/shops/${shop.shop_id}/receipts`, { limit: "50" }, accessToken);
+        sources.etsy = { receipts: receipts.results || receipts || [] };
+        outcomes.etsy = "ok";
+      } catch {
+        sources.etsy = null;
+      }
     }
   }
 
   const connectedPatreon = (model.connectedAccounts || []).find(account => account.platform === "patreon" && isRealConnectedAccount(account) && (!user?.id || ownedByUser(account, user.id)));
-  if (connectedPatreon && tokenForPatreonAccount(connectedPatreon)) {
+  if (connectedPatreon) {
+    connected.push("patreon");
     outcomes.patreon = "failed";
-    try {
-      const patreon = await usablePatreonAccount(model, { refresh: true, user: user || null });
-      if (!patreon || !isRealConnectedAccount(patreon) || !tokenForPatreonAccount(patreon)) throw new Error("Patreon account is unavailable.");
-      const accessToken = tokenForPatreonAccount(patreon);
-      const campaigns = await patreonApi("/campaigns", { "fields[campaign]": "patron_count,creation_name,name" }, accessToken);
-      const campaignId = String(patreon.providerAccountId || campaigns.data?.[0]?.id || "");
-      let members = [];
-      if (campaignId && hasAnyScope(patreon, ["campaigns.members"])) {
-        const page = await patreonApi(`/campaigns/${encodeURIComponent(campaignId)}/members`, {
-          "fields[member]": "patron_status,pledge_relationship_start,last_charge_date",
-          "page[count]": 100
-        }, accessToken);
-        members = (page.data || []).map(member => ({
-          patron_status: member.attributes?.patron_status || "",
-          pledge_relationship_start: member.attributes?.pledge_relationship_start || "",
-          last_charge_date: member.attributes?.last_charge_date || ""
-        }));
+    if (tokenForPatreonAccount(connectedPatreon)) {
+      try {
+        const patreon = await usablePatreonAccount(model, { refresh: true, user: user || null });
+        if (!patreon || !isRealConnectedAccount(patreon) || !tokenForPatreonAccount(patreon)) throw new Error("Patreon account is unavailable.");
+        const accessToken = tokenForPatreonAccount(patreon);
+        const campaigns = await patreonApi("/campaigns", { "fields[campaign]": "patron_count,creation_name,name" }, accessToken);
+        const campaignId = String(patreon.providerAccountId || campaigns.data?.[0]?.id || "");
+        let members = [];
+        if (campaignId && hasAnyScope(patreon, ["campaigns.members"])) {
+          const page = await patreonApi(`/campaigns/${encodeURIComponent(campaignId)}/members`, {
+            "fields[member]": "patron_status,pledge_relationship_start,last_charge_date",
+            "page[count]": 100
+          }, accessToken);
+          members = (page.data || []).map(member => ({
+            patron_status: member.attributes?.patron_status || "",
+            pledge_relationship_start: member.attributes?.pledge_relationship_start || "",
+            last_charge_date: member.attributes?.last_charge_date || ""
+          }));
+        }
+        sources.patreon = {
+          campaigns: (campaigns.data || []).map(campaign => ({ patron_count: campaign.attributes?.patron_count || 0 })),
+          members
+        };
+        outcomes.patreon = "ok";
+      } catch {
+        sources.patreon = null;
       }
-      sources.patreon = {
-        campaigns: (campaigns.data || []).map(campaign => ({ patron_count: campaign.attributes?.patron_count || 0 })),
-        members
-      };
-      outcomes.patreon = "ok";
-    } catch {
-      sources.patreon = null;
     }
   }
 
   const shopify = usableProviderAccount(model, "shopify", { user: user || null });
   if (shopify && isRealConnectedAccount(shopify)) {
+    connected.push("shopify");
     outcomes.shopify = "failed";
     try {
       const accessToken = decryptedToken(shopify.credential || shopify.token);
@@ -7557,6 +7566,7 @@ async function collectCommerceDigestForWorkspace(model, user) {
     previous: model.commerceDigest,
     sources,
     outcomes,
+    connected,
     now
   });
   return model.commerceDigest;

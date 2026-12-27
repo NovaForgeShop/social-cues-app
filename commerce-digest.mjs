@@ -259,20 +259,27 @@ export function finalizeCommerceDigestCollection({
   previous = null,
   sources = {},
   outcomes = {},
+  connected = null,
   now = Date.now()
 } = {}) {
   const platforms = ["woocommerce", "etsy", "patreon", "shopify"];
-  const attempted = platforms.filter(platform => outcomes[platform] === "ok" || outcomes[platform] === "failed");
-  const succeeded = attempted.filter(platform => outcomes[platform] === "ok");
-  const failed = attempted.filter(platform => outcomes[platform] === "failed");
-  if (attempted.length && !succeeded.length) return previous && typeof previous === "object" ? previous : null;
+  const connectedPlatforms = Array.isArray(connected)
+    ? platforms.filter(platform => connected.includes(platform))
+    : platforms.filter(platform => outcomes[platform] === "ok" || outcomes[platform] === "failed");
+  const succeeded = connectedPlatforms.filter(platform => outcomes[platform] === "ok");
+  const unrefreshed = connectedPlatforms.filter(platform => outcomes[platform] !== "ok");
+  if (!connectedPlatforms.length) {
+    return previous && typeof previous === "object" ? previous : buildCommerceDigest(sources, { now });
+  }
+  if (!succeeded.length) return previous && typeof previous === "object" ? previous : null;
 
   const built = buildCommerceDigest(sources, { now });
-  if (!failed.length || !previous || typeof previous !== "object") return built;
+  if (!unrefreshed.length || !previous || typeof previous !== "object") return built;
 
   const stores = [];
   for (const platform of platforms) {
-    if (failed.includes(platform)) {
+    if (!connectedPlatforms.includes(platform)) continue;
+    if (unrefreshed.includes(platform)) {
       const kept = previousStore(previous, platform);
       if (kept) stores.push(kept);
       continue;
@@ -282,8 +289,8 @@ export function finalizeCommerceDigestCollection({
   }
 
   const topProducts = [
-    ...(Array.isArray(built.topProducts) ? built.topProducts.filter(item => !failed.includes(item.platform)) : []),
-    ...failed.flatMap(platform => previousProducts(previous, platform))
+    ...(Array.isArray(built.topProducts) ? built.topProducts.filter(item => !unrefreshed.includes(item.platform)) : []),
+    ...unrefreshed.flatMap(platform => previousProducts(previous, platform))
   ]
     .sort((left, right) => right.revenue - left.revenue || right.units - left.units || String(left.name || "").localeCompare(String(right.name || "")))
     .slice(0, 8);
@@ -292,7 +299,7 @@ export function finalizeCommerceDigestCollection({
     ...built,
     stores,
     topProducts,
-    memberships: failed.includes("patreon") && previous.memberships && typeof previous.memberships === "object"
+    memberships: unrefreshed.includes("patreon") && previous.memberships && typeof previous.memberships === "object"
       ? previous.memberships
       : built.memberships
   });

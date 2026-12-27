@@ -573,6 +573,79 @@ test("failed store reads preserve the previous commerce digest and do not refres
   assert.notEqual(partial.observedAt, previous.observedAt);
 });
 
+test("connected stores that cannot be read keep prior commerce slices and observedAt", () => {
+  const previous = {
+    windowDays: 7,
+    stores: [
+      { platform: "woocommerce", currency: "USD", orders7d: 3, revenue7d: 120, prevOrders7d: 1, prevRevenue7d: 40 },
+      { platform: "etsy", currency: "USD", orders7d: 2, revenue7d: 50, prevOrders7d: 0, prevRevenue7d: 0 },
+      { platform: "patreon", currency: "", orders7d: 1, revenue7d: 0, prevOrders7d: 0, prevRevenue7d: 0, label: "membership" }
+    ],
+    topProducts: [
+      { platform: "woocommerce", name: "Starter Kit", units: 3, revenue: 120 },
+      { platform: "etsy", name: "Linen Tote", units: 2, revenue: 50 }
+    ],
+    memberships: { activePatrons: 4, newPatrons7d: 1, cancelled7d: 0 },
+    observedAt: "2026-12-27T06:00:00.000Z"
+  };
+
+  const allSkipped = finalizeCommerceDigestCollection({
+    previous,
+    sources: { woocommerce: null, etsy: null, patreon: null, shopify: null },
+    outcomes: { woocommerce: "skipped", etsy: "skipped", patreon: "skipped", shopify: "skipped" },
+    connected: ["woocommerce", "etsy", "patreon"],
+    now: Date.parse("2026-12-27T12:00:00.000Z")
+  });
+  assert.equal(allSkipped, previous);
+  assert.equal(allSkipped.observedAt, "2026-12-27T06:00:00.000Z");
+  assert.equal(allSkipped.stores.find(store => store.platform === "woocommerce").revenue7d, 120);
+  assert.equal(commerceDigestIsFresh(allSkipped, Date.parse("2026-12-27T12:30:00.000Z")), false);
+
+  const partialSkipped = finalizeCommerceDigestCollection({
+    previous,
+    sources: {
+      woocommerce: {
+        orders: [{
+          status: "completed",
+          total: "10.00",
+          currency: "USD",
+          dateCreated: "2026-12-26T12:00:00.000Z",
+          lineItems: [{ name: "Mini Kit", quantity: 1, total: "10.00" }]
+        }]
+      }
+    },
+    outcomes: { woocommerce: "ok", etsy: "skipped", patreon: "failed", shopify: "skipped" },
+    connected: ["woocommerce", "etsy", "patreon"],
+    now: Date.parse("2026-12-27T12:00:00.000Z")
+  });
+  assert.equal(partialSkipped.stores.find(store => store.platform === "woocommerce").revenue7d, 10);
+  assert.equal(partialSkipped.stores.find(store => store.platform === "etsy").revenue7d, 50);
+  assert.equal(partialSkipped.stores.find(store => store.platform === "patreon").label, "membership");
+  assert.equal(partialSkipped.topProducts.some(item => item.name === "Linen Tote"), true);
+  assert.equal(partialSkipped.memberships.activePatrons, 4);
+  assert.notEqual(partialSkipped.observedAt, previous.observedAt);
+
+  const disconnected = finalizeCommerceDigestCollection({
+    previous,
+    sources: {
+      woocommerce: {
+        orders: [{
+          status: "completed",
+          total: "10.00",
+          currency: "USD",
+          dateCreated: "2026-12-26T12:00:00.000Z",
+          lineItems: [{ name: "Mini Kit", quantity: 1, total: "10.00" }]
+        }]
+      }
+    },
+    outcomes: { woocommerce: "ok", etsy: "skipped", patreon: "skipped", shopify: "skipped" },
+    connected: ["woocommerce"],
+    now: Date.parse("2026-12-27T12:00:00.000Z")
+  });
+  assert.equal(disconnected.stores.some(store => store.platform === "etsy"), false);
+  assert.equal(disconnected.topProducts.some(item => item.name === "Linen Tote"), false);
+});
+
 test("Meta Graph errors preserve HTTP status so 429 backoff can run", async () => {
   const source = await readFile(new URL("./server.mjs", import.meta.url), "utf8");
   const metaGraph = source.slice(source.indexOf("async function metaGraph("), source.indexOf("function instagramJsonObject("));
@@ -582,6 +655,9 @@ test("Meta Graph errors preserve HTTP status so 429 backoff can run", async () =
   assert.match(backoff, /status !== 429/);
   const collector = source.slice(source.indexOf("async function collectCommerceDigestForWorkspace("), source.indexOf("async function collectAudienceSignalsForWorkspace("));
   assert.match(collector, /finalizeCommerceDigestCollection/);
+  assert.match(collector, /connected\.push\("woocommerce"\)/);
+  assert.match(collector, /connected\.push\("etsy"\)/);
+  assert.match(collector, /connected\.push\("patreon"\)/);
   assert.doesNotMatch(collector, /catch\(\(\) => \(\{ orders: \[\] \}\)\)/);
   assert.doesNotMatch(collector, /sources\.etsy = \{ receipts: \[\] \}/);
 });
