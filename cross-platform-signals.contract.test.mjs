@@ -1,0 +1,646 @@
+// Cross-platform audience signal contract: webhook comments, Bluesky/Mastodon
+// notifications, live metrics, commerce digest, local persistence, and TikTok privacy.
+// Run from the repository root: node --test cross-platform-signals.contract.test.mjs
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer as createNetServer } from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  buildCommerceDigest,
+  commerceCueMoves,
+  publicCommerceDigest
+} from "./commerce-digest.mjs";
+import {
+  mapBlueskyNotifications,
+  mapMastodonNotifications,
+  mapMetaCommentToResponseEvent,
+  mergeLocalResponseEvents,
+  mergeProviderLiveMetrics,
+  stripHtml,
+  tiktokPrivacyChoice
+} from "./audience-signal-helpers.mjs";
+import {
+  computeEvidenceHash,
+  computeSignalScore,
+  cueEngineOpenaiInput
+} from "./audience-cue-engine.mjs";
+import { generateBlueskyDpopKeyPair } from "./bluesky-oauth.mjs";
+
+const ENCRYPTION_KEY = "cross-platform-signals-encryption-key";
+const SESSION_SECRET = "cross-platform-signals-session-secret";
+const SIGNING_SECRET = "cross-platform-signals-webhook-secret";
+const IG_USER_ID = "17841400000000991";
+const PAGE_ID = "109876543210991";
+const ACCESS_TOKEN = "synthetic-cross-platform-access-token";
+const BLUESKY_DID = "did:plc:socialcuesignalacct1";
+const MASTODON_ID = "10938475647382910";
+
+function encryptCredential(value, keyMaterial = ENCRYPTION_KEY) {
+  const key = crypto.createHash("sha256").update(keyMaterial).digest();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(String(value), "utf8"), cipher.final()]);
+  return {
+    alg: "aes-256-gcm",
+    iv: iv.toString("base64url"),
+    tag: cipher.getAuthTag().toString("base64url"),
+    value: encrypted.toString("base64url")
+  };
+}
+
+function availablePort() {
+  return new Promise((resolve, reject) => {
+    const probe = createNetServer();
+    probe.unref();
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      const address = probe.address();
+      const selected = typeof address === "object" && address ? address.port : 0;
+      probe.close(error => error ? reject(error) : resolve(selected));
+    });
+  });
+}
+
+function hermeticEnv(overrides) {
+  const env = { ...process.env };
+  for (const name of Object.keys(env)) {
+    if (/^(?:META|FACEBOOK|INSTAGRAM|THREADS|X_|TWITTER|TIKTOK|PINTEREST|CANVA|SHOPIFY|ETSY|LINKEDIN|PATREON|TWITCH|GOOGLE|YOUTUBE|DISCORD|MANYCHAT|ELEVENLABS|REDDIT|OPENAI|STRIPE|SUPABASE|SENTRY|VERCEL|VAPID|RESEND|WEBHOOK)_/i.test(name)
+      || ["VERCEL", "AUTH_SESSION_SECRET", "OAUTH_TOKEN_ENCRYPTION_KEY", "PUBLIC_APP_URL", "APP_URL", "BRAND_HOME_URL", "BRAND_DOMAIN", "SOCIAL_CUES_DATA_DIR"].includes(name)) {
+      delete env[name];
+    }
+  }
+  return { ...env, ...overrides };
+}
+
+async function stopChild(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const closed = once(child, "close");
+  child.kill();
+  await Promise.race([closed, new Promise(resolve => setTimeout(resolve, 4000))]);
+  if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+}
+
+async function waitForServer(base, child, output) {
+  for (let attempt = 0; attempt < 160; attempt += 1) {
+    if (child.exitCode !== null) throw new Error(`server exited before startup\n${output()}`);
+    try {
+      const health = await fetch(`${base}/health`);
+      if (health.ok) return;
+    } catch {
+      // still starting
+    }
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  throw new Error(`server did not start\n${output()}`);
+}
+
+function signBody(raw) {
+  return `sha256=${crypto.createHmac("sha256", SIGNING_SECRET).update(raw).digest("hex")}`;
+}
+
+async function startGraphMock() {
+  const calls = [];
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    calls.push({ method: req.method, url: req.url });
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (url.pathname.endsWith("/media")) {
+      res.end(JSON.stringify({ data: [{ id: "media-1", username: "signalig", timestamp: new Date().toISOString() }] }));
+      return;
+    }
+    if (url.pathname.endsWith("/comments")) {
+      res.end(JSON.stringify({
+        data: [{
+          id: "ig-comment-live-1",
+          text: "How much does the starter plan cost?",
+          timestamp: new Date().toISOString(),
+          username: "buyer",
+          from: { id: "commenter-9", username: "buyer" }
+        }]
+      }));
+      return;
+    }
+    if (url.pathname.endsWith("/insights")) {
+      res.end(JSON.stringify({
+        data: [
+          { name: "reach", values: [{ value: 1200 }] },
+          { name: "profile_views", total_value: { value: 88 } },
+          { name: "page_follows", values: [{ value: 42 }] },
+          { name: "page_post_engagements", values: [{ value: 17 }] }
+        ]
+      }));
+      return;
+    }
+    if (url.pathname.endsWith("/feed")) {
+      res.end(JSON.stringify({ data: [{ id: `${PAGE_ID}_1`, created_time: new Date().toISOString() }] }));
+      return;
+    }
+    res.end(JSON.stringify({ id: IG_USER_ID, followers_count: 321, username: "signalig" }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  return {
+    calls,
+    base: `http://127.0.0.1:${server.address().port}`,
+    close: () => new Promise(done => server.close(done))
+  };
+}
+
+async function startApp({ dataDir, graphBase }) {
+  const port = await availablePort();
+  const guardPath = path.join(dataDir, `guard-${port}.mjs`);
+  await writeFile(guardPath, `
+const originalFetch = globalThis.fetch;
+const loopback = new Set(["127.0.0.1", "localhost", "[::1]"]);
+globalThis.fetch = async (input, init = {}) => {
+  const raw = typeof input === "string" || input instanceof URL ? String(input) : String(input?.url || "");
+  const target = new URL(raw);
+  if (target.hostname === "bsky.social" && target.pathname === "/xrpc/app.bsky.notification.listNotifications") {
+    return new Response(JSON.stringify({
+      notifications: [
+        { uri: "at://${BLUESKY_DID}/app.bsky.feed.post/reply1", cid: "cid-reply", reason: "reply", indexedAt: new Date().toISOString(), author: { did: "did:plc:fan1", handle: "fan.bsky.social", displayName: "Fan" }, record: { text: "Where is the checkout link?" } },
+        { uri: "at://${BLUESKY_DID}/app.bsky.feed.post/like1", cid: "cid-like", reason: "like", indexedAt: new Date().toISOString(), author: { did: "did:plc:fan2", handle: "liker.bsky.social" }, record: { text: "" } },
+        { uri: "at://${BLUESKY_DID}/app.bsky.feed.post/mention1", cid: "cid-mention", reason: "mention", indexedAt: new Date().toISOString(), author: { did: "did:plc:fan3", handle: "mention.bsky.social", displayName: "Mention" }, record: { text: "Loved the launch" } }
+      ]
+    }), { status: 200, headers: { "Content-Type": "application/json" } });
+  }
+  if (target.hostname === "bsky.social" && target.pathname === "/xrpc/app.bsky.actor.getProfile") {
+    return new Response(JSON.stringify({ did: "${BLUESKY_DID}", handle: "signals.bsky.social", followersCount: 77, postsCount: 12 }), { status: 200, headers: { "Content-Type": "application/json" } });
+  }
+  if (target.hostname === "mastodon.social" && target.pathname === "/api/v1/notifications") {
+    return new Response(JSON.stringify([
+      { id: "mn-1", type: "mention", created_at: new Date().toISOString(), account: { id: "55", acct: "fan", display_name: "Fan" }, status: { id: "st-1", content: "<p>Need the <strong>price</strong>?</p>", in_reply_to_id: null } },
+      { id: "mn-2", type: "favourite", created_at: new Date().toISOString(), account: { id: "56", acct: "liker" }, status: { id: "st-2", content: "<p>ignored</p>" } }
+    ]), { status: 200, headers: { "Content-Type": "application/json" } });
+  }
+  if (target.hostname === "open.tiktokapis.com" && target.pathname === "/v2/user/info/") {
+    return new Response(JSON.stringify({ data: { user: { open_id: "tiktok-open-id-signals", display_name: "Signal TikTok" } } }), { status: 200, headers: { "Content-Type": "application/json" } });
+  }
+  if (target.hostname === "open.tiktokapis.com" && target.pathname.includes("/v2/post/publish/")) {
+    return new Response(JSON.stringify({ data: { publish_id: "tiktok-publish-signals" } }), { status: 200, headers: { "Content-Type": "application/json" } });
+  }
+  if (target.hostname === "mastodon.social" && target.pathname === "/api/v1/accounts/verify_credentials") {
+    return new Response(JSON.stringify({ id: "${MASTODON_ID}", username: "signals", acct: "signals", followers_count: 19, statuses_count: 8 }), { status: 200, headers: { "Content-Type": "application/json" } });
+  }
+  if (["http:", "https:"].includes(target.protocol) && !loopback.has(target.hostname)) {
+    throw new Error("External HTTP request blocked: " + target.href);
+  }
+  return originalFetch(input, init);
+};
+`);
+  const output = { text: "" };
+  const child = spawn(process.execPath, [
+    `--import=${pathToFileURL(fileURLToPath(new URL("./test-support/intercepted-dns.mjs", import.meta.url))).href}`,
+    `--import=${pathToFileURL(guardPath).href}`,
+    "server.mjs"
+  ], {
+    cwd: fileURLToPath(new URL(".", import.meta.url)),
+    env: hermeticEnv({
+      PORT: String(port),
+      HOST: "127.0.0.1",
+      AUTH_PROVIDER: "alpha-local",
+      SUPABASE_ENABLED: "false",
+      SENTRY_DSN: "",
+      PUBLIC_APP_URL: "http://127.0.0.1:9",
+      AUTH_SESSION_SECRET: SESSION_SECRET,
+      OAUTH_TOKEN_ENCRYPTION_KEY: ENCRYPTION_KEY,
+      SOCIAL_CUES_DATA_DIR: dataDir,
+      WEBHOOK_VERIFY_TOKEN: "cross-platform-verify",
+      WEBHOOK_SIGNING_SECRET: SIGNING_SECRET,
+      META_APP_ID: "cross-platform-meta-app",
+      META_APP_SECRET: SIGNING_SECRET,
+      INSTAGRAM_APP_ID: "cross-platform-ig-app",
+      INSTAGRAM_APP_SECRET: SIGNING_SECRET,
+      META_GRAPH_API_BASE_URL: graphBase,
+      INSTAGRAM_GRAPH_API_BASE_URL: graphBase,
+      TIKTOK_CLIENT_KEY: "cross-platform-tiktok-key",
+      TIKTOK_CLIENT_SECRET: "cross-platform-tiktok-secret"
+    }),
+    stdio: ["ignore", "pipe", "pipe", "ipc"]
+  });
+  child.stdout.on("data", chunk => { output.text += chunk; });
+  child.stderr.on("data", chunk => { output.text += chunk; });
+  const base = `http://127.0.0.1:${port}`;
+  await waitForServer(base, child, () => output.text);
+  return { base, child, output };
+}
+
+async function signup(base, email) {
+  const response = await fetch(`${base}/api/auth/signup`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name: "Signal Owner",
+      email,
+      password: "cross-platform-signals-password-1",
+      workspaceName: "Signal Workspace"
+    })
+  });
+  const body = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(body));
+  return body;
+}
+
+function injectAccounts(document, session, extras = {}) {
+  const workspaceId = session.workspace.id;
+  const ownerUserId = session.user.id;
+  const dpop = extras.dpop || generateBlueskyDpopKeyPair();
+  const accounts = [
+    {
+      id: `acct-instagram-${IG_USER_ID}`,
+      platform: "instagram",
+      oauthProvider: "instagram",
+      providerAccountId: IG_USER_ID,
+      name: "Signal Instagram",
+      handle: "@signalig",
+      status: "connected",
+      connectedAt: new Date().toISOString(),
+      credential: encryptCredential(ACCESS_TOKEN),
+      scopes: ["instagram_business_manage_comments", "instagram_business_manage_insights", "instagram_business_basic"],
+      ownerUserId,
+      workspaceId
+    },
+    {
+      id: `acct-facebook-${PAGE_ID}`,
+      platform: "facebook",
+      oauthProvider: "meta",
+      providerAccountId: PAGE_ID,
+      name: "Signal Page",
+      status: "connected",
+      connectedAt: new Date().toISOString(),
+      credential: encryptCredential(ACCESS_TOKEN),
+      scopes: ["pages_read_user_content", "pages_read_engagement", "pages_show_list"],
+      ownerUserId,
+      workspaceId
+    },
+    {
+      id: "acct-bluesky-signals",
+      platform: "bluesky",
+      oauthProvider: "bluesky",
+      providerAccountId: BLUESKY_DID,
+      pdsUrl: "https://bsky.social",
+      name: "Signal Bluesky",
+      handle: "@signals.bsky.social",
+      status: "connected",
+      connectedAt: new Date().toISOString(),
+      credential: encryptCredential(ACCESS_TOKEN),
+      dpopPrivateJwk: encryptCredential(JSON.stringify(dpop.privateJwk)),
+      ownerUserId,
+      workspaceId
+    },
+    {
+      id: "acct-mastodon-signals",
+      platform: "mastodon",
+      oauthProvider: "mastodon",
+      providerAccountId: MASTODON_ID,
+      instanceOrigin: "https://mastodon.social",
+      name: "Signal Mastodon",
+      handle: "@signals",
+      status: "connected",
+      connectedAt: new Date().toISOString(),
+      credential: encryptCredential(ACCESS_TOKEN),
+      ownerUserId,
+      workspaceId
+    },
+    {
+      id: "acct-tiktok-signals",
+      platform: "tiktok",
+      oauthProvider: "tiktok",
+      providerAccountId: "tiktok-open-id-signals",
+      name: "Signal TikTok",
+      status: "connected",
+      connectedAt: new Date().toISOString(),
+      credential: encryptCredential(ACCESS_TOKEN),
+      refreshCredential: encryptCredential("synthetic-tiktok-refresh-token"),
+      tokenExpiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+      scopes: ["user.info.basic", "video.publish", "video.upload"],
+      ownerUserId,
+      workspaceId
+    }
+  ];
+  const workspaceEntry = document.workspaces?.[workspaceId];
+  if (workspaceEntry?.content) workspaceEntry.content.connectedAccounts = accounts;
+  else document.connectedAccounts = accounts;
+  document.shared = document.shared || {};
+  document.shared.blueskyDpopKeys = {
+    ...(document.shared.blueskyDpopKeys || {}),
+    [`${workspaceId}:${BLUESKY_DID}`]: encryptCredential(JSON.stringify(dpop.privateJwk))
+  };
+  if (workspaceEntry?.content) {
+    workspaceEntry.content.providerLiveMetrics = extras.providerLiveMetrics || workspaceEntry.content.providerLiveMetrics;
+    workspaceEntry.content.commerceDigest = extras.commerceDigest || workspaceEntry.content.commerceDigest;
+    workspaceEntry.content.responseEvents = extras.responseEvents || workspaceEntry.content.responseEvents;
+  }
+  return document;
+}
+
+async function readWorkspace(dataDir, workspaceId) {
+  const document = JSON.parse(await readFile(path.join(dataDir, "model.json"), "utf8"));
+  return document.workspaces?.[workspaceId]?.content || document;
+}
+
+test("Bluesky and Mastodon notification mapping keeps reply/mention voice and strips HTML", () => {
+  const bluesky = mapBlueskyNotifications({
+    notifications: [
+      { uri: "at://did:plc:owner/app.bsky.feed.post/1", reason: "reply", author: { did: "did:plc:fan", handle: "fan" }, record: { text: "Need a demo?" }, indexedAt: "2026-12-20T00:00:00.000Z" },
+      { uri: "at://did:plc:owner/app.bsky.feed.post/2", reason: "like", author: { did: "did:plc:fan" }, record: { text: "" } },
+      { uri: "at://did:plc:owner/app.bsky.feed.post/3", reason: "quote", author: { did: "did:plc:fan" }, record: { text: "Quoted this" } },
+      { uri: "at://did:plc:owner/app.bsky.feed.post/4", reason: "mention", author: { did: "did:plc:fan4", handle: "mention.bsky.social" }, record: { text: "Hello there" } },
+      { uri: "at://did:plc:owner/app.bsky.feed.post/5", reason: "reply", author: { did: "did:plc:owner" }, record: { text: "self" } }
+    ]
+  }, { ownerDid: "did:plc:owner" });
+  assert.deepEqual(bluesky.events.map(item => item.eventType).sort(), ["mention", "quote", "reply"]);
+  assert.equal(bluesky.engagement.likes, 1);
+  assert.equal(bluesky.events.some(item => item.body === "self"), false);
+
+  const mastodon = mapMastodonNotifications([
+    { id: "1", type: "mention", account: { id: "9", acct: "fan" }, status: { id: "s1", content: "<p>Hello <em>there</em></p>" } },
+    { id: "2", type: "reblog", account: { id: "8", acct: "booster" }, status: { id: "s2", content: "<p>boost</p>" } }
+  ]);
+  assert.equal(mastodon.length, 1);
+  assert.equal(mastodon[0].body, "Hello there");
+  assert.equal(stripHtml("<p>Price?</p>"), "Price?");
+});
+
+test("commerce digest scrubs PII, uses a 7-day window, and builds top-product cues", () => {
+  const now = Date.parse("2026-12-27T12:00:00.000Z");
+  const digest = buildCommerceDigest({
+    woocommerce: {
+      orders: [
+        {
+          total: "40.00",
+          currency: "USD",
+          dateCreated: "2026-12-26T12:00:00.000Z",
+          billing: { first_name: "Ada", email: "ada@example.com", address_1: "1 Main St" },
+          lineItems: [{ productId: 11, name: "Starter Kit buyer@example.com", quantity: 2, total: "40.00" }]
+        },
+        {
+          total: "10.00",
+          currency: "USD",
+          dateCreated: "2026-12-10T12:00:00.000Z",
+          lineItems: [{ productId: 12, name: "Old Product", quantity: 1, total: "10.00" }]
+        }
+      ]
+    },
+    etsy: {
+      receipts: [{
+        grandtotal: { amount: 2500, divisor: 100, currency_code: "USD" },
+        created_timestamp: Math.floor(Date.parse("2026-12-25T12:00:00.000Z") / 1000),
+        name: "Pat Buyer",
+        buyer_email: "pat@example.com",
+        transactions: [{ title: "Linen Tote", quantity: 1, price: { amount: 2500, divisor: 100 } }]
+      }]
+    },
+    patreon: {
+      campaigns: [{ patron_count: 14, creator_name: "Hidden Creator" }],
+      members: [
+        { patron_status: "active_patron", pledge_relationship_start: "2026-12-24T00:00:00.000Z", full_name: "Pat Member" },
+        { patron_status: "former_patron", last_charge_date: "2026-12-23T00:00:00.000Z", full_name: "Former Member" }
+      ]
+    },
+    shopify: { products: [{ title: "Catalog Hoodie" }] }
+  }, { now });
+
+  const encoded = JSON.stringify(digest);
+  assert.equal(digest.windowDays, 7);
+  assert.equal(encoded.includes("ada@example.com"), false);
+  assert.equal(encoded.includes("Ada"), false);
+  assert.equal(encoded.includes("1 Main St"), false);
+  assert.equal(encoded.includes("pat@example.com"), false);
+  assert.equal(encoded.includes("Pat Member"), false);
+  assert.equal(encoded.includes("Former Member"), false);
+  assert.equal(digest.stores.find(store => store.platform === "woocommerce").orders7d, 1);
+  assert.equal(digest.stores.find(store => store.platform === "shopify").catalogOnly, true);
+  assert.equal(digest.topProducts[0].name.includes("[email]") || digest.topProducts.some(item => item.name === "Starter Kit [email]"), true);
+  assert.ok(encoded.length < 1200 * 4);
+  const moves = commerceCueMoves(digest, { audienceQuestions: ["How much does the starter plan cost?"] });
+  assert.equal(moves[0].actionType, "compose_post");
+  assert.equal(moves[1].actionType, "setup_comment_to_dm");
+  const scored = computeSignalScore({
+    accounts: [{ platform: "instagram", status: "connected" }],
+    metrics: [],
+    events: [{ provider: "instagram", status: "unread", body: "How much does the starter plan cost?", observedAt: "2026-12-26T00:00:00.000Z" }],
+    commerceDigest: digest,
+    now
+  });
+  assert.equal(Object.keys(scored.pillars).join(","), "platforms,metrics,responses,responsiveness");
+  assert.equal(scored.pillars.platforms.max + scored.pillars.metrics.max + scored.pillars.responses.max + scored.pillars.responsiveness.max, 100);
+  const hash = computeEvidenceHash({ profile: {}, liveMetrics: [], digest: scored.digest, commerceDigest: digest });
+  const hashWithout = computeEvidenceHash({ profile: {}, liveMetrics: [], digest: scored.digest });
+  assert.notEqual(hash, hashWithout);
+  const openaiInput = cueEngineOpenaiInput({ commerceDigest: digest, digest: scored.digest, signal: scored });
+  assert.equal(JSON.stringify(openaiInput).includes("ada@example.com"), false);
+  assert.equal(publicCommerceDigest(digest).topProducts.length > 0, true);
+});
+
+test("live metrics merge by label+source and TikTok privacy requires an allowed explicit choice", () => {
+  const observedAt = "2026-12-27T00:00:00.000Z";
+  const merged = mergeProviderLiveMetrics(
+    [{ label: "Instagram reach", value: "10", kind: "live", source: "Instagram insights reach", observedAt: "2026-12-26T00:00:00.000Z" }],
+    [{ label: "Instagram reach", value: "12", kind: "live", source: "Instagram insights reach", observedAt }]
+  );
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].value, "12");
+  assert.equal(merged[0].kind, "live");
+  assert.equal(merged[0].observedAt, observedAt);
+  assert.equal(tiktokPrivacyChoice("", { required: true }).status, 409);
+  assert.equal(tiktokPrivacyChoice("FRIENDS", { required: true }).ok, false);
+  assert.equal(tiktokPrivacyChoice("SELF_ONLY", { required: true }).privacyLevel, "SELF_ONLY");
+  const skipped = mapMetaCommentToResponseEvent({
+    platform: "instagram",
+    commentId: "c-owner",
+    text: "mine",
+    fromId: IG_USER_ID,
+    targetAccountId: IG_USER_ID
+  });
+  assert.equal(skipped, null);
+  const local = mergeLocalResponseEvents([], [
+    { provider: "instagram", providerEventId: "c1", body: "hello" },
+    { provider: "instagram", providerEventId: "c1", body: "hello again" }
+  ]);
+  assert.equal(local.events.length, 1);
+});
+
+test("local mode persists webhook comments, skips owners and duplicates, and blocks model injection", async () => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "cross-platform-signals-"));
+  const graph = await startGraphMock();
+  let app = await startApp({ dataDir, graphBase: graph.base });
+  try {
+    const session = await signup(app.base, `barton.cory.m+signals-${Date.now()}@gmail.com`);
+    const headers = { Authorization: `Bearer ${session.session.token}`, "Content-Type": "application/json" };
+    await stopChild(app.child);
+    const modelPath = path.join(dataDir, "model.json");
+    const document = JSON.parse(await readFile(modelPath, "utf8"));
+    await writeFile(modelPath, `${JSON.stringify(injectAccounts(document, session))}\n`);
+    app = await startApp({ dataDir, graphBase: graph.base });
+
+    const payload = {
+      object: "instagram",
+      entry: [{
+        id: IG_USER_ID,
+        changes: [{
+          field: "comments",
+          value: {
+            id: "ig-webhook-1",
+            text: "Can I get the guide?",
+            from: { id: "commenter-1", username: "lee" },
+            created_time: new Date().toISOString()
+          }
+        }]
+      }]
+    };
+    const raw = JSON.stringify(payload);
+    const webhook = await fetch(`${app.base}/api/meta/webhook`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Hub-Signature-256": signBody(raw) },
+      body: raw
+    });
+    const webhookBody = await webhook.json();
+    assert.equal(webhook.status, 200, JSON.stringify(webhookBody) + app.output.text);
+    const afterFirst = await readWorkspace(dataDir, session.workspace.id);
+    assert.equal((afterFirst.responseEvents || []).some(event => event.providerEventId === "ig-webhook-1" || event.provider_event_id === "ig-webhook-1"), true);
+
+    const replay = await fetch(`${app.base}/api/meta/webhook`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Hub-Signature-256": signBody(raw) },
+      body: raw
+    });
+    assert.equal(replay.status, 200);
+    const afterReplay = await readWorkspace(dataDir, session.workspace.id);
+    assert.equal((afterReplay.responseEvents || []).filter(event => (event.providerEventId || event.provider_event_id) === "ig-webhook-1").length, 1);
+
+    const ownerPayload = {
+      object: "instagram",
+      entry: [{
+        id: IG_USER_ID,
+        changes: [{
+          field: "comments",
+          value: {
+            id: "ig-owner-comment",
+            text: "Owner note",
+            from: { id: IG_USER_ID, username: "signalig" },
+            created_time: new Date().toISOString()
+          }
+        }]
+      }]
+    };
+    const ownerRaw = JSON.stringify(ownerPayload);
+    const ownerWebhook = await fetch(`${app.base}/api/meta/webhook`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Hub-Signature-256": signBody(ownerRaw) },
+      body: ownerRaw
+    });
+    assert.equal(ownerWebhook.status, 200);
+    const afterOwner = await readWorkspace(dataDir, session.workspace.id);
+    assert.equal((afterOwner.responseEvents || []).some(event => (event.providerEventId || event.provider_event_id) === "ig-owner-comment"), false);
+
+    const igComments = await fetch(`${app.base}/api/meta/instagram/comments`, { headers });
+    const igBody = await igComments.json();
+    assert.equal(igComments.status, 200, JSON.stringify(igBody) + app.output.text);
+    const bluesky = await fetch(`${app.base}/api/bluesky/notifications`, { headers });
+    const blueskyBody = await bluesky.json();
+    assert.equal(bluesky.status, 200, JSON.stringify(blueskyBody) + app.output.text);
+    const mastodon = await fetch(`${app.base}/api/mastodon/notifications`, { headers });
+    const mastodonBody = await mastodon.json();
+    assert.equal(mastodon.status, 200, JSON.stringify(mastodonBody) + app.output.text);
+    assert.equal(JSON.stringify(mastodonBody).includes("<p>"), false);
+
+    const replyDry = await fetch(`${app.base}/api/bluesky/reply`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ text: "Thanks", parent: { uri: "at://did:plc:fan1/app.bsky.feed.post/reply1", cid: "cid-reply" } })
+    });
+    const replyDryBody = await replyDry.json();
+    assert.equal(replyDry.status, 200, JSON.stringify(replyDryBody));
+    assert.equal(replyDryBody.dryRun, true);
+
+    const insights = await fetch(`${app.base}/api/meta/insights/instagram`, { headers });
+    assert.equal(insights.status, 200, await insights.text() + app.output.text);
+
+    const score = await fetch(`${app.base}/api/intelligence/signal-score`, { headers });
+    const scoreBody = await score.json();
+    assert.equal(score.status, 200, JSON.stringify(scoreBody) + app.output.text);
+    assert.equal(typeof scoreBody.commerceDigest === "object" || scoreBody.commerceDigest === null, true);
+    const breakdown = scoreBody.digest?.providerBreakdown || {};
+    assert.equal(Boolean(breakdown.instagram || breakdown.bluesky || breakdown.mastodon), true, JSON.stringify(scoreBody));
+
+    const stored = await readWorkspace(dataDir, session.workspace.id);
+    assert.equal((stored.providerLiveMetrics || []).every(metric => metric.kind === "live" && metric.observedAt), true);
+    assert.equal((stored.responseEvents || []).length > 0, true);
+
+    const loaded = await fetch(`${app.base}/api/model`, { headers });
+    const loadedBody = await loaded.json();
+    const forged = await fetch(`${app.base}/api/model`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        operationId: crypto.randomUUID(),
+        expectedRevision: loadedBody.persistence?.revision,
+        kind: "model-save",
+        request: {
+          ...loadedBody,
+          providerLiveMetrics: [{ label: "Forged", value: "999", kind: "live", source: "browser", observedAt: new Date().toISOString() }],
+          commerceDigest: { windowDays: 7, stores: [{ platform: "forged" }], topProducts: [], memberships: {}, observedAt: new Date().toISOString() },
+          responseEvents: [{ provider: "instagram", providerEventId: "forged", body: "nope" }]
+        }
+      })
+    });
+    assert.equal(forged.status, 200, await forged.text() + app.output.text);
+    const afterForge = await readWorkspace(dataDir, session.workspace.id);
+    assert.equal((afterForge.providerLiveMetrics || []).some(metric => metric.label === "Forged"), false);
+    assert.notEqual(afterForge.commerceDigest?.stores?.[0]?.platform, "forged");
+    assert.equal((afterForge.responseEvents || []).some(event => event.providerEventId === "forged"), false);
+
+    const missingPrivacy = await fetch(`${app.base}/api/tiktok/publish`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        live: true,
+        mode: "direct",
+        caption: "Needs privacy",
+        videoUrl: "https://media.example.test/synthetic.mp4"
+      })
+    });
+    const missingBody = await missingPrivacy.json();
+    assert.equal(missingPrivacy.status, 409, JSON.stringify(missingBody));
+    assert.match(missingBody.error, /Choose a TikTok privacy level/);
+
+    const invalidPrivacy = await fetch(`${app.base}/api/tiktok/publish`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        live: false,
+        mode: "direct",
+        caption: "Bad privacy",
+        videoUrl: "https://media.example.test/synthetic.mp4",
+        privacyLevel: "FRIENDS"
+      })
+    });
+    assert.equal(invalidPrivacy.status, 409);
+
+    const allowedPrivacy = await fetch(`${app.base}/api/tiktok/publish`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        live: false,
+        mode: "direct",
+        caption: "Allowed privacy",
+        videoUrl: "https://media.example.test/synthetic.mp4",
+        privacyLevel: "PUBLIC_TO_EVERYONE"
+      })
+    });
+    const allowedBody = await allowedPrivacy.json();
+    assert.equal(allowedPrivacy.status, 200, JSON.stringify(allowedBody));
+    assert.equal(allowedBody.wouldSubmit.privacyLevel, "PUBLIC_TO_EVERYONE");
+  } finally {
+    await stopChild(app.child);
+    await graph.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});

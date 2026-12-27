@@ -1376,11 +1376,19 @@
           </div>
         </div>
         <div style="height:14px"></div>
-        <div class="panel" id="dashboardAudienceDigestPanel">
-          <h2>What your audience is asking</h2>
-          <p>Questions, repeated themes, and replies from the last 7 days.</p>
-          <div style="height:12px"></div>
-          <div class="audience-digest" id="dashboardAudienceDigest"><div class="empty">Audience questions appear here after connected accounts send real comments, mentions, or messages.</div></div>
+        <div class="grid-2" id="dashboardAudienceCommerceRow">
+          <div class="panel" id="dashboardAudienceDigestPanel">
+            <h2>What your audience is asking</h2>
+            <p>Questions, repeated themes, and replies from the last 7 days.</p>
+            <div style="height:12px"></div>
+            <div class="audience-digest" id="dashboardAudienceDigest"><div class="empty">Audience questions appear here after connected accounts send real comments, mentions, or messages.</div></div>
+          </div>
+          <div class="panel" id="dashboardCommerceDigestPanel">
+            <h2>What sold this week</h2>
+            <p>Seven-day store totals, top products, and membership counts. Buyer names and order ids stay off this card.</p>
+            <div style="height:12px"></div>
+            <div class="audience-digest" id="dashboardCommerceDigest"><div class="empty">Connect WooCommerce, Etsy, Patreon, or Shopify to see what sold this week.</div></div>
+          </div>
         </div>
         <div style="height:14px"></div>
 
@@ -1735,6 +1743,7 @@
                 <option value="">Choose privacy level…</option>
                 <option value="PUBLIC_TO_EVERYONE">Public to everyone</option>
                 <option value="MUTUAL_FOLLOW_FRIENDS">Mutual follow friends</option>
+                <option value="FOLLOWER_OF_CREATOR">Followers of creator</option>
                 <option value="SELF_ONLY">Only me</option>
               </select>
             </label>
@@ -9413,12 +9422,13 @@
       }
       metaState = { ...metaState, loading: true, error: "" };
       renderMetaSurfaces();
+      refreshTikTokPrivacySelectors().catch(() => {});
       try {
         const healthResponse = await authedFetch("/api/meta/health", { method: "POST" });
         const assets = healthResponse.ok
           ? await healthResponse.json()
           : await authedFetch("/api/meta/assets").then(response => response.json());
-        const [diagnosticResponse, metaOAuthResponse, instagramAssetsResponse, threadsResponse, xResponse, blueskyResponse, mastodonResponse, tiktokResponse, youtubeResponse, pinterestResponse, canvaResponse, shopifyResponse, etsyResponse, woocommerceResponse, linkedinResponse, linkedinPostsResponse, linkedinCommentsResponse, linkedinAnalyticsResponse, linkedinWebhookResponse, patreonResponse, patreonIdentityResponse, patreonCampaignsResponse, patreonMembersResponse, patreonPostsResponse, patreonWebhookResponse, twitchResponse, discordResponse, discordBotResponse, discordCommandsStatusResponse, discordCommandsResponse, discordPreflightResponse, manychatResponse, elevenlabsResponse, heygenResponse, heygenJobsResponse, heygenVersionsResponse, opusclipResponse, redditResponse, googleSuiteResponse, googleBusinessResponse, providerTruthResponse, acceptanceLedgerResponse, providerAssetMapResponse, providerAccountsResponse, connectionLogResponse, oauthDebugLogResponse, ownershipQueueResponse, providerStateResponse, publishQueueResponse, analyticsSnapshotsResponse, automationResponse, integrationsResponse, securityResponse, capabilityDepthResponse, setupFieldsResponse, testPanelResponse, metaCommentsResponse, metaMessagesResponse, youtubeCommentsResponse, threadsReactionsResponse, threadsInsightsResponse, xEngagementResponse, xEngagementLiveResponse, discordCommunityResponse, discordMessagesResponse, renderJobsResponse, adsFundingResponse] = await Promise.all([
+        const [diagnosticResponse, metaOAuthResponse, instagramAssetsResponse, threadsResponse, xResponse, blueskyResponse, mastodonResponse, tiktokResponse, youtubeResponse, pinterestResponse, canvaResponse, shopifyResponse, etsyResponse, woocommerceResponse, linkedinResponse, linkedinPostsResponse, linkedinCommentsResponse, linkedinAnalyticsResponse, linkedinWebhookResponse, patreonResponse, patreonIdentityResponse, patreonCampaignsResponse, patreonMembersResponse, patreonPostsResponse, patreonWebhookResponse, twitchResponse, discordResponse, discordBotResponse, discordCommandsStatusResponse, discordCommandsResponse, discordPreflightResponse, manychatResponse, elevenlabsResponse, heygenResponse, heygenJobsResponse, heygenVersionsResponse, opusclipResponse, redditResponse, googleSuiteResponse, googleBusinessResponse, providerTruthResponse, acceptanceLedgerResponse, providerAssetMapResponse, providerAccountsResponse, connectionLogResponse, oauthDebugLogResponse, ownershipQueueResponse, providerStateResponse, publishQueueResponse, analyticsSnapshotsResponse, automationResponse, integrationsResponse, securityResponse, capabilityDepthResponse, setupFieldsResponse, testPanelResponse, metaCommentsResponse, instagramCommentsResponse, facebookCommentsResponse, metaMessagesResponse, youtubeCommentsResponse, blueskyNotificationsResponse, mastodonNotificationsResponse, threadsReactionsResponse, threadsInsightsResponse, xEngagementResponse, xEngagementLiveResponse, discordCommunityResponse, discordMessagesResponse, renderJobsResponse, adsFundingResponse] = await Promise.all([
           authedFetch("/api/meta/diagnostic-agent"),
           authedFetch("/api/oauth/meta/status"),
           authedFetch("/api/meta/instagram/accounts"),
@@ -9476,8 +9486,12 @@
           authedFetch("/api/provider/setup-fields"),
           authedFetch("/api/test-panel"),
           authedFetch("/api/meta/comments"),
+          authedFetch("/api/meta/instagram/comments"),
+          authedFetch("/api/meta/facebook/comments"),
           authedFetch("/api/meta/messages"),
           authedFetch("/api/youtube/comments"),
+          authedFetch("/api/bluesky/notifications"),
+          authedFetch("/api/mastodon/notifications"),
           authedFetch("/api/threads/reactions"),
           authedFetch("/api/threads/insights"),
           authedFetch("/api/x/engagement/readiness"),
@@ -10307,7 +10321,7 @@
           <span class="pill ${redditHandoff ? "approved" : statusClass(v.status)}">${escapeHtml(displayStatus)}</span>
         </div>
         <textarea data-copy="${id}">${escapeHtml(v.copy)}</textarea>
-        ${v.platform === "tiktok" ? `<label class="field-label">TikTok privacy level<select data-tiktok-privacy="${id}" required><option value="">Choose privacy level…</option><option value="PUBLIC_TO_EVERYONE" ${v.privacyLevel === "PUBLIC_TO_EVERYONE" ? "selected" : ""}>Public to everyone</option><option value="MUTUAL_FOLLOW_FRIENDS" ${v.privacyLevel === "MUTUAL_FOLLOW_FRIENDS" ? "selected" : ""}>Mutual follow friends</option><option value="SELF_ONLY" ${v.privacyLevel === "SELF_ONLY" ? "selected" : ""}>Only me</option></select></label>` : ""}
+        ${v.platform === "tiktok" ? `<label class="field-label">TikTok privacy level<select data-tiktok-privacy="${id}" required>${tiktokPrivacyOptionHtml(v.privacyLevel)}</select></label>` : ""}
         ${destinationHtml}
         ${redditHandoff ? `<div class="notice"><strong>Reddit-hosted workflow.</strong> Social Cues keeps the copy approval here, while live comments, replies, and moderator actions stay inside the installed Reddit app.</div>` : ""}
         ${mediaHtml}
@@ -10642,7 +10656,7 @@
           <span class="pill ${escapeHtml(statusClass(variant.status))}">${escapeHtml(displayStatus)}</span>
         </div>
         <textarea data-quick-copy="${escapeHtml(variant.id)}">${escapeHtml(variant.copy || "")}</textarea>
-        ${variant.platform === "tiktok" ? `<label class="field-label">TikTok privacy level<select data-tiktok-privacy="${escapeHtml(variant.id)}" required><option value="">Choose privacy level…</option><option value="PUBLIC_TO_EVERYONE" ${variant.privacyLevel === "PUBLIC_TO_EVERYONE" ? "selected" : ""}>Public to everyone</option><option value="MUTUAL_FOLLOW_FRIENDS" ${variant.privacyLevel === "MUTUAL_FOLLOW_FRIENDS" ? "selected" : ""}>Mutual follow friends</option><option value="SELF_ONLY" ${variant.privacyLevel === "SELF_ONLY" ? "selected" : ""}>Only me</option></select></label>` : ""}
+        ${variant.platform === "tiktok" ? `<label class="field-label">TikTok privacy level<select data-tiktok-privacy="${escapeHtml(variant.id)}" required>${tiktokPrivacyOptionHtml(variant.privacyLevel)}</select></label>` : ""}
         ${mediaPreview}
         ${variant.destinationUrl ? `<div class="notice"><strong>Primary link</strong><br><a href="${escapeHtml(variant.destinationUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(variant.destinationUrl)}</a></div>` : ""}
         ${redditHandoff ? `<div class="notice"><strong>Reddit-hosted workflow.</strong> Live comments, replies, and moderation stay inside the installed Reddit app.</div>` : ""}
@@ -11265,6 +11279,86 @@
       return payload?.digest || payload?.brief?.digest || customerSurfaceState.audienceBrief?.digest || model.audienceIntelligence?.digest || {};
     }
 
+    const TIKTOK_PRIVACY_LABELS = {
+      PUBLIC_TO_EVERYONE: "Public to everyone",
+      MUTUAL_FOLLOW_FRIENDS: "Mutual follow friends",
+      FOLLOWER_OF_CREATOR: "Followers of creator",
+      SELF_ONLY: "Only me"
+    };
+    let tiktokPrivacyLevelOptions = ["PUBLIC_TO_EVERYONE", "MUTUAL_FOLLOW_FRIENDS", "FOLLOWER_OF_CREATOR", "SELF_ONLY"];
+
+    function tiktokPrivacyOptionHtml(selected = "") {
+      const options = ['<option value="">Choose privacy level…</option>'];
+      for (const value of tiktokPrivacyLevelOptions) {
+        const label = TIKTOK_PRIVACY_LABELS[value] || value;
+        options.push(`<option value="${escapeHtml(value)}" ${selected === value ? "selected" : ""}>${escapeHtml(label)}</option>`);
+      }
+      return options.join("");
+    }
+
+    async function refreshTikTokPrivacySelectors() {
+      const select = $("#quickPostTikTokPrivacySelect");
+      try {
+        const response = await authedFetch("/api/tiktok/creator-info");
+        const payload = await response.json().catch(() => ({}));
+        const options = payload?.creator?.privacy_level_options || payload?.privacy_level_options || [];
+        if (Array.isArray(options) && options.length) {
+          tiktokPrivacyLevelOptions = options.filter(value => TIKTOK_PRIVACY_LABELS[value]);
+        }
+      } catch {
+        // Keep the last known TikTok privacy options if creator info is unavailable.
+      }
+      if (select) {
+        const current = select.value;
+        select.innerHTML = tiktokPrivacyOptionHtml("");
+        select.value = tiktokPrivacyLevelOptions.includes(current) ? current : "";
+      }
+      document.querySelectorAll("[data-tiktok-privacy]").forEach(node => {
+        const current = node.value;
+        node.innerHTML = tiktokPrivacyOptionHtml(current);
+        if (![...node.options].some(option => option.value === current)) node.value = "";
+      });
+    }
+
+    function renderCommerceDigest(target, digest = {}) {
+      if (!target) return;
+      const stores = Array.isArray(digest?.stores) ? digest.stores : [];
+      const products = Array.isArray(digest?.topProducts) ? digest.topProducts : [];
+      const memberships = digest?.memberships || {};
+      if (!stores.length && !products.length) {
+        target.innerHTML = `<div class="empty">Connect WooCommerce, Etsy, Patreon, or Shopify to see what sold this week.</div>`;
+        return;
+      }
+      target.innerHTML = `
+        <div class="tags">
+          ${stores.map(store => `<span class="tag">${escapeHtml(store.platform || "store")}${store.catalogOnly ? " · catalog only" : ""} · ${escapeHtml(store.orders7d || 0)} / 7d${store.catalogOnly ? "" : ` · ${escapeHtml(store.currency || "")} ${escapeHtml(store.revenue7d || 0)}`}</span>`).join("")}
+          ${memberships.activePatrons ? `<span class="tag">${escapeHtml(memberships.activePatrons)} active patrons</span>` : ""}
+        </div>
+        ${products.length ? products.map((product, index) => `
+          <article class="audience-digest-question">
+            <p>${escapeHtml(product.name || "Product")} · ${escapeHtml(product.units || 0)} sold · ${escapeHtml(product.revenue || 0)}</p>
+            <div class="actions">
+              <button class="primary" type="button" data-commerce-action="compose_post" data-commerce-index="${index}">Draft a post</button>
+              <button class="secondary" type="button" data-commerce-action="setup_comment_to_dm" data-commerce-index="${index}">Set up Comment-to-DM</button>
+            </div>
+          </article>
+        `).join("") : `<div class="empty">No product sales were returned for the last 7 days.</div>`}
+      `;
+      target.querySelectorAll("[data-commerce-action]").forEach(button => {
+        button.addEventListener("click", () => {
+          const product = products[Number(button.dataset.commerceIndex)] || {};
+          actOnAudienceCue({
+            actionType: button.dataset.commerceAction,
+            prefill: {
+              text: product.name ? `${product.name} was a top seller this week.` : "",
+              keyword: product.name || "",
+              platform: "instagram"
+            }
+          });
+        });
+      });
+    }
+
     function renderAudienceDigest(target, digest = {}) {
       if (!target) return;
       const questions = Array.isArray(digest.audienceQuestions) ? digest.audienceQuestions : [];
@@ -11340,6 +11434,7 @@
       const digest = audienceDigestFromPayload(payload);
       renderAudienceDigest($("#dashboardAudienceDigest"), digest);
       renderAudienceDigest($("#audienceDigest"), digest);
+      renderCommerceDigest($("#dashboardCommerceDigest"), payload?.commerceDigest || {});
     }
 
     async function loadSignalScore() {

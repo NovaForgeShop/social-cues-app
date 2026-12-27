@@ -53,6 +53,8 @@ test("dashboard is the Audience Cue Engine home and loads Signal Score on open",
   assert.match(dashboard, /id="signalScoreCard"/);
   assert.match(dashboard, /Signal Score/);
   assert.match(dashboard, /What your audience is asking/);
+  assert.match(dashboard, /What sold this week/);
+  assert.match(dashboard, /id="dashboardCommerceDigest"/);
   assert.match(dashboard, /Act on this cue/);
   assert.match(appHtml, /if \(view === "dashboard" \|\| view === "growth"\) \{ loadOpenaiUsage\(\); loadSignalScore\(\); \}/);
   assert.match(appHtml, /authedFetch\("\/api\/intelligence\/signal-score"\)/);

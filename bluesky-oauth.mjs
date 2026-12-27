@@ -387,6 +387,33 @@ export async function refreshBlueskyAccessToken({
   return payload;
 }
 
+export async function listBlueskyNotifications({
+  pdsUrl,
+  accessToken,
+  privateJwk,
+  limit = 50,
+  fetchImpl = globalThis.fetch
+} = {}) {
+  const pds = await normalizeSafeHttpsOrigin(pdsUrl);
+  const capped = Math.max(1, Math.min(Number(limit) || 50, 100));
+  const url = `${pds}/xrpc/app.bsky.notification.listNotifications?limit=${capped}`;
+  const { response } = await dpopRequestWithNonceRetry(fetchImpl, {
+    url,
+    method: "GET",
+    privateJwk,
+    accessToken,
+    headers: {
+      Accept: "application/json",
+      Authorization: `DPoP ${accessToken}`
+    }
+  });
+  const payload = await boundedJson(response, 256 * 1024, "bluesky_notifications_invalid");
+  if (!response.ok) {
+    throw oauthError("bluesky_notifications_failed", payload.message || payload.error || "Bluesky notifications could not be read.", 502);
+  }
+  return payload;
+}
+
 export async function fetchBlueskyProfile({
   pdsUrl,
   did,
@@ -427,6 +454,57 @@ function linkFacets(text) {
     });
   }
   return facets;
+}
+
+export async function createBlueskyReply({
+  pdsUrl,
+  did,
+  accessToken,
+  privateJwk,
+  text,
+  root,
+  parent,
+  fetchImpl = globalThis.fetch
+} = {}) {
+  const pds = await normalizeSafeHttpsOrigin(pdsUrl);
+  const rootRef = root && typeof root === "object" ? root : {};
+  const parentRef = parent && typeof parent === "object" ? parent : rootRef;
+  if (!rootRef.uri || !rootRef.cid || !parentRef.uri || !parentRef.cid) {
+    throw oauthError("bluesky_reply_invalid", "Bluesky replies require root and parent uri/cid values.");
+  }
+  const record = {
+    $type: "app.bsky.feed.post",
+    text: String(text || ""),
+    createdAt: new Date().toISOString(),
+    reply: {
+      root: { uri: String(rootRef.uri), cid: String(rootRef.cid) },
+      parent: { uri: String(parentRef.uri), cid: String(parentRef.cid) }
+    }
+  };
+  const facets = linkFacets(record.text);
+  if (facets.length) record.facets = facets;
+  const url = `${pds}/xrpc/com.atproto.repo.createRecord`;
+  const { response } = await dpopRequestWithNonceRetry(fetchImpl, {
+    url,
+    method: "POST",
+    privateJwk,
+    accessToken,
+    headers: {
+      Accept: "application/json",
+      Authorization: `DPoP ${accessToken}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      repo: did,
+      collection: "app.bsky.feed.post",
+      record
+    })
+  });
+  const payload = await boundedJson(response, tokenMaxBytes, "bluesky_reply_invalid");
+  if (!response.ok || !payload.uri) {
+    throw oauthError("bluesky_reply_failed", payload.message || payload.error || "Bluesky did not accept the reply.", 502);
+  }
+  return payload;
 }
 
 export async function createBlueskyPost({

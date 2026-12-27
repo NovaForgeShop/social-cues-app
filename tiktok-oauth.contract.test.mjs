@@ -566,7 +566,8 @@ globalThis.fetch = async (input, init = {}) => {
         live: true,
         mode: "direct",
         caption: "Synthetic TikTok caption",
-        videoUrl: "https://media.example.test/synthetic.mp4"
+        videoUrl: "https://media.example.test/synthetic.mp4",
+        privacyLevel: "SELF_ONLY"
       })
     });
     const publishedBody = await published.json();
