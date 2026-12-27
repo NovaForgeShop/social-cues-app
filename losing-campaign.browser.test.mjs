@@ -38,7 +38,7 @@ const signup = async (page, address, promo) => {
   await page.locator("#nameInput").fill("Synthetic P12"); await page.locator("#emailInput").fill(address);
   await page.locator("#passwordInput").fill(password); await page.locator("#promoInput").fill(promo);
   await page.locator("#createBtn").click(); await page.waitForURL(/\/app/); await page.waitForLoadState("networkidle");
-  await page.locator("#businessNameInput").fill("Synthetic P12 local pilot"); await page.locator("#websiteInput").fill("https://example.test/p12");
+  await page.locator("#businessNameInput").fill("Synthetic P12 local pilot"); await page.locator("#onboardingMoreDetails > summary").click(); await page.locator("#websiteInput").fill("https://example.test/p12");
   await page.locator("#completeOnboarding").click(); await page.waitForFunction(() => !document.body.classList.contains("onboarding-scene")); await settle(page);
 };
 try {

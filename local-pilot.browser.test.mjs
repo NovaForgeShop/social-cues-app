@@ -107,6 +107,7 @@ export async function runPilotRehearsal() {
 
         step = "onboarding through controls";
         await page.locator("#businessNameInput").fill("Synthetic Pilot " + profile.name);
+        await page.locator("#onboardingMoreDetails > summary").click();
         await page.locator("#websiteInput").fill("https://example.test/synthetic-pilot");
         await page.locator("[data-onboarding-platform][value=facebook]").check();
         await responseAfter("/api/model", () => page.locator("#completeOnboarding").click());

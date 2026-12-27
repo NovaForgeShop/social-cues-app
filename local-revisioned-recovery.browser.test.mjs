@@ -52,7 +52,7 @@ try {
   await a.locator("#nameInput").fill("Synthetic P11"); await a.locator("#emailInput").fill(email);
   await a.locator("#passwordInput").fill(password);
   await a.locator("#createBtn").click(); await a.waitForURL(/\/app/); await a.waitForLoadState("networkidle");
-  await a.locator("#businessNameInput").fill("Synthetic concurrency"); await a.locator("#websiteInput").fill("https://example.test/p11");
+  await a.locator("#businessNameInput").fill("Synthetic concurrency"); await a.locator("#onboardingMoreDetails > summary").click(); await a.locator("#websiteInput").fill("https://example.test/p11");
   await a.locator("#completeOnboarding").click(); await a.waitForFunction(() => !document.body.classList.contains("onboarding-scene")); await settle(a);
   await a.locator('#nav [data-view="studio"]').click(); await a.locator('[data-studio-mode="campaign"]').click();
   await a.locator("#newCampaign").click(); await a.locator("#campaignTitleInput").fill("Synthetic concurrent content");

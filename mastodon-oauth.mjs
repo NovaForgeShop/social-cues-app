@@ -162,11 +162,60 @@ export async function verifyMastodonCredentials({
   return payload;
 }
 
+export function stripMastodonHtml(value = "") {
+  return String(value || "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/p>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export async function listMastodonNotifications({
+  instanceOrigin,
+  accessToken,
+  limit = 40,
+  fetchImpl = globalThis.fetch
+} = {}) {
+  const origin = await normalizeMastodonInstance(instanceOrigin);
+  const capped = Math.max(1, Math.min(Number(limit) || 40, 80));
+  const url = `${origin}/api/v1/notifications?types[]=mention&limit=${capped}`;
+  const response = await safeFetch(fetchImpl, url, {
+    method: "GET",
+    headers: {
+      Accept: "application/json",
+      Authorization: `Bearer ${accessToken}`
+    }
+  });
+  const payload = await boundedJson(response, 256 * 1024, "mastodon_notifications_invalid");
+  if (!response.ok || !Array.isArray(payload)) {
+    throw oauthError("mastodon_notifications_failed", payload?.error || "Mastodon notifications could not be read.", 502);
+  }
+  return payload.map(item => {
+    const status = item?.status && typeof item.status === "object" ? item.status : null;
+    if (!status) return item;
+    return {
+      ...item,
+      status: {
+        ...status,
+        content: stripMastodonHtml(status.content || "")
+      }
+    };
+  });
+}
+
 export async function createMastodonStatus({
   instanceOrigin,
   accessToken,
   status,
   visibility = "public",
+  inReplyToId = "",
   idempotencyKey = "",
   fetchImpl = globalThis.fetch
 } = {}) {
@@ -176,6 +225,7 @@ export async function createMastodonStatus({
     status: String(status || ""),
     visibility: allowed.has(visibility) ? visibility : "public"
   });
+  if (inReplyToId) body.set("in_reply_to_id", String(inReplyToId));
   const headers = {
     Accept: "application/json",
     Authorization: `Bearer ${accessToken}`,

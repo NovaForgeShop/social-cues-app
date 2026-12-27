@@ -449,6 +449,7 @@ export function computeSignalScore({
   accounts = [],
   metrics = [],
   events = [],
+  commerceDigest = null,
   now = Date.now()
 } = {}) {
   const liveMetrics = liveTimestampedMetrics(metrics);
@@ -577,6 +578,12 @@ export function computeSignalScore({
     }));
   }
 
+  const commerceMoves = commerceCueMovesFromDigest(commerceDigest, digest.audienceQuestions);
+  for (const move of commerceMoves) {
+    if (actions.length >= 4) break;
+    actions.push(nextMove(move));
+  }
+
   return {
     score: Math.max(0, Math.min(100, score)),
     max: 100,
@@ -605,7 +612,65 @@ function stableStringify(value) {
   return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(",")}}`;
 }
 
-export function computeEvidenceHash({ profile = {}, liveMetrics = [], digest = {} } = {}) {
+function commerceEvidenceSlice(digest = null) {
+  if (!digest || typeof digest !== "object") return null;
+  return {
+    windowDays: digest.windowDays || 7,
+    stores: (digest.stores || []).map(store => ({
+      platform: store.platform || "",
+      orders7d: store.orders7d || 0,
+      revenue7d: store.revenue7d || 0,
+      catalogOnly: Boolean(store.catalogOnly)
+    })),
+    topProducts: (digest.topProducts || []).map(item => ({
+      platform: item.platform || "",
+      name: item.name || "",
+      units: item.units || 0,
+      revenue: item.revenue || 0
+    })),
+    memberships: digest.memberships || {},
+    observedAt: digest.observedAt || null
+  };
+}
+
+function commerceCueMovesFromDigest(digest = null, audienceQuestions = []) {
+  const top = Array.isArray(digest?.topProducts) ? digest.topProducts[0] : null;
+  const moves = [];
+  if (top?.name) {
+    const revenue = Number(top.revenue || 0);
+    moves.push({
+      action: `Top product ${top.name} drove $${revenue.toFixed(2)} this week — draft a post`,
+      reason: "This product led the last 7 days of store sales.",
+      measure: "Clicks, replies, and sales after the follow-up post",
+      actionType: "compose_post",
+      ctaLabel: "Draft this post",
+      prefill: {
+        text: `${top.name} was the top seller this week. Here's why people keep choosing it.`,
+        keyword: top.name,
+        platform: "instagram"
+      }
+    });
+  }
+  const priceOrLink = (Array.isArray(audienceQuestions) ? audienceQuestions : [])
+    .find(question => /\b(price|cost|link)\b/i.test(String(question || "")));
+  if (top?.name && priceOrLink) {
+    moves.push({
+      action: `Shoppers keep asking about ${top.name} — set up Comment-to-DM`,
+      reason: "Price and link questions are high-intent language next to this week's top product.",
+      measure: "Comment-to-DM matches and checkout clicks",
+      actionType: "setup_comment_to_dm",
+      ctaLabel: "Set up Comment-to-DM",
+      prefill: {
+        text: String(priceOrLink),
+        keyword: (String(priceOrLink).match(/\b(price|cost|link)\b/i) || [])[0] || top.name,
+        platform: "instagram"
+      }
+    });
+  }
+  return moves;
+}
+
+export function computeEvidenceHash({ profile = {}, liveMetrics = [], digest = {}, commerceDigest = null } = {}) {
   const payload = {
     profile: {
       business: String(profile.business || "").slice(0, 300),
@@ -626,7 +691,8 @@ export function computeEvidenceHash({ profile = {}, liveMetrics = [], digest = {
       audienceQuestions: digest.audienceQuestions || [],
       providerBreakdown: digest.providerBreakdown || {},
       snippets: digest.snippets || []
-    }
+    },
+    commerceDigest: commerceEvidenceSlice(commerceDigest)
   };
   return createHash("sha256").update(stableStringify(payload)).digest("hex");
 }
@@ -674,10 +740,11 @@ export function buildLocalCueEngineBrief({
   extra = {}
 } = {}) {
   const liveMetrics = liveTimestampedMetrics(metrics);
-  const signal = computeSignalScore({ accounts, metrics: liveMetrics, events });
+  const commerceDigest = model.commerceDigest && typeof model.commerceDigest === "object" ? model.commerceDigest : null;
+  const signal = computeSignalScore({ accounts, metrics: liveMetrics, events, commerceDigest });
   const digest = signal.digest;
   const profile = workspaceProfileFromModel(model);
-  const evidenceHash = computeEvidenceHash({ profile, liveMetrics, digest });
+  const evidenceHash = computeEvidenceHash({ profile, liveMetrics, digest, commerceDigest });
   const strongestSignals = [];
   if (signal.responseCount) {
     strongestSignals.push({
@@ -701,6 +768,13 @@ export function buildLocalCueEngineBrief({
     strongestSignals.push({
       signal: `${liveMetrics.length} timestamped provider metric${liveMetrics.length === 1 ? "" : "s"} available`,
       evidence: liveMetrics.slice(0, 4).map(metric => `${metric.label}: ${metric.value} (${metric.source})`).join("; ")
+    });
+  }
+  if (commerceDigest?.topProducts?.[0]?.name) {
+    const top = commerceDigest.topProducts[0];
+    strongestSignals.push({
+      signal: `Top product ${top.name} drove $${Number(top.revenue || 0).toFixed(2)} this week`,
+      evidence: "Commerce totals are aggregate store figures with product names sanitized and buyer identity omitted."
     });
   }
   if (!strongestSignals.length) {
@@ -783,7 +857,7 @@ function defaultCtaLabel(actionType) {
   return "Draft this post";
 }
 
-export function cueEngineOpenaiInput({ profile = {}, liveMetrics = [], digest = {}, signal = {} } = {}) {
+export function cueEngineOpenaiInput({ profile = {}, liveMetrics = [], digest = {}, signal = {}, commerceDigest = null } = {}) {
   return {
     workspace: profile,
     signalScore: signal.score || 0,
@@ -799,7 +873,8 @@ export function cueEngineOpenaiInput({ profile = {}, liveMetrics = [], digest = 
         audienceQuestions: digest.audienceQuestions || [],
         providerBreakdown: digest.providerBreakdown || {},
         snippets: (digest.snippets || []).slice(0, 8)
-      }
+      },
+      commerceDigest: commerceEvidenceSlice(commerceDigest)
     }
   };
 }

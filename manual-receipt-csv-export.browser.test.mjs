@@ -70,6 +70,7 @@ const signup = async (page, email, promo) => {
   await page.waitForURL(/\/app/);
   await page.waitForLoadState("networkidle");
   await page.locator("#businessNameInput").fill("Synthetic CSV export pilot");
+  await page.locator("#onboardingMoreDetails > summary").click();
   await page.locator("#websiteInput").fill("https://example.test/p14");
   await page.locator("#completeOnboarding").click();
   await page.waitForFunction(() => !document.body.classList.contains("onboarding-scene"));

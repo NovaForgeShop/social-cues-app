@@ -46,6 +46,22 @@ import {
   workspaceProfileFromModel
 } from "./audience-cue-engine.mjs";
 import {
+  buildCommerceDigest,
+  commerceDigestIsFresh,
+  finalizeCommerceDigestCollection,
+  publicCommerceDigest
+} from "./commerce-digest.mjs";
+import {
+  insightMetricValue,
+  liveMetric,
+  mapBlueskyNotifications,
+  mapMastodonNotifications,
+  mapMetaCommentToResponseEvent,
+  mergeLocalResponseEvents,
+  mergeProviderLiveMetrics,
+  tiktokPrivacyChoice
+} from "./audience-signal-helpers.mjs";
+import {
   requireWorkspaceManagementAccess as authorizeWorkspaceManagement
 } from "./workspace-management-authorization.mjs";
 import {
@@ -166,9 +182,11 @@ import {
   blueskyTokenExpiry,
   createBlueskyPkce,
   createBlueskyPost,
+  createBlueskyReply,
   discoverBlueskyAuthorizationServer,
   exchangeBlueskyAuthorizationCode,
   fetchBlueskyProfile,
+  listBlueskyNotifications,
   generateBlueskyDpopKeyPair,
   pushBlueskyAuthorizationRequest,
   refreshBlueskyAccessToken,
@@ -179,6 +197,7 @@ import {
   createMastodonPkce,
   createMastodonStatus,
   exchangeMastodonAuthorizationCode,
+  listMastodonNotifications,
   mastodonAuthorizationUrl,
   mastodonTokenExpiry,
   normalizeMastodonInstance,
@@ -3365,7 +3384,7 @@ async function runDailyProviderOwnershipLoop(model = {}, session = null, options
     rememberQueuePublishResult(model, item, result, session);
     publishResults.push(result);
   }
-  model.analytics = buildGrowthAnalytics(model);
+  model.analytics = mergedWorkspaceAnalytics(model);
   const analyticsSnapshot = bankAnalyticsSnapshot(model, model.analytics, session, "daily-provider-ownership-loop");
   const contracts = providerContracts(model, session);
   const providerStateSnapshot = bankProviderStateSnapshot(model, session, "daily-provider-ownership-loop");
@@ -6872,10 +6891,28 @@ async function normalizedConnectedAccountId(user = {}, account = {}) {
   return Array.isArray(rows) ? rows[0]?.id || "" : "";
 }
 
-async function persistResponseEvents(user = {}, account = {}, events = []) {
+async function persistLocalResponseEvents(user = {}, account = {}, events = [], model = null) {
+  if (!user?.id || !Array.isArray(events) || !events.length) return [];
+  const context = requestModelContext.getStore();
+  if (!model && context) context.modelPromise = null;
+  const workspaceModel = model || await modelForSession({ user }, await getModel());
+  const merged = mergeLocalResponseEvents(workspaceModel.responseEvents, events.map(event => ({
+    ...event,
+    provider: event.provider || account?.oauthProvider || account?.provider || account?.platform || "unknown",
+    platform: event.platform || account?.platform || event.provider || "unknown"
+  })));
+  workspaceModel.responseEvents = merged.events;
+  await saveModelForUser(workspaceModel, user);
+  const savedContext = requestModelContext.getStore();
+  if (savedContext) savedContext.modelPromise = null;
+  return merged.inserted;
+}
+
+async function persistResponseEvents(user = {}, account = {}, events = [], model = null) {
+  if (!supabaseEnabled) return persistLocalResponseEvents(user, account, events, model);
   const workspaceId = workspaceModelIdForUser(user);
   const ownerUserId = supabaseUserIdForUser(user);
-  if (!supabaseEnabled || !isUuid(workspaceId) || !isUuid(ownerUserId) || !Array.isArray(events) || !events.length) return [];
+  if (!isUuid(workspaceId) || !isUuid(ownerUserId) || !Array.isArray(events) || !events.length) return [];
   const connectedAccountId = await normalizedConnectedAccountId(user, account).catch(() => "");
   const now = new Date().toISOString();
   const rows = events.slice(0, 250).map(event => ({
@@ -6908,10 +6945,709 @@ async function persistResponseEvents(user = {}, account = {}, events = []) {
   return Array.isArray(result) ? result : [];
 }
 
+function rememberProviderLiveMetrics(model = {}, metrics = []) {
+  model.providerLiveMetrics = mergeProviderLiveMetrics(model.providerLiveMetrics, metrics);
+  return model.providerLiveMetrics;
+}
+
+async function providerCallWithBackoff(fn, { retries = 2 } = {}) {
+  let lastError = null;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      return await fn();
+    } catch (error) {
+      lastError = error;
+      const status = Number(error?.status || 0);
+      if (status !== 429 || attempt === retries) throw error;
+      const retryAfter = Math.max(250, Number(error.retryAfterSeconds || 1) * 1000);
+      await sleep(Math.min(retryAfter, 4000));
+    }
+  }
+  throw lastError;
+}
+
+function ownerAccountIds(account = {}) {
+  return [
+    account.providerAccountId,
+    account.instagramUserId,
+    account.instagramBusinessAccountId,
+    account.pageId,
+    account.profile?.id,
+    account.profile?.user_id,
+    account.profile?.username
+  ].map(value => String(value || "")).filter(Boolean);
+}
+
+async function persistWebhookCommentEvents(payload = {}) {
+  const comments = extractCommentEvents(payload);
+  if (!comments.length) return { stored: 0, skipped: 0 };
+  const context = requestModelContext.getStore();
+  if (context) context.modelPromise = null;
+  let sharedModel = await getModel();
+  let stored = 0;
+  let skipped = 0;
+  for (const comment of comments) {
+    const owners = await commentToDmOwnersForEvent(sharedModel, comment);
+    if (!owners.length) {
+      skipped += 1;
+      continue;
+    }
+    for (const user of owners) {
+      const owner = { ...user, workspaceId: workspaceIdForUser(user) };
+      if (localWorkspacePersistence && requestModelContext.getStore()) {
+        requestModelContext.getStore().localActor = owner;
+      }
+      const workspaceModel = await workspaceModelForCommentToDm(sharedModel, owner);
+      const account = (workspaceModel.connectedAccounts || []).find(item => commentToDmAccountMatches(item, comment) && (!item.ownerUserId || ownedByUser(item, user.id))) || {};
+      const mapped = mapMetaCommentToResponseEvent(comment, { ownerIds: ownerAccountIds(account) });
+      if (!mapped) {
+        skipped += 1;
+        continue;
+      }
+      const result = await persistResponseEvents(owner, { ...account, platform: mapped.platform, oauthProvider: account.oauthProvider || mapped.platform }, [mapped]);
+      stored += Array.isArray(result) ? result.length : 0;
+    }
+  }
+  return { stored, skipped };
+}
+
+async function collectInstagramComments(model, user, account) {
+  if (!account || !hasAnyScope(account, ["instagram_business_manage_comments"])) {
+    return { ok: false, gated: true, comments: [], events: [] };
+  }
+  const media = await providerCallWithBackoff(() => instagramAccountGraph(account, "/media", { fields: "id,username,timestamp", limit: "10" }));
+  const posts = (Array.isArray(media?.data) ? media.data : []).slice(0, 10);
+  const conversations = [];
+  const events = [];
+  const ownerIds = ownerAccountIds(account);
+  for (const post of posts) {
+    if (!post?.id) continue;
+    const comments = await providerCallWithBackoff(async () => {
+      const fields = "id,text,timestamp,username,from,replies{id,text,timestamp,username,from}";
+      if (account.oauthProvider === "instagram") {
+        return instagramGraph(`/${post.id}/comments`, { fields }, await maybeRefreshInstagramAccountToken(account));
+      }
+      return metaGraph(`/${post.id}/comments`, { fields }, tokenForMetaAccount(account));
+    }).catch(error => ({ data: [], error: error.message }));
+    const rows = Array.isArray(comments?.data) ? comments.data : [];
+    conversations.push({ media: post, comments: rows, error: comments?.error || "" });
+    for (const comment of rows) {
+      const mapped = mapMetaCommentToResponseEvent({
+        platform: "instagram",
+        commentId: comment.id,
+        text: comment.text,
+        createdAt: comment.timestamp,
+        fromId: comment.from?.id || "",
+        username: comment.username || comment.from?.username || "",
+        mediaId: post.id,
+        targetAccountId: account.providerAccountId
+      }, { ownerIds: [...ownerIds, account.handle, account.profile?.username].filter(Boolean) });
+      if (mapped) events.push(mapped);
+      for (const reply of comment.replies?.data || []) {
+        const replyMapped = mapMetaCommentToResponseEvent({
+          platform: "instagram",
+          commentId: reply.id,
+          text: reply.text,
+          createdAt: reply.timestamp,
+          fromId: reply.from?.id || "",
+          username: reply.username || reply.from?.username || "",
+          mediaId: post.id,
+          targetAccountId: account.providerAccountId
+        }, { ownerIds: [...ownerIds, account.handle, account.profile?.username].filter(Boolean) });
+        if (replyMapped) events.push({ ...replyMapped, eventType: "reply", parentEventId: comment.id });
+      }
+    }
+  }
+  if (user?.id && events.length) await persistResponseEvents(user, account, events, model);
+  return { ok: true, comments: conversations, events };
+}
+
+async function collectFacebookComments(model, user, account) {
+  if (!account || !hasAnyScope(account, ["pages_read_user_content"])) {
+    return { ok: false, gated: true, comments: [], events: [] };
+  }
+  const token = tokenForMetaAccount(account);
+  const feed = await providerCallWithBackoff(() => metaGraph(`/${account.providerAccountId}/feed`, { fields: "id,created_time", limit: "10" }, token));
+  const posts = (Array.isArray(feed?.data) ? feed.data : []).slice(0, 10);
+  const conversations = [];
+  const events = [];
+  const ownerIds = ownerAccountIds(account);
+  for (const post of posts) {
+    if (!post?.id) continue;
+    const comments = await providerCallWithBackoff(() => metaGraph(`/${post.id}/comments`, { fields: "id,message,created_time,from", limit: "50" }, token)).catch(error => ({ data: [], error: error.message }));
+    const rows = Array.isArray(comments?.data) ? comments.data : [];
+    conversations.push({ post, comments: rows, error: comments?.error || "" });
+    for (const comment of rows) {
+      const mapped = mapMetaCommentToResponseEvent({
+        platform: "facebook",
+        commentId: comment.id,
+        text: comment.message,
+        createdAt: comment.created_time,
+        fromId: comment.from?.id || "",
+        username: comment.from?.name || "",
+        mediaId: post.id,
+        targetAccountId: account.providerAccountId
+      }, { ownerIds });
+      if (mapped) events.push(mapped);
+    }
+  }
+  if (user?.id && events.length) await persistResponseEvents(user, account, events, model);
+  return { ok: true, comments: conversations, events };
+}
+
+async function collectBlueskyNotifications(model, user, account) {
+  const payload = await providerCallWithBackoff(() => listBlueskyNotifications({
+    pdsUrl: account.pdsUrl,
+    accessToken: tokenForBlueskyAccount(account),
+    privateJwk: dpopKeyForBlueskyAccount(account, model, user || {}),
+    limit: 50,
+    fetchImpl: (...args) => fetch(...args)
+  }));
+  const mapped = mapBlueskyNotifications(payload, { ownerDid: account.providerAccountId });
+  if (user?.id && mapped.events.length) await persistResponseEvents(user, account, mapped.events, model);
+  return { ok: true, notifications: payload.notifications || [], events: mapped.events, engagement: mapped.engagement };
+}
+
+async function collectMastodonNotifications(model, user, account) {
+  const notifications = await providerCallWithBackoff(() => listMastodonNotifications({
+    instanceOrigin: account.instanceOrigin,
+    accessToken: tokenForMastodonAccount(account),
+    limit: 40,
+    fetchImpl: (...args) => fetch(...args)
+  }));
+  const events = mapMastodonNotifications(notifications, { ownerAccountId: account.providerAccountId });
+  if (user?.id && events.length) await persistResponseEvents(user, account, events, model);
+  return { ok: true, notifications, events };
+}
+
+async function collectYouTubeCommentsInternal(model, user, account) {
+  const channelId = account.providerAccountId || "";
+  if (!channelId || !tokenForYouTubeAccount(account)) return { events: [] };
+  const result = await youtubeData("/commentThreads", {
+    part: "id,snippet,replies",
+    maxResults: "20",
+    order: "time",
+    textFormat: "plainText",
+    allThreadsRelatedToChannelId: channelId,
+    fields: "items(id,snippet,replies)"
+  }, tokenForYouTubeAccount(account));
+  const events = (result.items || []).flatMap(thread => {
+    const top = thread.snippet?.topLevelComment || {};
+    const topSnippet = top.snippet || {};
+    const topEvent = top.id ? [{
+      provider: "youtube",
+      platform: "youtube",
+      providerEventId: top.id,
+      conversationId: thread.id || topSnippet.videoId || "",
+      eventType: "comment",
+      authorId: topSnippet.authorChannelId?.value || "",
+      authorName: topSnippet.authorDisplayName || "",
+      body: topSnippet.textDisplay || topSnippet.textOriginal || "",
+      observedAt: topSnippet.publishedAt || null
+    }] : [];
+    const replyEvents = (thread.replies?.comments || []).filter(reply => reply.id).map(reply => ({
+      provider: "youtube",
+      platform: "youtube",
+      providerEventId: reply.id,
+      conversationId: thread.id || top.id || "",
+      parentEventId: reply.snippet?.parentId || top.id || "",
+      eventType: "reply",
+      authorId: reply.snippet?.authorChannelId?.value || "",
+      authorName: reply.snippet?.authorDisplayName || "",
+      body: reply.snippet?.textDisplay || reply.snippet?.textOriginal || "",
+      observedAt: reply.snippet?.publishedAt || null
+    }));
+    return [...topEvent, ...replyEvents];
+  });
+  if (user?.id && events.length) await persistResponseEvents(user, account, events, model);
+  return { events };
+}
+
+async function collectThreadsRepliesInternal(model, user, account) {
+  const accessToken = tokenForThreadsAccount(account);
+  if (!accessToken) return { events: [] };
+  const fields = "id,text,timestamp,username,is_reply_owned_by_me,root_post,replied_to";
+  const postsResult = await threadsApi(`/${account.providerAccountId}/threads`, { fields, limit: "10" }, accessToken);
+  const events = [];
+  for (const post of (postsResult.data || []).slice(0, 10)) {
+    if (!post.id) continue;
+    const replies = await threadsApi(`/${post.id}/replies`, { fields, reverse: "false" }, accessToken).catch(() => ({ data: [] }));
+    for (const reply of replies.data || []) {
+      if (!reply.id || reply.is_reply_owned_by_me) continue;
+      events.push({
+        provider: "threads",
+        platform: "threads",
+        providerEventId: reply.id,
+        conversationId: post.id,
+        parentEventId: reply.replied_to?.id || post.id,
+        eventType: "reply",
+        authorHandle: reply.username || "",
+        body: reply.text || "",
+        observedAt: reply.timestamp || null
+      });
+    }
+  }
+  if (user?.id && events.length) await persistResponseEvents(user, account, events, model);
+  return { events };
+}
+
+async function collectXMentionsInternal(model, user, account) {
+  const readGuard = xReadGuard(account, 20);
+  if (!readGuard.ok) return { skipped: true, reason: readGuard.error, events: [] };
+  const userId = String(account.providerAccountId || "");
+  const mentions = await xApi(`/users/${userId}/mentions`, { max_results: "10" }, decryptedToken(account.credential || account.token)).catch(error => ({ data: [], error: error.message }));
+  recordXReadUsage(account, { mentionCount: Array.isArray(mentions.data) ? mentions.data.length : 0 });
+  const authors = new Map((mentions.includes?.users || []).map(author => [String(author.id), author]));
+  const events = (mentions.data || []).map(mention => {
+    const author = authors.get(String(mention.author_id || "")) || {};
+    return {
+      provider: "x",
+      platform: "x",
+      providerEventId: mention.id,
+      conversationId: mention.conversation_id || mention.id,
+      eventType: "mention",
+      authorId: mention.author_id || "",
+      authorName: author.name || "",
+      authorHandle: author.username || "",
+      body: mention.text || "",
+      observedAt: mention.created_at || null
+    };
+  });
+  if (user?.id && events.length) await persistResponseEvents(user, account, events, model);
+  return { events };
+}
+
+async function collectLinkedInCommentsInternal(model, user, account) {
+  const organizationUrn = account.providerAccountUrn || "";
+  if (!organizationUrn.startsWith("urn:li:organization:")) return { events: [] };
+  const accessToken = tokenForLinkedInAccount(account);
+  const postPage = await linkedInApi("/posts", { q: "author", author: organizationUrn, count: "10", sortBy: "LAST_MODIFIED", viewContext: "AUTHOR" }, accessToken);
+  const posts = (Array.isArray(postPage.elements) ? postPage.elements : []).slice(0, 10);
+  const events = [];
+  for (const post of posts) {
+    const postUrn = String(post.id || "");
+    if (!postUrn) continue;
+    const commentPage = await linkedInApi(`/socialActions/${encodeURIComponent(postUrn)}/comments`, { count: "50" }, accessToken).catch(() => ({ elements: [] }));
+    for (const comment of commentPage.elements || []) {
+      const id = String(comment.id || comment.comment || "");
+      if (!id) continue;
+      events.push({
+        provider: "linkedin",
+        platform: "linkedin",
+        providerEventId: id,
+        conversationId: postUrn,
+        parentEventId: postUrn,
+        eventType: "comment",
+        authorId: String(comment.actor || comment.author || ""),
+        body: String(comment.message?.text || comment.text || ""),
+        observedAt: comment.created?.time ? new Date(Number(comment.created.time)).toISOString() : null
+      });
+    }
+  }
+  if (user?.id && events.length) await persistResponseEvents(user, account, events, model);
+  return { events };
+}
+
+async function collectDiscordMessagesInternal(model, user, account) {
+  if (!discordBotToken) return { events: [] };
+  let target;
+  try {
+    target = discordSavedTarget(account);
+  } catch {
+    return { events: [] };
+  }
+  if (!target?.channelId) return { events: [] };
+  const messages = await providerCallWithBackoff(() => discordApi(`/channels/${target.channelId}/messages`, { limit: "20" }, discordBotToken, { authScheme: "Bot" }));
+  const events = (Array.isArray(messages) ? messages : [])
+    .filter(message => message?.id && !message.author?.bot)
+    .map(message => ({
+      provider: "discord",
+      platform: "discord",
+      providerEventId: message.id,
+      conversationId: message.channel_id || target.channelId,
+      eventType: "message",
+      authorId: message.author?.id || "",
+      authorName: message.author?.global_name || message.author?.username || "",
+      authorHandle: message.author?.username || "",
+      body: message.content || "",
+      observedAt: message.timestamp || null,
+      metadata: { guildId: target.guildId, channelId: target.channelId }
+    }));
+  if (user?.id && events.length) await persistResponseEvents(user, account, events, model);
+  return { events };
+}
+
+async function collectProviderLiveMetricsForWorkspace(model, user) {
+  const observedAt = new Date().toISOString();
+  const metrics = [];
+  const accounts = (model.connectedAccounts || []).filter(account => isRealConnectedAccount(account) && (!user?.id || ownedByUser(account, user.id)));
+
+  for (const account of accounts.filter(item => item.platform === "instagram")) {
+    try {
+      if (hasAnyScope(account, ["instagram_business_manage_insights"])) {
+        const insights = await fetchInstagramAccountInsights(account, { metric: "reach,profile_views", period: "day" });
+        for (const row of insights.insights || []) {
+          const value = insightMetricValue(row);
+          if (row.name === "reach") metrics.push(liveMetric({ label: "Instagram reach", value, source: "Instagram insights reach", observedAt }));
+          if (row.name === "profile_views") metrics.push(liveMetric({ label: "Instagram profile views", value, source: "Instagram insights profile views", observedAt }));
+        }
+      }
+      const profile = await instagramAccountGraph(account, "", { fields: "followers_count,media_count" }).catch(() => null);
+      if (profile?.followers_count != null) metrics.push(liveMetric({ label: "Instagram followers", value: profile.followers_count, source: "Instagram profile followers", observedAt }));
+    } catch {
+      // Keep other platforms collecting if Instagram insights are gated.
+    }
+  }
+
+  for (const account of accounts.filter(item => item.platform === "facebook")) {
+    try {
+      const token = tokenForMetaAccount(account);
+      const insights = await metaGraph(`/${account.providerAccountId}/insights`, { metric: "page_follows,page_post_engagements", period: "day" }, token);
+      for (const row of insights.data || []) {
+        const value = insightMetricValue(row);
+        if (row.name === "page_follows") metrics.push(liveMetric({ label: "Facebook Page follows", value, source: "Facebook Page insights follows", observedAt }));
+        if (row.name === "page_post_engagements") metrics.push(liveMetric({ label: "Facebook Page engagement", value, source: "Facebook Page insights engagement", observedAt }));
+      }
+      if (account.followersCount != null) metrics.push(liveMetric({ label: "Facebook Page followers", value: account.followersCount, source: "Facebook Page followers", observedAt }));
+    } catch {
+      if (account.followersCount != null) metrics.push(liveMetric({ label: "Facebook Page followers", value: account.followersCount, source: "Facebook Page followers", observedAt }));
+    }
+  }
+
+  for (const account of accounts.filter(item => item.platform === "threads")) {
+    try {
+      const result = await threadsApi(`/${account.providerAccountId}/threads_insights`, { metric: "views,likes,replies" }, tokenForThreadsAccount(account));
+      for (const row of result.data || []) {
+        const value = insightMetricValue(row);
+        if (row.name === "views") metrics.push(liveMetric({ label: "Threads views", value, source: "Threads insights views", observedAt }));
+        if (row.name === "likes") metrics.push(liveMetric({ label: "Threads likes", value, source: "Threads insights likes", observedAt }));
+        if (row.name === "replies") metrics.push(liveMetric({ label: "Threads replies", value, source: "Threads insights replies", observedAt }));
+      }
+    } catch {
+      // Insights stay absent until Threads returns numbers.
+    }
+  }
+
+  for (const account of accounts.filter(item => item.platform === "youtube")) {
+    try {
+      const report = await youtubeAnalytics("/reports", {
+        ids: "channel==MINE",
+        startDate: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+        endDate: new Date().toISOString().slice(0, 10),
+        metrics: "views,subscribersGained,comments"
+      }, tokenForYouTubeAccount(account));
+      const headers = (report.columnHeaders || []).map(item => item.name);
+      const totals = headers.map((_, index) => (report.rows || []).reduce((sum, row) => sum + Number(row[index] || 0), 0));
+      const valueFor = name => totals[headers.indexOf(name)];
+      if (headers.includes("views")) metrics.push(liveMetric({ label: "YouTube views", value: valueFor("views"), source: "YouTube analytics views", observedAt }));
+      if (headers.includes("subscribersGained")) metrics.push(liveMetric({ label: "YouTube subscribers gained", value: valueFor("subscribersGained"), source: "YouTube analytics subscribers gained", observedAt }));
+      if (headers.includes("comments")) metrics.push(liveMetric({ label: "YouTube comments", value: valueFor("comments"), source: "YouTube analytics comments", observedAt }));
+    } catch {
+      // Channel statistics fallback below.
+    }
+    try {
+      const channel = await youtubeData("/channels", { part: "statistics", mine: "true" }, tokenForYouTubeAccount(account));
+      const stats = channel.items?.[0]?.statistics || {};
+      if (stats.viewCount != null) metrics.push(liveMetric({ label: "YouTube channel views", value: stats.viewCount, source: "YouTube channel views", observedAt }));
+      if (stats.subscriberCount != null) metrics.push(liveMetric({ label: "YouTube subscribers", value: stats.subscriberCount, source: "YouTube channel subscribers", observedAt }));
+    } catch {
+      // Ignore missing channel stats.
+    }
+  }
+
+  for (const account of accounts.filter(item => item.platform === "x")) {
+    try {
+      const me = await xApi("/users/me", { "user.fields": "public_metrics" }, decryptedToken(account.credential || account.token));
+      const followers = me?.data?.public_metrics?.followers_count;
+      if (followers != null) metrics.push(liveMetric({ label: "X followers", value: followers, source: "X profile followers", observedAt }));
+      const readGuard = xReadGuard(account, 10);
+      if (readGuard.ok) {
+        const posts = await xApi(`/users/${account.providerAccountId}/tweets`, { max_results: "10", "tweet.fields": "public_metrics" }, decryptedToken(account.credential || account.token)).catch(() => ({ data: [] }));
+        recordXReadUsage(account, { postCount: Array.isArray(posts.data) ? posts.data.length : 0 });
+        const impressions = (posts.data || []).reduce((sum, post) => sum + Number(post.public_metrics?.impression_count || 0), 0);
+        if ((posts.data || []).length) metrics.push(liveMetric({ label: "X post impressions", value: impressions, source: "X post impressions", observedAt }));
+      }
+    } catch {
+      // X reads stay behind the existing cost guard.
+    }
+  }
+
+  for (const account of accounts.filter(item => item.platform === "pinterest")) {
+    try {
+      const end = new Date().toISOString().slice(0, 10);
+      const start = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+      const analytics = await pinterestApi("/user_account/analytics", {
+        start_date: start,
+        end_date: end,
+        metric_types: "IMPRESSION,SAVE,OUTBOUND_CLICK",
+        app_types: "ALL"
+      }, tokenForPinterestAccount(account));
+      const summary = analytics?.all?.summary_metrics || analytics?.summary_metrics || {};
+      if (summary.IMPRESSION != null) metrics.push(liveMetric({ label: "Pinterest impressions", value: summary.IMPRESSION, source: "Pinterest analytics impressions", observedAt }));
+      if (summary.SAVE != null) metrics.push(liveMetric({ label: "Pinterest saves", value: summary.SAVE, source: "Pinterest analytics saves", observedAt }));
+      if (summary.OUTBOUND_CLICK != null) metrics.push(liveMetric({ label: "Pinterest outbound clicks", value: summary.OUTBOUND_CLICK, source: "Pinterest analytics outbound clicks", observedAt }));
+    } catch {
+      // Pinterest analytics require the granted read scopes.
+    }
+  }
+
+  for (const account of accounts.filter(item => item.platform === "bluesky")) {
+    try {
+      const profile = await fetchBlueskyProfile({
+        pdsUrl: account.pdsUrl,
+        did: account.providerAccountId,
+        accessToken: tokenForBlueskyAccount(account),
+        privateJwk: dpopKeyForBlueskyAccount(account, model, user || {}),
+        fetchImpl: (...args) => fetch(...args)
+      });
+      if (profile.followersCount != null) metrics.push(liveMetric({ label: "Bluesky followers", value: profile.followersCount, source: "Bluesky profile followers", observedAt }));
+      if (profile.postsCount != null) metrics.push(liveMetric({ label: "Bluesky posts", value: profile.postsCount, source: "Bluesky profile posts", observedAt }));
+    } catch {
+      // Profile metrics stay absent until Bluesky returns them.
+    }
+  }
+
+  for (const account of accounts.filter(item => item.platform === "mastodon")) {
+    try {
+      const profile = await verifyMastodonCredentials({
+        instanceOrigin: account.instanceOrigin,
+        accessToken: tokenForMastodonAccount(account),
+        fetchImpl: (...args) => fetch(...args)
+      });
+      if (profile.followers_count != null) metrics.push(liveMetric({ label: "Mastodon followers", value: profile.followers_count, source: "Mastodon profile followers", observedAt }));
+      if (profile.statuses_count != null) metrics.push(liveMetric({ label: "Mastodon statuses", value: profile.statuses_count, source: "Mastodon profile statuses", observedAt }));
+    } catch {
+      // Keep stored account projection if the instance is unavailable.
+    }
+  }
+
+  for (const account of accounts.filter(item => item.platform === "twitch")) {
+    try {
+      const followers = await twitchApi("/channels/followers", { broadcaster_id: account.providerAccountId, first: "1" }, tokenForTwitchAccount(account));
+      if (followers.total != null) metrics.push(liveMetric({ label: "Twitch followers", value: followers.total, source: "Twitch followers", observedAt }));
+    } catch {
+      // Follower totals need moderator:read:followers.
+    }
+    try {
+      const subs = await twitchApi("/subscriptions", { broadcaster_id: account.providerAccountId, first: "1" }, tokenForTwitchAccount(account));
+      if (subs.total != null) metrics.push(liveMetric({ label: "Twitch subscribers", value: subs.total, source: "Twitch subscribers", observedAt }));
+    } catch {
+      // Subscription totals are Affiliate/Partner gated.
+    }
+  }
+
+  for (const account of accounts.filter(item => item.platform === "linkedin" && String(item.providerAccountUrn || "").startsWith("urn:li:organization:"))) {
+    try {
+      const stats = await linkedInApi("/organizationalEntityFollowerStatistics", { q: "organizationalEntity", organizationalEntity: account.providerAccountUrn }, tokenForLinkedInAccount(account));
+      const signals = linkedInAnalyticsSignals(stats || {}, "LinkedIn follower statistics");
+      const followers = signals.find(item => /follower/i.test(item.label || "")) || signals[0];
+      if (followers?.value != null) metrics.push(liveMetric({ label: "LinkedIn Page followers", value: followers.value, source: "LinkedIn Page followers", observedAt }));
+    } catch {
+      // Page follower stats need the organization analytics scopes.
+    }
+  }
+
+  rememberProviderLiveMetrics(model, metrics.filter(Boolean));
+  return model.providerLiveMetrics;
+}
+
+async function collectCommerceDigestForWorkspace(model, user) {
+  if (commerceDigestIsFresh(model.commerceDigest)) return model.commerceDigest;
+  const now = Date.now();
+  const after = new Date(now - 14 * 24 * 60 * 60 * 1000).toISOString();
+  const sources = { woocommerce: null, etsy: null, patreon: null, shopify: null };
+  const outcomes = { woocommerce: "skipped", etsy: "skipped", patreon: "skipped", shopify: "skipped" };
+  const hasCommerceAccount = (model.connectedAccounts || []).some(account =>
+    ["woocommerce", "etsy", "patreon", "shopify"].includes(account.platform)
+    && isRealConnectedAccount(account)
+    && (!user?.id || ownedByUser(account, user.id))
+  );
+  if (!hasCommerceAccount) return model.commerceDigest || null;
+
+  const connected = [];
+  const woo = (model.connectedAccounts || []).find(account => account.platform === "woocommerce" && isRealConnectedAccount(account) && (!user?.id || ownedByUser(account, user.id)));
+  if (woo) {
+    connected.push("woocommerce");
+    outcomes.woocommerce = "failed";
+    const credentials = woocommerceCredentialsForAccount(woo, model, user || {});
+    if (credentials?.consumerKey && credentials?.consumerSecret) {
+      try {
+        const orders = await fetchWooCommerceOrders({
+          storeUrl: credentials.storeUrl || woo.storeUrl || woo.providerAccountId,
+          consumerKey: credentials.consumerKey,
+          consumerSecret: credentials.consumerSecret,
+          perPage: 100,
+          after,
+          fetchImpl: (...args) => fetch(...args)
+        });
+        sources.woocommerce = { orders: orders.orders || [], currency: orders.orders?.[0]?.currency || "" };
+        outcomes.woocommerce = "ok";
+      } catch {
+        sources.woocommerce = null;
+      }
+    }
+  }
+
+  const connectedEtsy = (model.connectedAccounts || []).find(account => account.platform === "etsy" && isRealConnectedAccount(account) && (!user?.id || ownedByUser(account, user.id)));
+  if (connectedEtsy) {
+    connected.push("etsy");
+    outcomes.etsy = "failed";
+    if (hasAnyScope(connectedEtsy, ["transactions_r"]) && etsyClientSecret) {
+      try {
+        const etsy = await usableEtsyAccount(model, { refresh: true, user: user || null });
+        if (!etsy || !isRealConnectedAccount(etsy)) throw new Error("Etsy account is unavailable.");
+        const accessToken = tokenForEtsyAccount(etsy);
+        const userId = etsy.providerAccountId || etsyUserIdFromAccessToken(accessToken);
+        const shops = await etsyApi(`/application/users/${userId}/shops`, {}, accessToken);
+        const shop = (shops.results || shops || [])[0];
+        if (!shop?.shop_id) throw new Error("Etsy shop is unavailable.");
+        const receipts = await etsyApi(`/application/shops/${shop.shop_id}/receipts`, { limit: "50" }, accessToken);
+        sources.etsy = { receipts: receipts.results || receipts || [] };
+        outcomes.etsy = "ok";
+      } catch {
+        sources.etsy = null;
+      }
+    }
+  }
+
+  const connectedPatreon = (model.connectedAccounts || []).find(account => account.platform === "patreon" && isRealConnectedAccount(account) && (!user?.id || ownedByUser(account, user.id)));
+  if (connectedPatreon) {
+    connected.push("patreon");
+    outcomes.patreon = "failed";
+    if (tokenForPatreonAccount(connectedPatreon)) {
+      try {
+        const patreon = await usablePatreonAccount(model, { refresh: true, user: user || null });
+        if (!patreon || !isRealConnectedAccount(patreon) || !tokenForPatreonAccount(patreon)) throw new Error("Patreon account is unavailable.");
+        const accessToken = tokenForPatreonAccount(patreon);
+        const campaigns = await patreonApi("/campaigns", { "fields[campaign]": "patron_count,creation_name,name" }, accessToken);
+        const campaignId = String(patreon.providerAccountId || campaigns.data?.[0]?.id || "");
+        let members = [];
+        if (campaignId && hasAnyScope(patreon, ["campaigns.members"])) {
+          const page = await patreonApi(`/campaigns/${encodeURIComponent(campaignId)}/members`, {
+            "fields[member]": "patron_status,pledge_relationship_start,last_charge_date",
+            "page[count]": 100
+          }, accessToken);
+          members = (page.data || []).map(member => ({
+            patron_status: member.attributes?.patron_status || "",
+            pledge_relationship_start: member.attributes?.pledge_relationship_start || "",
+            last_charge_date: member.attributes?.last_charge_date || ""
+          }));
+        }
+        sources.patreon = {
+          campaigns: (campaigns.data || []).map(campaign => ({ patron_count: campaign.attributes?.patron_count || 0 })),
+          members
+        };
+        outcomes.patreon = "ok";
+      } catch {
+        sources.patreon = null;
+      }
+    }
+  }
+
+  const shopify = usableProviderAccount(model, "shopify", { user: user || null });
+  if (shopify && isRealConnectedAccount(shopify)) {
+    connected.push("shopify");
+    outcomes.shopify = "failed";
+    try {
+      const accessToken = decryptedToken(shopify.credential || shopify.token);
+      const shop = normalizeShopifyShop(shopify.providerAccountId || shopify.shop || shopify.handle || "");
+      if (!accessToken || !shop) throw new Error("Shopify catalog credentials are unavailable.");
+      const body = await shopifyGraphql(shop, `query SocialCuesCatalog($first: Int!) {
+        products(first: $first, sortKey: UPDATED_AT, reverse: true) { nodes { title status } }
+      }`, { first: 20 }, accessToken);
+      sources.shopify = { products: body?.data?.products?.nodes || [] };
+      outcomes.shopify = "ok";
+    } catch {
+      sources.shopify = null;
+    }
+  }
+
+  model.commerceDigest = finalizeCommerceDigestCollection({
+    previous: model.commerceDigest,
+    sources,
+    outcomes,
+    connected,
+    now
+  });
+  return model.commerceDigest;
+}
+
+async function collectAudienceSignalsForWorkspace(model, user) {
+  const summary = { responses: 0, metrics: 0, commerce: false, errors: [] };
+  const accounts = (model.connectedAccounts || []).filter(account => isRealConnectedAccount(account) && (!user?.id || ownedByUser(account, user.id)));
+  const run = async (label, fn) => {
+    try {
+      const result = await fn();
+      summary.responses += Array.isArray(result?.events) ? result.events.length : 0;
+    } catch (error) {
+      summary.errors.push(`${label}: ${String(error.message || error).slice(0, 160)}`);
+    }
+  };
+
+  for (const account of accounts.filter(item => item.platform === "instagram")) await run("instagram", () => collectInstagramComments(model, user, account));
+  for (const account of accounts.filter(item => item.platform === "facebook")) await run("facebook", () => collectFacebookComments(model, user, account));
+  for (const account of accounts.filter(item => item.platform === "bluesky")) await run("bluesky", () => collectBlueskyNotifications(model, user, account));
+  for (const account of accounts.filter(item => item.platform === "mastodon")) await run("mastodon", () => collectMastodonNotifications(model, user, account));
+  for (const account of accounts.filter(item => item.platform === "youtube")) await run("youtube", () => collectYouTubeCommentsInternal(model, user, account));
+  for (const account of accounts.filter(item => item.platform === "threads")) await run("threads", () => collectThreadsRepliesInternal(model, user, account));
+  for (const account of accounts.filter(item => item.platform === "x")) await run("x", () => collectXMentionsInternal(model, user, account));
+  for (const account of accounts.filter(item => item.platform === "linkedin")) await run("linkedin", () => collectLinkedInCommentsInternal(model, user, account));
+  for (const account of accounts.filter(item => item.platform === "discord")) await run("discord", () => collectDiscordMessagesInternal(model, user, account));
+
+  await collectProviderLiveMetricsForWorkspace(model, user).catch(error => {
+    summary.errors.push(`metrics: ${String(error.message || error).slice(0, 160)}`);
+  });
+  summary.metrics = Array.isArray(model.providerLiveMetrics) ? model.providerLiveMetrics.length : 0;
+  await collectCommerceDigestForWorkspace(model, user).catch(error => {
+    summary.errors.push(`commerce: ${String(error.message || error).slice(0, 160)}`);
+  });
+  summary.commerce = Boolean(model.commerceDigest);
+  if (user?.id) await saveModelForUser(model, user);
+  return summary;
+}
+
+async function processAudienceSignalSyncWorkerJob(job, registry) {
+  const user = await workerUserForJob(registry, job);
+  if (!user) throw new WorkerJobError("The audience signal workspace owner no longer exists.", { blocked: true });
+  if (!hasActiveAppAccess(user)) return { skipped: true, reason: "The workspace does not have an active entitlement." };
+  const model = await modelForSession({ user }, registry);
+  const summary = await collectAudienceSignalsForWorkspace(model, user);
+  model.analytics = mergedWorkspaceAnalytics(model);
+  await saveModelForUser(model, user);
+  return summary;
+}
+
 async function durableResponseInbox(user = {}, options = {}) {
+  if (!supabaseEnabled) {
+    const model = await modelForSession({ user }, await getModel());
+    const limit = Math.max(1, Math.min(200, Number(options.limit || 100)));
+    const status = String(options.status || "").trim();
+    const provider = String(options.provider || "").trim();
+    return (Array.isArray(model.responseEvents) ? model.responseEvents : [])
+      .filter(event => !status || responseEventStatus(event.status) === responseEventStatus(status))
+      .filter(event => !provider || String(event.provider || event.platform || "") === provider)
+      .slice(0, limit)
+      .map(event => ({
+        id: event.id || event.providerEventId || event.provider_event_id,
+        provider: event.provider || event.platform || "",
+        platform: event.platform || event.provider || "",
+        providerEventId: event.providerEventId || event.provider_event_id || "",
+        conversationId: event.conversationId || "",
+        parentEventId: event.parentEventId || "",
+        eventType: event.eventType || event.event_type || "response",
+        author: {
+          id: event.authorId || "",
+          name: event.authorName || "",
+          handle: event.authorHandle || ""
+        },
+        body: event.body || event.body_text || "",
+        status: responseEventStatus(event.status),
+        observedAt: event.observedAt || event.observed_at || null
+      }));
+  }
   const workspaceId = workspaceModelIdForUser(user);
   const ownerUserId = supabaseUserIdForUser(user);
-  if (!supabaseEnabled || !isUuid(workspaceId) || !isUuid(ownerUserId)) return [];
+  if (!isUuid(workspaceId) || !isUuid(ownerUserId)) return [];
   const limit = Math.max(1, Math.min(200, Number(options.limit || 100)));
   const status = String(options.status || "").trim();
   const provider = String(options.provider || "").trim();
@@ -7236,7 +7972,10 @@ function safeWorkspaceSnapshot(model, user = {}) {
   safe.deviceSessions = [];
   safe.billing = publicBilling(model.billing || {});
   const compiledAnalytics = buildGrowthAnalytics(safe);
-  const storedLiveMetrics = liveTimestampedMetrics(model.analytics?.metrics || []);
+  const storedLiveMetrics = liveTimestampedMetrics([
+    ...(model.analytics?.metrics || []),
+    ...(model.providerLiveMetrics || [])
+  ]);
   safe.analytics = storedLiveMetrics.length
     ? {
         ...compiledAnalytics,
@@ -9751,6 +10490,16 @@ async function discoverWorkerJobs() {
       max_attempts: 3,
       payload: { source: "scheduled-daily", briefDate: now.slice(0, 10) }
     });
+    jobs.push({
+      workspace_id: row.workspace_id,
+      user_id: row.owner_user_id,
+      kind: "audience_signal_sync",
+      idempotency_key: `audience-signal-sync:${hourKey}`,
+      priority: 25,
+      run_at: now,
+      max_attempts: 3,
+      payload: { source: "scheduled-hourly", hourKey }
+    });
   }
 
   for (const row of Array.isArray(scheduledRows) ? scheduledRows : []) {
@@ -9832,7 +10581,7 @@ async function claimWorkerJobs(workerId, limit = workerBatchSize) {
       p_worker_id: workerId,
       p_limit: limit,
       p_lease_seconds: workerLeaseSeconds,
-      p_kinds: ["scheduled_publish", "provider_publish_status", "token_refresh", "notification_delivery", "analytics_collection", "audience_brief"]
+      p_kinds: ["scheduled_publish", "provider_publish_status", "token_refresh", "notification_delivery", "analytics_collection", "audience_brief", "audience_signal_sync"]
     })
   });
   return Array.isArray(rows) ? rows : [];
@@ -10244,7 +10993,7 @@ async function processAnalyticsCollectionWorkerJob(job, registry) {
   if (!user) throw new WorkerJobError("The analytics workspace owner no longer exists.", { blocked: true });
   if (!hasActiveAppAccess(user)) return { skipped: true, reason: "The workspace does not have an active entitlement." };
   const model = await modelForSession({ user }, registry);
-  const analytics = buildGrowthAnalytics(model);
+  const analytics = mergedWorkspaceAnalytics(model);
   model.analytics = analytics;
   const snapshot = bankAnalyticsSnapshot(model, analytics, { user }, job.payload?.source || "scheduled-hourly");
   await saveModelForUser(model, user);
@@ -10259,13 +11008,23 @@ async function processAnalyticsCollectionWorkerJob(job, registry) {
 function workspaceAnalyticsMetrics(model = {}) {
   const stored = Array.isArray(model.analytics?.metrics) ? model.analytics.metrics : [];
   const compiled = buildGrowthAnalytics(model).metrics || [];
+  const providerLive = liveTimestampedMetrics(model.providerLiveMetrics || []);
   const liveStored = liveTimestampedMetrics(stored);
-  if (!liveStored.length) return compiled.length ? compiled : stored;
-  const seen = new Set(liveStored.map(metric => `${metric.label}|${metric.source}|${metric.observedAt}`));
+  const mergedLive = mergeProviderLiveMetrics(liveStored, providerLive);
+  if (!mergedLive.length) return compiled.length ? compiled : stored;
+  const seen = new Set(mergedLive.map(metric => `${metric.label}|${metric.source}|${metric.observedAt}`));
   return [
-    ...stored,
+    ...mergedLive,
     ...compiled.filter(metric => !seen.has(`${metric.label}|${metric.source}|${metric.observedAt}`))
   ];
+}
+
+function mergedWorkspaceAnalytics(model = {}) {
+  const compiled = buildGrowthAnalytics(model);
+  return {
+    ...compiled,
+    metrics: workspaceAnalyticsMetrics({ ...model, analytics: compiled })
+  };
 }
 
 function localAudienceBrief(model = {}, events = [], briefDate = "") {
@@ -10337,6 +11096,7 @@ async function processWorkerJob(job, registry) {
   if (job.kind === "notification_delivery") return processNotificationWorkerJob(job);
   if (job.kind === "analytics_collection") return processAnalyticsCollectionWorkerJob(job, registry);
   if (job.kind === "audience_brief") return processAudienceBriefWorkerJob(job, registry);
+  if (job.kind === "audience_signal_sync") return processAudienceSignalSyncWorkerJob(job, registry);
   throw new WorkerJobError(`Unknown worker job kind: ${job.kind}`, { blocked: true });
 }
 
@@ -11848,7 +12608,11 @@ async function metaGraph(pathname, params = {}, accessToken = "", options = {}) 
   const body = await response.json().catch(() => ({}));
   if (!response.ok || body.error) {
     const message = body.error?.message || `Meta Graph API ${response.status}`;
-    throw new Error(message);
+    const error = new Error(message);
+    error.status = response.status;
+    const retryAfter = Number(response.headers?.get?.("retry-after") || 0);
+    if (Number.isFinite(retryAfter) && retryAfter > 0) error.retryAfterSeconds = retryAfter;
+    throw error;
   }
   return body;
 }
@@ -11951,7 +12715,11 @@ async function instagramGraph(pathname, params = {}, accessToken = "", options =
   });
   const body = await readInstagramJson(response);
   if (instagramTokenRejected(body, response)) {
-    throw new Error(instagramProviderMessage(body, response.status, body ? `Instagram API ${response.status}` : "Instagram returned an unusable response."));
+    const error = new Error(instagramProviderMessage(body, response.status, body ? `Instagram API ${response.status}` : "Instagram returned an unusable response."));
+    error.status = response.status;
+    const retryAfter = Number(response.headers?.get?.("retry-after") || 0);
+    if (Number.isFinite(retryAfter) && retryAfter > 0) error.retryAfterSeconds = retryAfter;
+    throw error;
   }
   if (pathname === "/me") return unwrapInstagramMePayload(body || {});
   return body;
@@ -14041,15 +14809,17 @@ async function loadCueEngineEvents(model = {}, session = null) {
 function cueEngineContext(model = {}, events = []) {
   const metrics = workspaceAnalyticsMetrics(model);
   const liveMetrics = liveTimestampedMetrics(metrics);
+  const commerceDigest = publicCommerceDigest(model.commerceDigest);
   const signal = computeSignalScore({
     accounts: model.connectedAccounts || [],
     metrics,
-    events
+    events,
+    commerceDigest
   });
   const digest = signal.digest || buildAudienceVoiceDigest(events);
   const profile = workspaceProfileFromModel(model);
-  const evidenceHash = computeEvidenceHash({ profile, liveMetrics, digest });
-  return { metrics, liveMetrics, signal, digest, profile, evidenceHash };
+  const evidenceHash = computeEvidenceHash({ profile, liveMetrics, digest, commerceDigest });
+  return { metrics, liveMetrics, signal, digest, profile, evidenceHash, commerceDigest };
 }
 
 async function casUpdateDedicatedElevenlabsTtsUsage(workspaceId, mutator) {
@@ -19253,7 +20023,7 @@ function publicModel(model, session = null) {
     }
     safe.deviceSessions = publicDeviceSessions(model, userId);
     safe.billing = publicBilling(safe.billing);
-    safe.analytics = buildGrowthAnalytics(safe);
+    safe.analytics = mergedWorkspaceAnalytics({ ...safe, analytics: model.analytics, providerLiveMetrics: model.providerLiveMetrics });
     if (!safe.connectedAccounts?.some(account => ["meta", "facebook", "instagram"].includes(account.platform))) {
       safe.metaConnection = null;
       safe.metaHealth = null;
@@ -19517,6 +20287,10 @@ function mergePublicModelUpdate(incoming, existing, user = null) {
   else delete merged.openaiUsage;
   if (Array.isArray(existing.responseEvents)) merged.responseEvents = existing.responseEvents;
   else delete merged.responseEvents;
+  if (Array.isArray(existing.providerLiveMetrics)) merged.providerLiveMetrics = existing.providerLiveMetrics;
+  else delete merged.providerLiveMetrics;
+  if (existing.commerceDigest && typeof existing.commerceDigest === "object") merged.commerceDigest = existing.commerceDigest;
+  else delete merged.commerceDigest;
   normalizeLegacyManychatWorkspace(merged);
   return merged;
 }
@@ -24079,9 +24853,15 @@ async function submitTikTokHostedMedia(account, input = {}) {
   const mode = input.mode === "direct" ? "direct" : "draft";
   if (!caption) throw new Error("TikTok caption is required.");
   if (!videoUrl && !photoUrls.length) throw new Error("TikTok publishing requires a hosted video or photo URL.");
+  const privacy = tiktokPrivacyChoice(input.privacyLevel, { required: mode === "direct" });
+  if (!privacy.ok) {
+    const error = new Error(privacy.error);
+    error.status = privacy.status;
+    throw error;
+  }
   const postInfo = {
     title: caption.slice(0, 2200),
-    privacy_level: input.privacyLevel || "SELF_ONLY",
+    privacy_level: privacy.privacyLevel || "SELF_ONLY",
     disable_comment: Boolean(input.disableComment),
     disable_duet: Boolean(input.disableDuet),
     disable_stitch: Boolean(input.disableStitch)
@@ -24444,8 +25224,10 @@ async function attemptQueuedVariantPublish(model, item, options = {}) {
       const account = selectedProviderAccount(model, "tiktok", options.user || null);
       if (!account || !isRealConnectedAccount(account) || !tokenForTikTokAccount(account)) return publishBlocked("tiktok", item, "Connect TikTok OAuth before Social Cues can publish or upload drafts to TikTok.", { connectRoute: "/api/oauth/tiktok/start" });
       const mode = item.variant.tiktokPublishMode === "draft" ? "draft" : hasAnyScope(account, ["video.publish"]) ? "direct" : "draft";
-      if (!live) return { ok: true, provider: "tiktok", dryRun: true, account: publicAccount(account), wouldSubmit: { caption: textValue, videoUrl, mode, privacyLevel: item.variant.privacyLevel || "SELF_ONLY" }, ...base };
-      const submission = await submitTikTokHostedMedia(account, { caption: textValue, videoUrl, mode, privacyLevel: item.variant.privacyLevel || "SELF_ONLY", disableComment: item.variant.disableComment, disableDuet: item.variant.disableDuet, disableStitch: item.variant.disableStitch });
+      const privacy = tiktokPrivacyChoice(item.variant.privacyLevel, { required: mode === "direct" });
+      if (!privacy.ok) return publishBlocked("tiktok", item, privacy.error);
+      if (!live) return { ok: true, provider: "tiktok", dryRun: true, account: publicAccount(account), wouldSubmit: { caption: textValue, videoUrl, mode, privacyLevel: privacy.privacyLevel || item.variant.privacyLevel || "" }, ...base };
+      const submission = await submitTikTokHostedMedia(account, { caption: textValue, videoUrl, mode, privacyLevel: privacy.privacyLevel, disableComment: item.variant.disableComment, disableDuet: item.variant.disableDuet, disableStitch: item.variant.disableStitch });
       return { ok: true, provider: "tiktok", dryRun: false, submissionOnly: true, account: publicAccount(account), response: submission.response, publishId: submission.publishId, mode, endpoint: submission.endpoint, ...base };
     }
 
@@ -26594,8 +27376,11 @@ async function route(req, res) {
         await saveModel(model);
       }
       const commentToDm = await applyCommentToDmWebhookEvent(payload);
+      const cache = requestModelContext.getStore();
+      if (cache) cache.modelPromise = null;
+      const audienceComments = await persistWebhookCommentEvents(payload);
       await completeDurableWebhookEvent("meta", durableEvent);
-      return json(res, 200, { ok: true, received: true, commentToDm });
+      return json(res, 200, { ok: true, received: true, commentToDm, audienceComments });
     } catch (error) {
       await completeDurableWebhookEvent("meta", durableEvent, error.message).catch(() => {});
       return json(res, 500, { ok: false, error: "Meta webhook event could not be synchronized. Meta should retry." });
@@ -30126,6 +30911,13 @@ async function route(req, res) {
     if (!session) return json(res, 401, { ok: false, error: "Sign in before loading the Audience Cue Engine Signal Score." });
     const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
     if (session?.user) ensureUserWorkspace(model, session.user);
+    if (session?.user) {
+      const previousDigestAt = model.commerceDigest?.observedAt || "";
+      await collectCommerceDigestForWorkspace(model, session.user).catch(() => null);
+      if (model.commerceDigest && model.commerceDigest.observedAt !== previousDigestAt) {
+        await saveModelForUser(model, session.user).catch(() => null);
+      }
+    }
     const events = await loadCueEngineEvents(model, session);
     const context = cueEngineContext(model, events);
     refreshSessionCookieIfNeeded(res, session);
@@ -30142,6 +30934,7 @@ async function route(req, res) {
         eventCount: context.digest.eventCount
       },
       evidenceHash: context.evidenceHash,
+      commerceDigest: context.commerceDigest,
       brief: publicAudienceIntelligence(model.audienceIntelligence) || null
     });
   }
@@ -30271,7 +31064,8 @@ async function route(req, res) {
           profile: context.profile,
           liveMetrics: context.liveMetrics,
           digest: context.digest,
-          signal: context.signal
+          signal: context.signal,
+          commerceDigest: context.commerceDigest
         }))
       });
       const usageRecord = recordOpenaiUsage(model, session, "audience-brief", generated.result);
@@ -30559,7 +31353,7 @@ async function route(req, res) {
       }
       results.push(result);
     }
-    model.analytics = buildGrowthAnalytics(model);
+    model.analytics = mergedWorkspaceAnalytics(model);
     bankAnalyticsSnapshot(model, model.analytics, session, live ? "publish-due-live-attempt" : "publish-due-dry-run", {
       publishIdempotencyKeys: results
         .filter(result => result.ok && result.dryRun === false && result.idempotencyKey)
@@ -34568,7 +35362,7 @@ async function route(req, res) {
       diagnostic,
       accounts: accounts.map(publicMetaAccount),
       capabilities: inspection.capabilityMatrix || metaCapabilityMatrix(model),
-      analytics: session?.user ? buildGrowthAnalytics(publicModel(model, session)) : model.analytics
+      analytics: session?.user ? mergedWorkspaceAnalytics(publicModel(model, session)) : model.analytics
     });
   }
 
@@ -34709,6 +35503,17 @@ async function route(req, res) {
     const period = url.searchParams.get("period") || "day";
     try {
       const body = await metaGraph(`/${page.providerAccountId}/insights`, { metric, period }, token);
+      const observedAt = new Date().toISOString();
+      const liveRows = [];
+      for (const row of body.data || []) {
+        const value = insightMetricValue(row);
+        if (row.name === "page_follows") liveRows.push(liveMetric({ label: "Facebook Page follows", value, source: "Facebook Page insights follows", observedAt }));
+        if (row.name === "page_post_engagements") liveRows.push(liveMetric({ label: "Facebook Page engagement", value, source: "Facebook Page insights engagement", observedAt }));
+      }
+      if (liveRows.filter(Boolean).length) {
+        rememberProviderLiveMetrics(model, liveRows.filter(Boolean));
+        if (session?.user) await saveModelForUser(model, session.user);
+      }
       return json(res, 200, {
         ok: true,
         page: publicMetaAccount(page),
@@ -34742,6 +35547,17 @@ async function route(req, res) {
     const metricType = url.searchParams.get("metric_type") || "";
     try {
       const result = await fetchInstagramAccountInsights(ig, { metric, period, metricType });
+      const observedAt = new Date().toISOString();
+      const liveRows = [];
+      for (const row of result.insights || []) {
+        const value = insightMetricValue(row);
+        if (row.name === "reach") liveRows.push(liveMetric({ label: "Instagram reach", value, source: "Instagram insights reach", observedAt }));
+        if (row.name === "profile_views") liveRows.push(liveMetric({ label: "Instagram profile views", value, source: "Instagram insights profile views", observedAt }));
+      }
+      if (liveRows.filter(Boolean).length) {
+        rememberProviderLiveMetrics(model, liveRows.filter(Boolean));
+        if (session?.user) await saveModelForUser(model, session.user);
+      }
       return json(res, 200, {
         ok: true,
         account: publicMetaAccount(ig),
@@ -35250,6 +36066,8 @@ async function route(req, res) {
         requiredScopes: mode === "direct" ? ["video.publish"] : ["video.upload"]
       });
     }
+    const privacy = tiktokPrivacyChoice(input.privacyLevel || input.privacy_level, { required: mode === "direct" });
+    if (!privacy.ok) return json(res, privacy.status, { ok: false, error: privacy.error });
     if (input.live !== true) {
       return json(res, 200, {
         ok: true,
@@ -35261,13 +36079,18 @@ async function route(req, res) {
           caption,
           videoUrl: videoUrl || null,
           photoUrls,
-          privacyLevel: input.privacyLevel || "SELF_ONLY",
+          privacyLevel: privacy.privacyLevel || "",
           commentDisabled: Boolean(input.disableComment)
         },
         liveSubmitRequires: "Send { live: true } only after explicit user approval and TikTok scope review."
       });
     }
-    const submission = await submitTikTokHostedMedia(account, { ...input, caption, videoUrl, photoUrls, mode });
+    let submission;
+    try {
+      submission = await submitTikTokHostedMedia(account, { ...input, caption, videoUrl, photoUrls, mode, privacyLevel: privacy.privacyLevel });
+    } catch (error) {
+      return json(res, error.status || 502, { ok: false, error: error.message || "TikTok publish failed." });
+    }
     const receipt = tiktokPublishReceipt(submission.response, submission.publishId);
     const liveAccount = (model.connectedAccounts || []).find(item =>
       item.platform === "tiktok"
@@ -35720,6 +36543,183 @@ async function route(req, res) {
       user,
       use: "X identity reads prove the connected OAuth token and supply profile metrics for campaign narrative and response planning."
     });
+  }
+
+  if (url.pathname === "/api/meta/instagram/comments" && req.method === "GET") {
+    const sharedModel = await getModel();
+    const session = await entitledSessionFromRequest(sharedModel, req);
+    if ((runtimeMode === "vercel" || localWorkspacePersistence) && !session) return appAccessRequiredResponse(res);
+    const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    const gate = metaGate(model, "instagram_comments", { platform: "instagram" });
+    if (!gate.ready) return respondGate(res, gate);
+    const account = selectedProviderAccount(model, "instagram", session?.user || null);
+    if (!account || !isRealConnectedAccount(account)) {
+      return json(res, 409, { ok: false, error: "Connect Instagram before Social Cues can read comments.", connectRoute: "/api/oauth/instagram/start" });
+    }
+    try {
+      const collected = await collectInstagramComments(model, session?.user || null, account);
+      return json(res, 200, {
+        ok: true,
+        provider: "instagram",
+        account: publicMetaAccount(account),
+        comments: collected.comments,
+        stored: collected.events.length,
+        observedAt: new Date().toISOString()
+      });
+    } catch (error) {
+      return json(res, 502, { ok: false, provider: "instagram", error: error.message, account: publicMetaAccount(account) });
+    }
+  }
+
+  if (url.pathname === "/api/meta/facebook/comments" && req.method === "GET") {
+    const sharedModel = await getModel();
+    const session = await entitledSessionFromRequest(sharedModel, req);
+    if ((runtimeMode === "vercel" || localWorkspacePersistence) && !session) return appAccessRequiredResponse(res);
+    const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    const account = selectedProviderAccount(model, "facebook", session?.user || null);
+    if (!account || !hasAnyScope(account, ["pages_read_user_content"])) {
+      return respondGate(res, metaGate(model, "facebook_comment_moderation", { platform: "facebook" }));
+    }
+    try {
+      const collected = await collectFacebookComments(model, session?.user || null, account);
+      return json(res, 200, {
+        ok: true,
+        provider: "facebook",
+        account: publicMetaAccount(account),
+        comments: collected.comments,
+        stored: collected.events.length,
+        observedAt: new Date().toISOString()
+      });
+    } catch (error) {
+      return json(res, 502, { ok: false, provider: "facebook", error: error.message, account: publicMetaAccount(account) });
+    }
+  }
+
+  if (url.pathname === "/api/bluesky/notifications" && req.method === "GET") {
+    const sharedModel = await getModel();
+    const session = await entitledSessionFromRequest(sharedModel, req);
+    if ((runtimeMode === "vercel" || localWorkspacePersistence) && !session) return appAccessRequiredResponse(res);
+    const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    let account = null;
+    try {
+      account = await usableBlueskyAccount(model, { refresh: true, user: session?.user || null });
+    } catch (error) {
+      return json(res, 409, { ok: false, error: `Reconnect Bluesky OAuth before Social Cues can read notifications. ${error.message}`, connectRoute: "/api/oauth/bluesky/start" });
+    }
+    if (!account || !isRealConnectedAccount(account)) {
+      return json(res, 409, { ok: false, error: "Connect Bluesky OAuth before Social Cues can read notifications.", connectRoute: "/api/oauth/bluesky/start" });
+    }
+    try {
+      const collected = await collectBlueskyNotifications(model, session?.user || null, account);
+      return json(res, 200, {
+        ok: true,
+        provider: "bluesky",
+        account: publicAccount(account),
+        notifications: collected.notifications,
+        stored: collected.events.length,
+        engagement: collected.engagement,
+        observedAt: new Date().toISOString()
+      });
+    } catch (error) {
+      const failure = sanitizeBlueskyOAuthError(error);
+      return json(res, failure.status === 400 ? 502 : failure.status, { ok: false, error: failure.error });
+    }
+  }
+
+  if (url.pathname === "/api/mastodon/notifications" && req.method === "GET") {
+    const sharedModel = await getModel();
+    const session = await entitledSessionFromRequest(sharedModel, req);
+    if ((runtimeMode === "vercel" || localWorkspacePersistence) && !session) return appAccessRequiredResponse(res);
+    const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    const account = usableProviderAccount(model, "mastodon", { user: session?.user || null });
+    if (!account || !isRealConnectedAccount(account) || !tokenForMastodonAccount(account) || !account.instanceOrigin) {
+      return json(res, 409, { ok: false, error: "Connect Mastodon OAuth before Social Cues can read notifications.", connectRoute: "/api/oauth/mastodon/start" });
+    }
+    try {
+      const collected = await collectMastodonNotifications(model, session?.user || null, account);
+      return json(res, 200, {
+        ok: true,
+        provider: "mastodon",
+        account: publicAccount(account),
+        notifications: collected.notifications,
+        stored: collected.events.length,
+        observedAt: new Date().toISOString()
+      });
+    } catch (error) {
+      const failure = sanitizeMastodonOAuthError(error);
+      return json(res, failure.status === 400 ? 502 : failure.status, { ok: false, error: failure.error });
+    }
+  }
+
+  if (url.pathname === "/api/bluesky/reply" && req.method === "POST") {
+    const input = await bodyJson(req);
+    const sharedModel = await getModel();
+    const session = await hostedWriteRequiresSession(req, sharedModel);
+    if (!session) return json(res, 401, { ok: false, error: "Sign in before previewing or sending a Bluesky reply." });
+    const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    const account = await usableBlueskyAccount(model, { refresh: true, user: session.user });
+    if (!account || !isRealConnectedAccount(account)) {
+      return json(res, 409, { ok: false, error: "Connect Bluesky OAuth before Social Cues can reply.", connectRoute: "/api/oauth/bluesky/start" });
+    }
+    const textValue = String(input.text || input.message || "").trim();
+    const parent = input.parent && typeof input.parent === "object" ? input.parent : { uri: input.parentUri || input.uri || "", cid: input.parentCid || input.cid || "" };
+    const root = input.root && typeof input.root === "object" ? input.root : { uri: input.rootUri || parent.uri, cid: input.rootCid || parent.cid };
+    if (!textValue || !parent.uri || !parent.cid) return json(res, 400, { ok: false, error: "Reply text and parent uri/cid are required." });
+    const payload = { text: textValue, reply: { root, parent } };
+    if (input.live !== true) return json(res, 200, { ok: true, dryRun: true, provider: "bluesky", account: publicAccount(account), wouldPost: payload });
+    if (input.approved !== true && input.confirm !== "SEND_BLUESKY_REPLY") {
+      return json(res, 409, { ok: false, error: "Set approved:true or confirm:SEND_BLUESKY_REPLY before sending the reply.", wouldPost: payload });
+    }
+    try {
+      const posted = await createBlueskyReply({
+        pdsUrl: account.pdsUrl,
+        did: account.providerAccountId,
+        accessToken: tokenForBlueskyAccount(account),
+        privateJwk: dpopKeyForBlueskyAccount(account, model, session.user || {}),
+        text: textValue,
+        root,
+        parent,
+        fetchImpl: (...args) => fetch(...args)
+      });
+      return json(res, 200, { ok: true, dryRun: false, provider: "bluesky", response: posted, providerPostId: posted.uri });
+    } catch (error) {
+      const failure = sanitizeBlueskyOAuthError(error);
+      return json(res, failure.status === 400 ? 502 : failure.status, { ok: false, error: failure.error });
+    }
+  }
+
+  if (url.pathname === "/api/mastodon/reply" && req.method === "POST") {
+    const input = await bodyJson(req);
+    const sharedModel = await getModel();
+    const session = await hostedWriteRequiresSession(req, sharedModel);
+    if (!session) return json(res, 401, { ok: false, error: "Sign in before previewing or sending a Mastodon reply." });
+    const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    const account = usableProviderAccount(model, "mastodon", { user: session.user });
+    if (!account || !isRealConnectedAccount(account)) {
+      return json(res, 409, { ok: false, error: "Connect Mastodon OAuth before Social Cues can reply.", connectRoute: "/api/oauth/mastodon/start" });
+    }
+    const textValue = String(input.text || input.status || input.message || "").trim();
+    const inReplyToId = String(input.inReplyToId || input.in_reply_to_id || input.statusId || "").trim();
+    if (!textValue || !inReplyToId) return json(res, 400, { ok: false, error: "Reply text and in_reply_to_id are required." });
+    const payload = { status: textValue, in_reply_to_id: inReplyToId, visibility: input.visibility || "public" };
+    if (input.live !== true) return json(res, 200, { ok: true, dryRun: true, provider: "mastodon", account: publicAccount(account), wouldPost: payload });
+    if (input.approved !== true && input.confirm !== "SEND_MASTODON_REPLY") {
+      return json(res, 409, { ok: false, error: "Set approved:true or confirm:SEND_MASTODON_REPLY before sending the reply.", wouldPost: payload });
+    }
+    try {
+      const posted = await createMastodonStatus({
+        instanceOrigin: account.instanceOrigin,
+        accessToken: tokenForMastodonAccount(account),
+        status: textValue,
+        visibility: input.visibility || "public",
+        inReplyToId,
+        fetchImpl: (...args) => fetch(...args)
+      });
+      return json(res, 200, { ok: true, dryRun: false, provider: "mastodon", response: posted, providerPostId: String(posted.id) });
+    } catch (error) {
+      const failure = sanitizeMastodonOAuthError(error);
+      return json(res, failure.status === 400 ? 502 : failure.status, { ok: false, error: failure.error });
+    }
   }
 
   if (url.pathname === "/api/bluesky/account" && req.method === "GET") {
@@ -36314,10 +37314,22 @@ async function route(req, res) {
     const breakdown = String(url.searchParams.get("breakdown") || "").trim();
     if (["country", "city", "age", "gender"].includes(breakdown)) params.breakdown = breakdown;
     const result = await threadsApi(`/${account.providerAccountId}/threads_insights`, params, accessToken);
+    const observedAt = new Date().toISOString();
+    const liveRows = [];
+    for (const row of result.data || []) {
+      const value = insightMetricValue(row);
+      if (row.name === "views") liveRows.push(liveMetric({ label: "Threads views", value, source: "Threads insights views", observedAt }));
+      if (row.name === "likes") liveRows.push(liveMetric({ label: "Threads likes", value, source: "Threads insights likes", observedAt }));
+      if (row.name === "replies") liveRows.push(liveMetric({ label: "Threads replies", value, source: "Threads insights replies", observedAt }));
+    }
+    if (session?.user && liveRows.filter(Boolean).length) {
+      rememberProviderLiveMetrics(context.model, liveRows.filter(Boolean));
+      await saveModelForUser(context.model, session.user);
+    }
     return json(res, 200, {
       ok: true,
       live: true,
-      observedAt: new Date().toISOString(),
+      observedAt,
       source: "Threads Insights API",
       provider: "threads",
       account: publicAccount(account),
@@ -36723,7 +37735,8 @@ async function route(req, res) {
       return json(res, 401, { ok: false, error: "Sign in before refreshing workspace analytics." });
     }
     const model = await modelForSession(session, sharedModel);
-    model.analytics = buildGrowthAnalytics(model);
+    await collectAudienceSignalsForWorkspace(model, session.user).catch(() => null);
+    model.analytics = mergedWorkspaceAnalytics(model);
     const snapshot = bankAnalyticsSnapshot(model, model.analytics, session, "manual-analyze");
     const providerState = bankProviderStateSnapshot(model, session, "manual-analyze");
     await saveModelForUser(model, session.user);

@@ -126,7 +126,17 @@ function publicProduct(product = {}) {
   };
 }
 
+function publicLineItem(item = {}) {
+  return {
+    productId: item.product_id ?? item.productId ?? null,
+    name: item.name || "",
+    quantity: Number(item.quantity || 0) || 0,
+    total: item.total || ""
+  };
+}
+
 function publicOrder(order = {}) {
+  const lineItems = Array.isArray(order.line_items) ? order.line_items.map(publicLineItem) : [];
   return {
     id: order.id ?? null,
     number: order.number || "",
@@ -135,7 +145,8 @@ function publicOrder(order = {}) {
     total: order.total || "",
     dateCreated: order.date_created || order.date_created_gmt || "",
     paymentMethodTitle: order.payment_method_title || "",
-    lineItemCount: Array.isArray(order.line_items) ? order.line_items.length : 0
+    lineItemCount: lineItems.length,
+    lineItems
   };
 }
 
@@ -166,15 +177,17 @@ export async function fetchWooCommerceOrders({
   consumerKey,
   consumerSecret,
   perPage = 20,
+  after = "",
+  before = "",
   fetchImpl = globalThis.fetch
 } = {}) {
-  const limit = Math.max(1, Math.min(Number(perPage) || 20, 50));
+  const limit = Math.max(1, Math.min(Number(perPage) || 20, 100));
   const { response, payload, origin } = await woocommerceGet({
     storeUrl,
     consumerKey,
     consumerSecret,
     pathname: "/wp-json/wc/v3/orders",
-    search: { per_page: limit },
+    search: { per_page: limit, after, before },
     fetchImpl
   });
   if (!response.ok || !Array.isArray(payload)) {
