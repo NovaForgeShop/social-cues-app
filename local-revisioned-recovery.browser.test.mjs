@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile, access } from "node:fs/promises";
 import path from "node:path";
 import { chromium } from "playwright";
 import { createLocalPilot, projectRoot } from "./scripts/run-local-pilot.mjs";
+import { fillOptionalOnboardingWebsite, reloadHydrated, waitForCompletedOnboarding } from "./scripts/browser-onboarding-helpers.mjs";
 
 const output = path.join(projectRoot, ".tmp", "p11-two-context-" + Date.now());
 await mkdir(output, { recursive: true });
@@ -15,6 +16,10 @@ const phase = label => { evidence.phases.push(label); console.log("P11 browser: 
 const email = "barton.cory.m+p11-" + randomUUID() + "@gmail.com", password = "Synthetic-only-" + randomUUID() + "!";
 let browser, ca, cb, a, b, failed;
 const settle = page => page.evaluate(async () => { await hostedModelSaveChain.catch(() => {}); });
+const reloadReady = async page => {
+  await reloadHydrated(page);
+  await page.waitForFunction(() => Boolean(model?.campaigns?.[0]));
+};
 const getModel = page => page.evaluate(async () => (await authedFetch("/api/model")).json());
 const choose = async (page, content) => {
   await page.locator('#nav [data-view="settings"]').click();
@@ -52,15 +57,15 @@ try {
   await a.locator("#nameInput").fill("Synthetic P11"); await a.locator("#emailInput").fill(email);
   await a.locator("#passwordInput").fill(password);
   await a.locator("#createBtn").click(); await a.waitForURL(/\/app/); await a.waitForLoadState("networkidle");
-  await a.locator("#businessNameInput").fill("Synthetic concurrency"); await a.locator("#onboardingMoreDetails > summary").click(); await a.locator("#websiteInput").fill("https://example.test/p11");
-  await a.locator("#completeOnboarding").click(); await a.waitForFunction(() => !document.body.classList.contains("onboarding-scene")); await settle(a);
+  await a.locator("#businessNameInput").fill("Synthetic concurrency"); await fillOptionalOnboardingWebsite(a, "https://example.test/p11");
+  await a.locator("#completeOnboarding").click(); await waitForCompletedOnboarding(a); await settle(a);
   await a.locator('#nav [data-view="studio"]').click(); await a.locator('[data-studio-mode="campaign"]').click();
   await a.locator("#newCampaign").click(); await a.locator("#campaignTitleInput").fill("Synthetic concurrent content");
   await a.locator("#briefInput").fill("baseline"); await a.locator("#saveCampaign").click(); await settle(a);
   await b.goto(pilot.url + "/portal?stay=1"); await b.locator("#emailInput").fill(email); await b.locator("#passwordInput").fill(password);
   await b.locator("#loginBtn").click(); await b.waitForURL(/\/app/); await b.waitForLoadState("networkidle");
   check((await getModel(b)).campaigns[0].brief === "baseline", "second signed-in browser sees saved baseline");
-  await a.reload({ waitUntil: "networkidle" });
+  await reloadReady(a);
   const file = await a.evaluate(() => ({ schemaVersion: recoverySchema, content: recoveryContent({ schemaVersion: recoverySchema, content: model }) }));
   const workspaceId = (await getModel(a)).workspace.id;
   phase("A reviewed recovery, B later save, A conflict");
@@ -80,7 +85,7 @@ try {
   await a.screenshot({ path: path.join(output, "conflict-mobile.png"), fullPage: true });
   await a.setViewportSize({ width: 1440, height: 1000 });
   await pilot.restart();
-  await b.reload({ waitUntil: "networkidle" });
+  await reloadReady(b);
   check((await getModel(b)).campaigns[0].brief === "B later saved edit", "B edit survives real process restart and fresh load");
   phase("explicit current-state review and second confirmation");
   await a.locator("#applyRecovery").click(); await state(a, "preview");
@@ -89,13 +94,13 @@ try {
   check(await diskBrief(workspaceId) === "baseline", "explicitly re-reviewed recovery commits");
   await a.locator("#cancelRecovery").click();
   phase("reverse ordering: B stale preview cannot overwrite A");
-  await b.reload({ waitUntil: "networkidle" }); await choose(b, file);
+  await reloadReady(b); await choose(b, file);
   await saveBrief(a, "A reverse winner");
   await b.locator("#applyRecovery").click(); await state(b, "conflict");
   check(await diskBrief(workspaceId) === "A reverse winner", "reverse ordering protects A");
   await b.locator("#cancelRecovery").click();
   phase("ordinary same-base editors preserve losing draft");
-  await a.reload({ waitUntil: "networkidle" }); await b.reload({ waitUntil: "networkidle" });
+  await reloadReady(a); await reloadReady(b);
   await saveBrief(a, "A normal winner"); await saveBrief(b, "B unsaved input");
   check(await diskBrief(workspaceId) === "A normal winner", "second ordinary editor conflicts");
   check(await b.evaluate(() => workspaceSaveState.blocked === "conflict" && workspaceSaveState.draft.campaigns[0].brief === "B unsaved input"), "losing editor retains its unsaved draft");
@@ -103,7 +108,7 @@ try {
   await b.waitForFunction(() => workspaceSaveState.blocked === "");
   check(await b.evaluate(() => model.campaigns[0].brief === "A normal winner"), "explicit ordinary review loads current content");
   phase("queued snapshots cannot adopt a later background-read revision");
-  await a.reload({ waitUntil: "networkidle" }); await b.reload({ waitUntil: "networkidle" });
+  await reloadReady(a); await reloadReady(b);
   await b.evaluate(() => {
     hostedModelSaveChain = new Promise(resolve => { window.releaseP11Queue = resolve; });
     const snapshot = sanitizedModelSnapshot(model); snapshot.campaigns[0].brief = "B queued obsolete snapshot";
@@ -124,11 +129,11 @@ try {
     return (await Promise.all([enqueueHostedModelSave(one), enqueueHostedModelSave(two)])).map(response => response.status);
   });
   check(ownResults.every(status => status === 200) && await diskBrief(workspaceId) === "own queued second", "own acknowledged revisions advance the existing queue");
-  await a.reload({ waitUntil: "networkidle" }); await saveBrief(a, "A later episode winner");
+  await reloadReady(a); await saveBrief(a, "A later episode winner");
   await saveBrief(b, "B new unsaved episode");
   check(await b.evaluate(() => workspaceSaveState.draft.campaigns[0].brief === "B new unsaved episode"), "new conflict captures the new draft rather than the previous episode");
   phase("injected lost response retries identical original request");
-  await b.reload({ waitUntil: "networkidle" }); await choose(b, file);
+  await reloadReady(b); await choose(b, file);
   await b.evaluate(() => {
     const original = window.fetch; let suppress = true;
     window.fetch = async (...args) => {

@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile, access } from "node:fs/promises";
 import path from "node:path";
 import { chromium, webkit } from "playwright";
 import { createLocalPilot, projectRoot } from "./scripts/run-local-pilot.mjs";
+import { fillOptionalOnboardingWebsite, reloadHydrated, waitForCompletedOnboarding } from "./scripts/browser-onboarding-helpers.mjs";
 
 const output = path.join(projectRoot, ".tmp", "p13-browser-" + Date.now());
 await mkdir(output, { recursive: true });
@@ -34,8 +35,8 @@ const signup = async (page, address, promo) => {
   await page.locator("#nameInput").fill("Synthetic P13"); await page.locator("#emailInput").fill(address);
   await page.locator("#passwordInput").fill(password); await page.locator("#promoInput").fill(promo);
   await page.locator("#createBtn").click(); await page.waitForURL(/\/app/); await page.waitForLoadState("networkidle");
-  await page.locator("#businessNameInput").fill("Synthetic CSV pilot"); await page.locator("#onboardingMoreDetails > summary").click(); await page.locator("#websiteInput").fill("https://example.test/p13");
-  await page.locator("#completeOnboarding").click(); await page.waitForFunction(() => !document.body.classList.contains("onboarding-scene")); await settle(page);
+  await page.locator("#businessNameInput").fill("Synthetic CSV pilot"); await fillOptionalOnboardingWebsite(page, "https://example.test/p13");
+  await page.locator("#completeOnboarding").click(); await waitForCompletedOnboarding(page); await settle(page);
 };
 let desktop, mobile, ca, cb, cc, a, b, c, failure;
 try {
@@ -115,7 +116,7 @@ try {
   check([receipt, zero].every(p => p.source === "manual" && p.schemaVersion === "social-cues.manual-proof.v1"), "manual provenance persisted");
 
   phase("reload duplicate exclusion, ordinary editing and explicit evidence preview");
-  await b.reload({ waitUntil: "networkidle" }); const duplicateBefore = await bytes(); await open(b, mixed);
+  await reloadHydrated(b); const duplicateBefore = await bytes(); await open(b, mixed);
   for (const index of [0, 1, 5, 6]) check(await b.locator('[data-csv-select="' + index + '"]').isDisabled(), "reload duplicate excluded " + index);
   check((await bytes()).equals(duplicateBefore), "repeat review cannot multiply records");
   await select(b, 7); await confirm(b); check((await current(b)).proof.length === imported.proof.length + 1, "new subset appends only remaining row");
@@ -131,7 +132,7 @@ try {
 
   phase("further-client conflict retains CSV and exact lost response retry reconciles");
   const conflictFile = await file("conflict.csv", [row("conflict")]); await open(b, conflictFile); await select(b, 0);
-  await a.reload({ waitUntil: "networkidle" }); await a.evaluate(async () => { activeCampaign().brief = "Further client winner"; await saveModel(); }); await settle(a);
+  await reloadHydrated(a); await a.evaluate(async () => { activeCampaign().brief = "Further client winner"; await saveModel(); }); await settle(a);
   const winner = await current(a); await b.locator("#confirmManualCsv").click(); await state(b, "conflict");
   equal((await current(a)).proof, winner.proof);
   check((await b.locator("#manualCsvRows").textContent()).includes("https://example.test/conflict"), "stale conflict retains original CSV");
@@ -193,7 +194,7 @@ try {
   await b.locator("#refreshManualCsv").click(); await state(b, "review"); await select(b, 0);
   await b.evaluate(() => { model.persistence.conditionalSave = false; renderManualCsv(); });
   check(await b.locator("#confirmManualCsv").isDisabled(), "missing conditional capability disables confirmation");
-  await b.locator("#cancelManualCsv").click(); await b.reload({ waitUntil: "networkidle" });
+  await b.locator("#cancelManualCsv").click(); await reloadHydrated(b);
   cc = await context(desktop, "C", { width: 1200, height: 900 }); c = await cc.newPage();
   await signup(c, "barton.cory.m+p13-other-" + randomUUID() + "@gmail.com", "");
   const otherBytes = await bytes(), otherPosts = evidence.requests.length; await open(c, mixed);
@@ -202,7 +203,7 @@ try {
   await c.locator("#cancelManualCsv").click();
 
   phase("server restart retains imported manual records and frozen snapshots");
-  const beforeRestart = await current(b); await pilot.restart(); await b.reload({ waitUntil: "networkidle" }); const afterRestart = await current(b);
+  const beforeRestart = await current(b); await pilot.restart(); await reloadHydrated(b); const afterRestart = await current(b);
   equal(afterRestart.proof, beforeRestart.proof); equal(afterRestart.campaigns, beforeRestart.campaigns); equal(afterRestart.publishQueue, beforeRestart.publishQueue);
   await open(b, conflictFile); check(await b.locator('[data-csv-select="0"]').isDisabled(), "restart reimport still detects saved exact receipt");
   await b.locator("#cancelManualCsv").click(); await results(a); await a.screenshot({ path: path.join(output, "results-desktop.png") });

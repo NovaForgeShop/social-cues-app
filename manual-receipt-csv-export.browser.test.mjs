@@ -7,6 +7,11 @@ import {
   createLocalPilot,
   projectRoot
 } from "./scripts/run-local-pilot.mjs";
+import {
+  fillOptionalOnboardingWebsite,
+  reloadHydrated,
+  waitForCompletedOnboarding
+} from "./scripts/browser-onboarding-helpers.mjs";
 
 const output = path.join(projectRoot, ".tmp", "p14-browser-" + Date.now());
 await mkdir(output, { recursive: true });
@@ -70,10 +75,9 @@ const signup = async (page, email, promo) => {
   await page.waitForURL(/\/app/);
   await page.waitForLoadState("networkidle");
   await page.locator("#businessNameInput").fill("Synthetic CSV export pilot");
-  await page.locator("#onboardingMoreDetails > summary").click();
-  await page.locator("#websiteInput").fill("https://example.test/p14");
+  await fillOptionalOnboardingWebsite(page, "https://example.test/p14");
   await page.locator("#completeOnboarding").click();
-  await page.waitForFunction(() => !document.body.classList.contains("onboarding-scene"));
+  await waitForCompletedOnboarding(page);
   await settle(page);
 };
 
@@ -274,7 +278,7 @@ try {
   await staleReceipt.locator("[data-csv-export-select]").check();
   const reviewedStatus = await b.locator("#manualCsvExportStatus").innerText();
   check(reviewedStatus.includes("Reviewed saved revision") && reviewedStatus.includes("Download uses this reviewed snapshot") && reviewedStatus.includes("refresh"), "review labels its saved snapshot and refresh requirement");
-  await a.reload({ waitUntil: "networkidle" });
+  await reloadHydrated(a);
   await a.evaluate(async ({ receiptUrl: targetUrl, updatedNote: note }) => {
     model.proof.find(item => item.postedUrl === targetUrl).note = note;
     await saveModel();
@@ -337,7 +341,7 @@ try {
   check((await b.locator("#manualCsvRows").innerText()).split("Exact existing manual record").length - 1 === 2, "both marked rows are identified as exact existing records");
   check((await bytes()).equals(beforeImportReview) && evidence.modelPosts.length === beforeImportPosts, "duplicate review writes nothing");
   await b.locator("#cancelManualCsv").click();
-  await b.reload({ waitUntil: "networkidle" });
+  await reloadHydrated(b);
   await openImport(b, downloadedCsv);
   check(await b.locator("[data-csv-select]:not(:disabled)").count() === 0, "reload preserves duplicate exclusion for the marked file");
   await b.locator("#cancelManualCsv").click();
@@ -395,7 +399,7 @@ try {
   await c.locator("#cancelManualCsvExport").click();
 
   phase("an earlier unknown save blocks review until the identical operation is reconciled");
-  await b.reload({ waitUntil: "networkidle" });
+  await reloadHydrated(b);
   const unknownStart = evidence.modelPosts.length;
   await b.evaluate(() => {
     const original = window.fetch;
@@ -460,14 +464,14 @@ try {
   phase("restart preserves manual facts and export behavior on desktop and mobile");
   const beforeRestart = await current(b);
   await pilot.restart();
-  await b.reload({ waitUntil: "networkidle" });
+  await reloadHydrated(b);
   const afterRestart = await current(b);
   equal(afterRestart.proof, beforeRestart.proof, "restart retains all proof records exactly");
   equal(afterRestart.campaigns, beforeRestart.campaigns, "restart retains campaigns and frozen evidence exactly");
   await openExport(b);
   check(await b.locator("[data-csv-export-row]").count() === 3 && (await exportRow(b, receiptUrl).innerText()).includes(updatedNote), "mobile review survives restart with the latest saved facts");
   await b.locator("#cancelManualCsvExport").click();
-  await a.reload({ waitUntil: "networkidle" });
+  await reloadHydrated(a);
   await openExport(a);
   check(await a.locator("[data-csv-export-row]").count() === 3, "desktop review exposes the same three eligible records");
   check(await a.locator("#manualCsvExportDialog .losing-footer button").evaluateAll(buttons => buttons.every(button => {
