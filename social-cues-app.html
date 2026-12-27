@@ -9565,8 +9565,12 @@
         const setupFields = await readRouteJson(setupFieldsResponse);
         const testPanel = await readRouteJson(testPanelResponse);
         const metaComments = await readRouteJson(metaCommentsResponse);
+        const instagramComments = await readRouteJson(instagramCommentsResponse);
+        const facebookComments = await readRouteJson(facebookCommentsResponse);
         const metaMessages = await readRouteJson(metaMessagesResponse);
         const youtubeComments = await readRouteJson(youtubeCommentsResponse);
+        const blueskyNotifications = await readRouteJson(blueskyNotificationsResponse);
+        const mastodonNotifications = await readRouteJson(mastodonNotificationsResponse);
         const threadsReactions = await readRouteJson(threadsReactionsResponse);
         const threadsInsights = await readRouteJson(threadsInsightsResponse);
         const xEngagement = await readRouteJson(xEngagementResponse);
@@ -9651,8 +9655,12 @@
           testPanel,
           reactionSurfaces: {
             metaComments,
+            instagramComments,
+            facebookComments,
             metaMessages,
             youtubeComments,
+            blueskyNotifications,
+            mastodonNotifications,
             threadsReactions,
             xEngagement,
             xEngagementLive,
