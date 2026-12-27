@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile, access } from "node:fs/promises";
 import path from "node:path";
 import { chromium, webkit } from "playwright";
 import { createLocalPilot, projectRoot } from "./scripts/run-local-pilot.mjs";
+import { fillOptionalOnboardingWebsite, reloadHydrated, waitForCompletedOnboarding } from "./scripts/browser-onboarding-helpers.mjs";
 
 const output = path.join(projectRoot, ".tmp", "p12-browser-" + Date.now());
 await mkdir(output, { recursive: true });
@@ -38,8 +39,8 @@ const signup = async (page, address, promo) => {
   await page.locator("#nameInput").fill("Synthetic P12"); await page.locator("#emailInput").fill(address);
   await page.locator("#passwordInput").fill(password); await page.locator("#promoInput").fill(promo);
   await page.locator("#createBtn").click(); await page.waitForURL(/\/app/); await page.waitForLoadState("networkidle");
-  await page.locator("#businessNameInput").fill("Synthetic P12 local pilot"); await page.locator("#onboardingMoreDetails > summary").click(); await page.locator("#websiteInput").fill("https://example.test/p12");
-  await page.locator("#completeOnboarding").click(); await page.waitForFunction(() => !document.body.classList.contains("onboarding-scene")); await settle(page);
+  await page.locator("#businessNameInput").fill("Synthetic P12 local pilot"); await fillOptionalOnboardingWebsite(page, "https://example.test/p12");
+  await page.locator("#completeOnboarding").click(); await waitForCompletedOnboarding(page); await settle(page);
 };
 try {
   await pilot.start(); desktop = await chromium.launch({ headless: true }); mobile = await webkit.launch({ headless: true });
@@ -78,7 +79,7 @@ try {
   const initial = await current(a), originalId = initial.activeCampaignId;
   await b.goto(pilot.url + "/portal?stay=1"); await b.locator("#emailInput").fill(email); await b.locator("#passwordInput").fill(password);
   await b.locator("#loginBtn").click(); await b.waitForURL(/\/app/); await b.waitForLoadState("networkidle");
-  await a.reload({ waitUntil: "networkidle" });
+  await reloadHydrated(a);
   phase("winner, losing text, read-only preview/cancel and mobile keyboard controls");
   await saveBrief(a, "Winner one remains intact");
   const losingText = ("LOSING TEXT <img src=x onerror=window.p12Executed=true>\n" + "Private synthetic campaign paragraph.\n".repeat(80)).trim().replace(/\s+/g, " ");
@@ -116,7 +117,7 @@ try {
   check(await b.locator("#campaignTitleInput").inputValue() === copied.title && await b.locator("#briefInput").inputValue() === losingText, "confirmed new draft opens in ordinary campaign editor");
 
   phase("further concurrent edit requires deliberate re-review; lost response retries one operation");
-  await a.reload({ waitUntil: "networkidle" }); await saveBrief(a, "Second saved winner"); await saveBrief(b, "Second losing copy"); await openRetained(b);
+  await reloadHydrated(a); await saveBrief(a, "Second saved winner"); await saveBrief(b, "Second losing copy"); await openRetained(b);
   const secondFile = await download(b, "second-campaign.json");
   await saveBrief(a, "Further concurrent winner"); const concurrent = await current(a), countBefore = concurrent.campaigns.length;
   await b.locator("#createLosingCampaign").click(); await modalState(b, "conflict");
@@ -144,14 +145,14 @@ try {
   const retried = evidence.requests.slice(requestStart);
   check(retried.length === 2 && retried[0].operationId === retried[1].operationId && retried[0].sha256 === retried[1].sha256, "unknown outcome retries the identical original request and operation ID");
   check((await current(b)).campaigns.filter(item => item.id === "camp-copy-" + secondFile.data.copyId).length === 1 && (await current(b)).campaigns.length === countBefore + 1, "retry creates no duplicate");
-  await b.reload({ waitUntil: "networkidle" }); const beforeDuplicate = await bytes();
+  await reloadHydrated(b); const beforeDuplicate = await bytes();
   await importFile(b, secondFile.path, "exists"); await create(b);
   check((await bytes()).equals(beforeDuplicate), "same downloaded intent after reload opens existing draft without creating or writing");
 
   phase("download survives reload and uses the same conditional creation workflow");
-  await a.reload({ waitUntil: "networkidle" }); await saveBrief(a, "Third saved winner"); await saveBrief(b, "Downloaded losing text after reload"); await openRetained(b);
+  await reloadHydrated(a); await saveBrief(a, "Third saved winner"); await saveBrief(b, "Downloaded losing text after reload"); await openRetained(b);
   const thirdFile = await download(b, "resume-campaign.json"); await b.locator("#cancelLosingCampaign").click();
-  await b.reload({ waitUntil: "networkidle" }); const beforeImport = await bytes();
+  await reloadHydrated(b); const beforeImport = await bytes();
   await importFile(b, thirdFile.path);
   check((await b.locator("#losingCampaignText").textContent()).includes("Downloaded losing text after reload") && (await bytes()).equals(beforeImport), "downloaded supported text reviews after reload without a write");
   await create(b);
@@ -159,12 +160,12 @@ try {
   check(finalModel.campaigns.find(item => item.id === lastId).brief === "Downloaded losing text after reload", "downloaded text creates its new editable draft");
   assert.deepEqual(finalModel.campaigns.find(item => item.id === originalId), winner.campaigns.find(item => item.id === originalId)); evidence.checks++;
   assert.deepEqual(finalModel.proof, winner.proof); evidence.checks++;
-  await a.reload({ waitUntil: "networkidle" }); await importFile(a, thirdFile.path, "exists");
+  await reloadHydrated(a); await importFile(a, thirdFile.path, "exists");
   await a.screenshot({ path: path.join(output, "review-desktop.png") }); await a.locator("#cancelLosingCampaign").click();
 
   for (const phaseName of ["review", "exists"]) {
     phase("P12-R1: delayed/lost normal save during " + phaseName + " cannot be bypassed or forgotten");
-    await a.reload({ waitUntil: "networkidle" }); await b.reload({ waitUntil: "networkidle" });
+    await reloadHydrated(a); await reloadHydrated(b);
     let raceFile = thirdFile;
     if (phaseName === "review") {
       await saveBrief(a, "P12-R1 saved before race"); await saveBrief(b, "P12-R1 retained losing campaign");
@@ -236,7 +237,7 @@ try {
   check((await c.locator("#losingCampaignStatus").textContent()).includes("different workspace") && await c.locator("#createLosingCampaign").isDisabled(), "cross-account workspace context rejects before creation");
   check((await bytes()).equals(otherBefore) && evidence.requests.length === postsBeforeOther, "cross-account rejection does not persist anything");
   const savedBeforeRestart = (await current(b)).campaigns.find(item => item.id === lastId);
-  await pilot.restart(); await b.reload({ waitUntil: "networkidle" });
+  await pilot.restart(); await reloadHydrated(b);
   assert.deepEqual((await current(b)).campaigns.find(item => item.id === lastId), savedBeforeRestart); evidence.checks++;
   check(await b.evaluate(() => localStorage.getItem(STORAGE_KEY) === null && localStorage.getItem(LEGACY_STORAGE_KEY) === null), "no private draft stored in browser model cache");
   await writeFile(path.join(pilot.dataDir, "pilot-access.json"), JSON.stringify({ email, password }, null, 2), { flag: "wx" });

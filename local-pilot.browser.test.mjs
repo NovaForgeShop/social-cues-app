@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { chromium, webkit } from "playwright";
 import { createLocalPilot, projectRoot } from "./scripts/run-local-pilot.mjs";
+import { fillOptionalOnboardingWebsite, reloadHydrated, waitForCompletedOnboarding } from "./scripts/browser-onboarding-helpers.mjs";
 import { parseCsv } from "./posting-pack.contract.test.mjs";
 import { project as recoveryContent } from "./content-recovery.contract.test.mjs";
 
@@ -107,11 +108,11 @@ export async function runPilotRehearsal() {
 
         step = "onboarding through controls";
         await page.locator("#businessNameInput").fill("Synthetic Pilot " + profile.name);
-        await page.locator("#onboardingMoreDetails > summary").click();
-        await page.locator("#websiteInput").fill("https://example.test/synthetic-pilot");
+        await fillOptionalOnboardingWebsite(page, "https://example.test/synthetic-pilot");
         await page.locator("[data-onboarding-platform][value=facebook]").check();
         await responseAfter("/api/model", () => page.locator("#completeOnboarding").click());
-        await page.waitForFunction(() => !document.body.classList.contains("onboarding-scene"));
+        await waitForCompletedOnboarding(page);
+        await page.evaluate(async () => { await hostedModelSaveChain.catch(() => {}); });
         check((await model()).onboarding.complete === true, "onboarding persisted by real model route");
         run.steps.push(step);
 
@@ -128,7 +129,7 @@ export async function runPilotRehearsal() {
           return { status: response.status, ok: response.ok, error: body.error || "" };
         });
         check(seed.ok, "authenticated E2E prerequisite: " + seed.status + " " + seed.error);
-        await page.reload({ waitUntil: "networkidle" });
+        await reloadHydrated(page);
         run.steps.push(step);
 
         step = "campaign creation and editing through controls";
@@ -247,6 +248,7 @@ export async function runPilotRehearsal() {
         await pilot.restart();
         page = await context.newPage();
         await page.goto(pilot.url + "/app", { waitUntil: "networkidle" });
+        await page.waitForFunction(() => hostedModelHydrated);
         await page.locator("#mobileViewSelect").waitFor({ state: "attached" });
         await navigate("proof");
         await page.locator("#manualProofList [data-edit-proof]").waitFor({ state: "visible" });
