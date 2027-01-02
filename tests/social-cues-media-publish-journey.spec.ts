@@ -1,4 +1,5 @@
 import { expect, test, type Page, type Response, type Route } from '@playwright/test';
+import { fillOptionalOnboardingWebsite, waitForCompletedOnboarding } from '../scripts/browser-onboarding-helpers.mjs';
 
 // This journey owns the synthetic upload boundary. A previously installed PWA
 // worker can satisfy the request before Playwright sees it, especially in WebKit.
@@ -104,9 +105,10 @@ async function createIsolatedWorkspace(page: Page, projectName: string): Promise
 
   await expect(page.locator('#onboarding')).toBeVisible();
   await page.locator('#businessNameInput').fill('Media Journey Brand');
-  await page.locator('#websiteInput').fill('https://socialcuesapp.com');
+  await fillOptionalOnboardingWebsite(page, 'https://socialcuesapp.com');
   await page.locator('[data-onboarding-platform][value="facebook"]').check();
   await page.locator('#completeOnboarding').click();
+  await waitForCompletedOnboarding(page);
   await expect(page.locator('body')).not.toHaveClass(/onboarding-scene/);
   const desktopReady = await page.locator('#nav').isVisible();
   const mobileReady = await page.locator('#mobileViewSelect').isVisible();
@@ -193,7 +195,9 @@ async function completeOnboardingIfVisible(page: Page) {
     await businessName.fill('Media Journey Brand');
   }
   const website = page.locator('#websiteInput');
-  if (await website.isVisible().catch(() => false)) {
+  if (await page.locator('#onboardingMoreDetails').count()) {
+    await fillOptionalOnboardingWebsite(page, 'https://socialcuesapp.com');
+  } else if (await website.isVisible().catch(() => false)) {
     await website.fill('https://socialcuesapp.com');
   }
   const facebook = page.locator('[data-onboarding-platform][value="facebook"]');
@@ -201,6 +205,7 @@ async function completeOnboardingIfVisible(page: Page) {
     await facebook.check();
   }
   await page.locator('#completeOnboarding').click();
+  await waitForCompletedOnboarding(page);
   await expect(page.locator('body')).not.toHaveClass(/onboarding-scene/);
 }
 
@@ -338,8 +343,8 @@ test('media selection reaches a durable provider handoff on desktop and mobile',
 
   await page.reload({ waitUntil: 'domcontentloaded' });
   await ensureAppShell(page, credentials);
-  await expect(page.locator('#socialAccountList [data-account-lane="facebook"]')).toContainText('Media Journey Page');
-  await expect(page.locator('#socialAccountList [data-account-lane="x"]')).toContainText('Media Journey X');
+  await expect(page.locator('#socialAccountList > .account-card-grid [data-account-lane="facebook"]')).toContainText('Media Journey Page');
+  await expect(page.locator('#socialAccountList > .account-card-grid [data-account-lane="x"]')).toContainText('Media Journey X');
   const seededModel = await sameOriginJson(page, '/api/model');
   expect(seededModel.body.connectedAccounts?.find((account: any) => account.platform === 'x')?.tokenStored).toBe(true);
   await openStudio(page, projectName);
@@ -350,6 +355,14 @@ test('media selection reaches a durable provider handoff on desktop and mobile',
   await page.locator('#quickPostCaptionInput').fill('Know the room before you speak. Create, schedule, conquer with Social Cues.');
   await page.locator('#quickPostDestinationInput').fill('https://socialcuesapp.com');
   await page.locator('#quickPostIncludeLinks').check();
+  const quickPostPlatform = page.locator('#quickPostPlatformInput');
+  if (await quickPostPlatform.locator('option[value="tiktok"]').count()) {
+    const previousPlatform = await quickPostPlatform.inputValue();
+    await quickPostPlatform.selectOption('tiktok');
+    await expect(page.locator('#quickPostTikTokPrivacy')).toBeVisible();
+    await page.locator('#quickPostTikTokPrivacySelect').selectOption('PUBLIC_TO_EVERYONE');
+    if (previousPlatform) await quickPostPlatform.selectOption(previousPlatform);
+  }
   const preparedSave = page.waitForResponse(response => snapshotHasQuickVariant(
     response,
     variant => variant.platform === 'facebook' && variant.status === 'draft' && variant.media?.assetId
