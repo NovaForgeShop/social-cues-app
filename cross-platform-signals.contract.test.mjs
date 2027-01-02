@@ -729,7 +729,9 @@ test("Meta Graph errors preserve HTTP status so 429 backoff can run", async () =
   assert.match(collector, /connected\.push\("woocommerce"\)/);
   assert.match(collector, /connected\.push\("etsy"\)/);
   assert.match(collector, /connected\.push\("patreon"\)/);
-  assert.match(collector, /if \(!hasCommerceAccount\) \{\s*model\.commerceDigest = null;/);
+  assert.match(collector, /if \(!hasCommerceAccount\) \{/);
+  assert.match(collector, /stores: \[\]/);
+  assert.match(collector, /topProducts: \[\]/);
   assert.doesNotMatch(collector, /if \(!hasCommerceAccount\) return model\.commerceDigest \|\| null;/);
   assert.doesNotMatch(collector, /catch\(\(\) => \(\{ orders: \[\] \}\)\)/);
   assert.doesNotMatch(collector, /sources\.etsy = \{ receipts: \[\] \}/);

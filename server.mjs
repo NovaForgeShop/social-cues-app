@@ -7458,8 +7458,28 @@ async function collectCommerceDigestForWorkspace(model, user) {
     && (!user?.id || ownedByUser(account, user.id))
   );
   if (!hasCommerceAccount) {
-    model.commerceDigest = null;
-    return null;
+    const digest = model.commerceDigest;
+    const hasStaleCommerceEvidence = Boolean(
+      digest
+      && typeof digest === "object"
+      && (
+        (Array.isArray(digest.stores) && digest.stores.length)
+        || (Array.isArray(digest.topProducts) && digest.topProducts.length)
+        || Number(digest.memberships?.activePatrons) > 0
+        || Number(digest.memberships?.newPatrons7d) > 0
+        || Number(digest.memberships?.cancelled7d) > 0
+      )
+    );
+    if (hasStaleCommerceEvidence) {
+      model.commerceDigest = {
+        windowDays: 7,
+        stores: [],
+        topProducts: [],
+        memberships: { activePatrons: 0, newPatrons7d: 0, cancelled7d: 0 },
+        observedAt: new Date().toISOString()
+      };
+    }
+    return model.commerceDigest || null;
   }
   if (commerceDigestIsFresh(model.commerceDigest)) return model.commerceDigest;
   const now = Date.now();
@@ -30915,9 +30935,9 @@ async function route(req, res) {
     const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
     if (session?.user) ensureUserWorkspace(model, session.user);
     if (session?.user) {
-      const previousDigestJson = JSON.stringify(model.commerceDigest || null);
+      const previousDigestAt = model.commerceDigest?.observedAt || "";
       await collectCommerceDigestForWorkspace(model, session.user).catch(() => null);
-      if (JSON.stringify(model.commerceDigest || null) !== previousDigestJson) {
+      if (model.commerceDigest && model.commerceDigest.observedAt !== previousDigestAt) {
         await saveModelForUser(model, session.user).catch(() => null);
       }
     }
