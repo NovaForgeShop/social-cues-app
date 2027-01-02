@@ -141,10 +141,10 @@ HW-015|localSaveModel|call|a3651a74f5b0f663315e7c5b|LOCAL
 HW-016|localSaveModel|call|f392a9f4940815816c98302e|HOSTED_FALLBACK
 HW-017|localSaveModel|call|12038f804ed7b3c07429f668|HOSTED_FALLBACK
 HW-018|saveModelForUser|definition|e5d754d1f3ffeceee70e814c|DEF
-HW-019|mirrorWorkspaceModel|call|8ad6e50c2d22eef48d8749eb|AUTH
-HW-020|saveModel|call|c00a8db48a370c784a767089|AUTH
-HW-021|saveModel|call|0c1bf21f2253fbb01b5e2eaa|AUTH
-HW-022|mirrorWorkspaceModel|call|5d76abb0ef1c892a459119d3|AUTH
+HW-019|mirrorWorkspaceModel|call|c06d7f8d030114f35fc32aba|DELETE
+HW-020|saveModel|call|ef67850bade7db5ece084d3f|DELETE
+HW-021|saveModel|call|ef38c7f4d95b3526717382e2|DELETE
+HW-022|mirrorWorkspaceModel|call|99521884e306275fa283f1d6|DELETE
 HW-023|workspace_models.path|path|828cad51d261923719ad9f06|READ
 HW-024|saveModelForUser|call|d93c37bac0a0528258f11fa6|WORKER
 HW-025|saveModelForUser|call|78821fdacd2e525e2c8af09a|PROVIDER

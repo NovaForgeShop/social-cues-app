@@ -8817,7 +8817,7 @@ async function clearNormalizedProviderRowsForPlatform(user = {}, platform = "") 
 
 function mergeWorkspaceRuntimeFields(workspaceModel = {}, sharedModel = {}, user = {}) {
   const merged = JSON.parse(JSON.stringify(workspaceModel || {}));
-  for (const key of ["authUsers", "deviceSessions", "oauthStates", "oauthConsumedStates", "oauthEvents", "metaDeletionRequests"]) {
+  for (const key of ["authUsers", "deviceSessions", "oauthStates", "oauthConsumedStates", "oauthEvents", "metaDeletionRequests", "complianceRetentionRanAt"]) {
     if (sharedModel?.[key] !== undefined) merged[key] = cloneJson(sharedModel[key]);
   }
   copyRemoteMcpOAuthRegistryKeys(merged, sharedModel);
@@ -9226,6 +9226,11 @@ async function saveModelForUser(model, user = null) {
     // stored shared values unless this in-memory model already carries a
     // server-authored update for the same key.
     preserveRemoteMcpOAuthRegistryKeys(registry, storedRegistry, model);
+    if (storedRegistry.complianceRetentionRanAt !== undefined) {
+      registry.complianceRetentionRanAt = storedRegistry.complianceRetentionRanAt;
+    } else {
+      delete registry.complianceRetentionRanAt;
+    }
     await saveModel(registry);
     return workspaceModel;
   }
@@ -11985,17 +11990,37 @@ async function listHostedWorkspaceOwnerRows() {
   return rows;
 }
 
+function hostedOwnerMatchesWorkspace(owner = {}, workspaceRow = {}) {
+  const workspaceId = String(workspaceRow?.id || "");
+  const ownerUserId = String(workspaceRow?.owner_user_id || "");
+  if (!owner?.id || !workspaceId || !ownerUserId) return false;
+  if (workspaceModelIdForUser(owner) !== workspaceId) return false;
+  return [owner.id, owner.supabaseUserId].map(value => String(value || "")).includes(ownerUserId);
+}
+
+async function hostedWorkspaceOwnerRow(owner = {}) {
+  const workspaceId = workspaceModelIdForUser(owner);
+  if (!supabaseEnabled || !workspaceId) return null;
+  const rows = await optionalSupabaseRequest(`/workspaces?id=eq.${encodeURIComponent(workspaceId)}&select=id,owner_user_id&limit=1`);
+  return Array.isArray(rows) ? rows[0] || null : null;
+}
+
 async function complianceRetentionWorkspaceOwners(sharedModel = {}) {
   const users = (sharedModel.authUsers || []).filter(user => user?.id && !user.deletedAt);
   const owners = [];
   const seenWorkspaces = new Set();
+  const seenUsers = new Set();
   if (supabaseEnabled) {
     for (const row of await listHostedWorkspaceOwnerRows()) {
       const workspaceId = String(row?.id || "");
       if (!workspaceId || seenWorkspaces.has(workspaceId)) continue;
       seenWorkspaces.add(workspaceId);
       const owner = authUserMatchingOwnerId(users, row.owner_user_id);
-      if (owner) owners.push(owner);
+      if (!hostedOwnerMatchesWorkspace(owner, row)) continue;
+      const ownerKey = String(owner.id);
+      if (seenUsers.has(ownerKey)) continue;
+      seenUsers.add(ownerKey);
+      owners.push(owner);
     }
     return owners;
   }
@@ -12004,7 +12029,11 @@ async function complianceRetentionWorkspaceOwners(sharedModel = {}) {
     if (!workspaceId || seenWorkspaces.has(workspaceId)) continue;
     seenWorkspaces.add(workspaceId);
     const owner = authUserMatchingOwnerId(users, workspace.ownerUserId);
-    if (owner) owners.push(owner);
+    if (!owner) continue;
+    const ownerKey = String(owner.id);
+    if (seenUsers.has(ownerKey)) continue;
+    seenUsers.add(ownerKey);
+    owners.push(owner);
   }
   return owners;
 }
@@ -12034,9 +12063,10 @@ async function persistComplianceRetentionRanAt(ranAt) {
 async function runComplianceRetentionMaintenance() {
   const now = new Date();
   const seedModel = await getModel();
+  const storedRunMs = Date.parse(seedModel.complianceRetentionRanAt || "") || 0;
   const lastRunMs = Math.max(
     complianceRetentionLastRunMs,
-    Date.parse(seedModel.complianceRetentionRanAt || "") || 0
+    storedRunMs > now.getTime() ? 0 : storedRunMs
   );
   if (lastRunMs && now.getTime() - lastRunMs < COMPLIANCE_RETENTION_INTERVAL_MS) {
     return {
@@ -12064,6 +12094,10 @@ async function runComplianceRetentionMaintenance() {
   for (const owner of owners) {
     try {
       if (context) context.modelPromise = null;
+      if (supabaseEnabled) {
+        const workspaceRow = await hostedWorkspaceOwnerRow(owner);
+        if (!hostedOwnerMatchesWorkspace(owner, workspaceRow || {})) continue;
+      }
       const sharedModel = await getModel();
       const workspaceModel = await isolatedWorkspaceModelForUser(sharedModel, owner);
       const retention = purgeExpiredLocalAudienceData(workspaceModel, now.getTime());
@@ -20708,6 +20742,8 @@ function mergePublicModelUpdate(incoming, existing, user = null) {
     incoming[openaiCueSpendKey],
     existing[openaiCueSpendKey]
   );
+  if (existing.complianceRetentionRanAt) merged.complianceRetentionRanAt = existing.complianceRetentionRanAt;
+  else delete merged.complianceRetentionRanAt;
   merged.audienceIntelligence = retainServerOwnedAudienceIntelligence(
     incoming.audienceIntelligence,
     existing.audienceIntelligence

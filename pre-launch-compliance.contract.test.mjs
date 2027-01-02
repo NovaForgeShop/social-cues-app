@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import { once } from "node:events";
+import { createServer } from "node:http";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -737,6 +738,333 @@ test("retention processes each workspace as its owner even when a member is list
     assert.doesNotMatch(retentionFn, /for \(const user of users\)/);
   } finally {
     await stopChild(app.child);
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("POST /api/model cannot inject a future complianceRetentionRanAt", async () => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "social-cues-retention-tamper-"));
+  const app = await startApp(dataDir);
+  try {
+    const session = await signup(app.base, `barton.cory.m+retention-tamper-${Date.now()}@gmail.com`);
+    const headers = { Authorization: `Bearer ${session.session.token}`, "Content-Type": "application/json" };
+    const cron = await fetch(`${app.base}/api/cron/workers`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    assert.equal([200, 503].includes(cron.status), true, await cron.text() + app.output.text);
+    const before = await readDocument(dataDir);
+    const trustedRanAt = before.shared?.complianceRetentionRanAt;
+    assert.ok(trustedRanAt);
+
+    const loaded = await fetch(`${app.base}/api/model`, { headers });
+    const loadedBody = await loaded.json();
+    assert.equal(loaded.status, 200, JSON.stringify(loadedBody) + app.output.text);
+    const forged = await fetch(`${app.base}/api/model`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        operationId: `retention-tamper-${Date.now()}`,
+        expectedRevision: loadedBody.persistence?.revision,
+        kind: "model-save",
+        request: {
+          ...loadedBody,
+          complianceRetentionRanAt: "2099-01-01T00:00:00.000Z"
+        }
+      })
+    });
+    const forgedBody = await forged.json();
+    assert.equal(forged.status, 200, JSON.stringify(forgedBody) + app.output.text);
+    const after = await readDocument(dataDir);
+    assert.equal(after.shared?.complianceRetentionRanAt, trustedRanAt);
+    assert.notEqual(after.shared?.complianceRetentionRanAt, "2099-01-01T00:00:00.000Z");
+  } finally {
+    await stopChild(app.child);
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+const HOSTED_API_KEY = "compliance-hosted-retention-key";
+const HOSTED_WORKER_SECRET = "compliance-hosted-worker-secret";
+
+function hostedJson(res, status, body = null) {
+  const value = body === null ? "" : JSON.stringify(body);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(value)
+  });
+  res.end(value);
+}
+
+async function hostedReadJson(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  if (!chunks.length) return null;
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
+function hostedTable(state, table) {
+  if (!state.tables.has(table)) state.tables.set(table, []);
+  return state.tables.get(table);
+}
+
+function hostedFilterMatches(row, field, expression) {
+  const value = row?.[field];
+  if (expression.startsWith("eq.")) return String(value ?? "") === expression.slice(3);
+  if (expression.startsWith("in.(") && expression.endsWith(")")) {
+    const accepted = expression.slice(4, -1).split(",").map(item => item.replace(/^"|"$/g, ""));
+    return accepted.includes(String(value ?? ""));
+  }
+  return true;
+}
+
+function hostedFilteredRows(rows, url) {
+  const controls = new Set(["select", "order", "limit", "offset", "on_conflict"]);
+  const filtered = rows.filter(row => {
+    for (const [field, expression] of url.searchParams.entries()) {
+      if (controls.has(field) || field === "or") continue;
+      if (!hostedFilterMatches(row, field, expression)) return false;
+    }
+    return true;
+  });
+  const offset = Math.max(0, Number(url.searchParams.get("offset") || 0));
+  const limit = Math.max(0, Number(url.searchParams.get("limit") || filtered.length));
+  return filtered.slice(offset, offset + limit);
+}
+
+function hostedUpsertRows(state, table, input, url) {
+  const rows = hostedTable(state, table);
+  const incoming = Array.isArray(input) ? input : [input];
+  const conflict = (url.searchParams.get("on_conflict") || (table === "app_state" || table === "workspace_models" ? (table === "app_state" ? "id" : "workspace_id") : "id"))
+    .split(",")
+    .map(value => value.trim())
+    .filter(Boolean);
+  const saved = [];
+  for (const value of incoming.filter(Boolean)) {
+    const next = { ...value, id: value.id || crypto.randomUUID() };
+    const index = conflict.length
+      ? rows.findIndex(row => conflict.every(key => String(row?.[key] ?? "") === String(next?.[key] ?? "")))
+      : -1;
+    if (index >= 0) {
+      rows[index] = { ...rows[index], ...next };
+      saved.push(rows[index]);
+    } else {
+      rows.push(next);
+      saved.push(next);
+    }
+  }
+  return saved;
+}
+
+function createHostedMockSupabase() {
+  const state = { authUsers: new Map(), accessTokens: new Map(), tables: new Map() };
+  const server = createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url || "/", "http://127.0.0.1");
+      if (req.headers.apikey !== HOSTED_API_KEY) return hostedJson(res, 401, { message: "Contract API key required." });
+      if (url.pathname === "/auth/v1/signup" && req.method === "POST") {
+        const body = await hostedReadJson(req);
+        const email = String(body?.email || "").trim().toLowerCase();
+        const user = {
+          id: crypto.randomUUID(),
+          email,
+          password: String(body?.password || ""),
+          name: String(body?.data?.name || "Hosted tester"),
+          confirmedAt: new Date().toISOString(),
+          accessToken: `hosted-access-${crypto.randomBytes(18).toString("base64url")}`,
+          refreshToken: `hosted-refresh-${crypto.randomBytes(18).toString("base64url")}`
+        };
+        state.authUsers.set(email, user);
+        state.accessTokens.set(user.accessToken, user.id);
+        return hostedJson(res, 200, {
+          access_token: user.accessToken,
+          refresh_token: user.refreshToken,
+          expires_in: 3600,
+          token_type: "bearer",
+          user: {
+            id: user.id,
+            email: user.email,
+            email_confirmed_at: user.confirmedAt,
+            confirmed_at: user.confirmedAt,
+            user_metadata: { name: user.name }
+          }
+        });
+      }
+      if (url.pathname === "/auth/v1/user" && req.method === "GET") {
+        const token = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "");
+        const userId = state.accessTokens.get(token);
+        const user = [...state.authUsers.values()].find(item => item.id === userId);
+        if (!user) return hostedJson(res, 401, { message: "Invalid session." });
+        return hostedJson(res, 200, {
+          id: user.id,
+          email: user.email,
+          email_confirmed_at: user.confirmedAt,
+          confirmed_at: user.confirmedAt,
+          user_metadata: { name: user.name }
+        });
+      }
+      if (url.pathname === "/rest/v1/rpc/social_cues_claim_auth_rate_limit" && req.method === "POST") {
+        await hostedReadJson(req);
+        return hostedJson(res, 200, [{ allowed: true, remaining: 20, retry_after_seconds: 0 }]);
+      }
+      if (url.pathname.startsWith("/rest/v1/")) {
+        const table = url.pathname.slice("/rest/v1/".length).split("/")[0];
+        const rows = hostedTable(state, table);
+        if (req.method === "GET") return hostedJson(res, 200, hostedFilteredRows(rows, url));
+        if (req.method === "POST") {
+          const body = await hostedReadJson(req);
+          return hostedJson(res, 201, hostedUpsertRows(state, table, body, url));
+        }
+        if (req.method === "PATCH") {
+          const body = await hostedReadJson(req);
+          const matches = new Set(hostedFilteredRows(rows, url));
+          const updated = [];
+          rows.forEach((row, index) => {
+            if (!matches.has(row)) return;
+            rows[index] = { ...row, ...body };
+            updated.push(rows[index]);
+          });
+          return hostedJson(res, 200, updated);
+        }
+        if (req.method === "DELETE") {
+          const matches = new Set(hostedFilteredRows(rows, url));
+          state.tables.set(table, rows.filter(row => !matches.has(row)));
+          return hostedJson(res, 204);
+        }
+      }
+      return hostedJson(res, 404, { message: "Mock route not implemented." });
+    } catch (error) {
+      return hostedJson(res, 500, { message: String(error?.message || "mock failure") });
+    }
+  });
+  return { server, state };
+}
+
+async function startHostedApp(dataDir, mockBaseUrl) {
+  const port = await availablePort();
+  const guardPath = path.join(dataDir, `guard-${port}.mjs`);
+  await writeFile(guardPath, `
+const originalFetch = globalThis.fetch;
+const loopback = new Set(["127.0.0.1", "localhost", "[::1]"]);
+globalThis.fetch = async (input, init = {}) => {
+  const raw = typeof input === "string" || input instanceof URL ? String(input) : String(input?.url || "");
+  const target = new URL(raw);
+  if (["http:", "https:"].includes(target.protocol) && !loopback.has(target.hostname)) {
+    throw new Error("External HTTP request blocked: " + target.href);
+  }
+  return originalFetch(input, init);
+};
+`);
+  const output = { text: "" };
+  const child = spawn(process.execPath, [`--import=${pathToFileURL(guardPath).href}`, "server.mjs"], {
+    cwd: path.dirname(new URL(import.meta.url).pathname),
+    env: hermeticEnv({
+      PORT: String(port),
+      HOST: "127.0.0.1",
+      VERCEL: "1",
+      AUTH_PROVIDER: "supabase",
+      SUPABASE_ENABLED: "true",
+      SUPABASE_URL: mockBaseUrl,
+      SUPABASE_ANON_KEY: HOSTED_API_KEY,
+      SUPABASE_SECRET_KEY: HOSTED_API_KEY,
+      AUTH_SESSION_SECRET: SESSION_SECRET,
+      OAUTH_TOKEN_ENCRYPTION_KEY: ENCRYPTION_KEY,
+      SOCIAL_CUES_DATA_DIR: dataDir,
+      PUBLIC_APP_URL: "https://socialcuesapp.com",
+      WORKER_SECRET: HOSTED_WORKER_SECRET,
+      ACCOUNT_SIGNUP_OWNER_EMAILS: "barton.cory.m+hosted-retention-owner@gmail.com,barton.cory.m+hosted-retention-member@gmail.com",
+      SOCIAL_CUES_PROMO_CODES: "[]"
+    }),
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  child.stdout.on("data", chunk => { output.text += chunk; });
+  child.stderr.on("data", chunk => { output.text += chunk; });
+  const base = `http://127.0.0.1:${port}`;
+  await waitForServer(base, child, () => output.text);
+  return { base, child, output };
+}
+
+async function hostedSignup(base, email) {
+  const response = await fetch(`${base}/api/auth/signup`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "https://socialcuesapp.com" },
+    body: JSON.stringify({
+      name: "Hosted Retention User",
+      email,
+      password: "compliance-hosted-password-2026",
+      workspaceName: "Hosted Retention Workspace",
+      device: { deviceId: `device-${email}` }
+    })
+  });
+  const body = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(body));
+  return body;
+}
+
+test("hosted retention skips an invited member who still owns an earlier workspace row", async () => {
+  const mock = createHostedMockSupabase();
+  mock.server.listen(0, "127.0.0.1");
+  await once(mock.server, "listening");
+  const mockAddress = mock.server.address();
+  const dataDir = await mkdtemp(path.join(tmpdir(), "social-cues-hosted-retention-"));
+  const app = await startHostedApp(dataDir, `http://127.0.0.1:${mockAddress.port}`);
+  try {
+    const owner = await hostedSignup(app.base, "barton.cory.m+hosted-retention-owner@gmail.com");
+    const member = await hostedSignup(app.base, "barton.cory.m+hosted-retention-member@gmail.com");
+    const ownerId = owner.user?.id || owner.user?.supabaseUserId;
+    const memberId = member.user?.id || member.user?.supabaseUserId;
+    const ownerWorkspaceId = owner.workspace?.id || owner.user?.workspaceId;
+    const memberWorkspaceId = member.workspace?.id || member.user?.workspaceId;
+    assert.ok(ownerId && memberId && ownerWorkspaceId && memberWorkspaceId);
+
+    const registryRow = hostedTable(mock.state, "app_state").find(row => row.id === "primary");
+    assert.ok(registryRow?.model);
+    const memberUser = (registryRow.model.authUsers || []).find(user => String(user.id) === String(memberId) || String(user.supabaseUserId) === String(memberId));
+    assert.ok(memberUser);
+    memberUser.workspaceId = ownerWorkspaceId;
+
+    const workspaces = hostedTable(mock.state, "workspaces");
+    const memberWorkspace = workspaces.find(row => String(row.id) === String(memberWorkspaceId));
+    const ownerWorkspace = workspaces.find(row => String(row.id) === String(ownerWorkspaceId));
+    assert.ok(memberWorkspace && ownerWorkspace);
+    mock.state.tables.set("workspaces", [memberWorkspace, ownerWorkspace, ...workspaces.filter(row => row !== memberWorkspace && row !== ownerWorkspace)]);
+
+    const ownerModelRow = hostedTable(mock.state, "workspace_models").find(row => String(row.workspace_id) === String(ownerWorkspaceId));
+    assert.ok(ownerModelRow?.model);
+    ownerModelRow.model.campaigns = [{
+      id: "camp-hosted-owner",
+      title: "Hosted owner campaign",
+      brief: "Keep this campaign",
+      workspaceId: ownerWorkspaceId,
+      ownerUserId: ownerId
+    }];
+    ownerModelRow.model.connectedAccounts = [{
+      id: "acct-hosted-owner",
+      platform: "instagram",
+      oauthProvider: "instagram",
+      status: "connected",
+      providerAccountId: "hosted-owner-ig",
+      workspaceId: ownerWorkspaceId,
+      ownerUserId: ownerId
+    }];
+
+    const cron = await fetch(`${app.base}/api/cron/workers`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${HOSTED_WORKER_SECRET}`, "Content-Type": "application/json", Origin: "https://socialcuesapp.com" },
+      body: "{}"
+    });
+    const cronBody = await cron.json();
+    assert.equal([200, 503].includes(cron.status), true, JSON.stringify(cronBody) + app.output.text);
+
+    const afterOwnerWorkspace = hostedTable(mock.state, "workspaces").find(row => String(row.id) === String(ownerWorkspaceId));
+    const afterMemberWorkspace = hostedTable(mock.state, "workspaces").find(row => String(row.id) === String(memberWorkspaceId));
+    assert.equal(String(afterOwnerWorkspace?.owner_user_id), String(ownerId));
+    assert.equal(String(afterMemberWorkspace?.owner_user_id), String(memberId));
+    const afterOwnerModel = hostedTable(mock.state, "workspace_models").find(row => String(row.workspace_id) === String(ownerWorkspaceId));
+    assert.equal((afterOwnerModel?.model?.campaigns || []).some(item => item.id === "camp-hosted-owner"), true);
+    assert.equal((afterOwnerModel?.model?.connectedAccounts || []).some(item => item.id === "acct-hosted-owner" && item.status === "connected"), true);
+    const memberRows = hostedTable(mock.state, "workspace_members").filter(row => String(row.workspace_id) === String(ownerWorkspaceId) && String(row.user_id) === String(memberId));
+    assert.equal(memberRows.some(row => String(row.role || "").toLowerCase() === "owner"), false);
+  } finally {
+    await stopChild(app.child);
+    mock.server.close();
     await rm(dataDir, { recursive: true, force: true });
   }
 });
