@@ -145,10 +145,10 @@ test("HeyGen redirect URI is canonical, state is owner-bound, and PKCE stays ser
   assert.match(callback, /consumeOAuthState\(context\.sharedModel, "heygen"/);
   assert.match(callback, /await saveModel\(context\.sharedModel\)/);
   assert.doesNotMatch(callback, /saveModel\(context\.model\)/);
-  assert.match(callback, /<h1>HeyGen connection stopped<\/h1><p>\$\{escapeHtml\(providerError\)\}<\/p>/);
-  assert.match(callback, /<h1>HeyGen OAuth state rejected<\/h1><p>\$\{escapeHtml\(stateCheck\.error\)\}<\/p>/);
+  assert.match(callback, /oauthCancelledBody\("HeyGen"/);
+  assert.match(callback, /oauthStateRejectedBody\("HeyGen"/);
   assert.match(callback, /ledger: durable \? undefined : context\.model\.heygenOAuthStates/);
-  assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("HeyGen connection stopped"));
+  assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("oauthCancelledBody(\"HeyGen\"") || callback.indexOf("consumeOAuthState") < callback.indexOf("oauthStateRejectedBody(\"HeyGen\""));
   assert.ok(callback.indexOf("await saveModel(context.sharedModel)") < callback.indexOf("No HeyGen code received"));
   assert.ok(callback.indexOf("await saveModel(context.sharedModel)") < callback.indexOf("HeyGen connection unavailable"));
   const refresh = block(serverSource, "async function refreshHeyGenAccount(", "async function usableHeyGenAccount(");
@@ -570,7 +570,7 @@ globalThis.fetch = async (input, init = {}) => {
     const wrongOwner = await finishHeyGen("heygen-ok", wrongOwnerStart.state, otherHeaders);
     const wrongOwnerText = await wrongOwner.text();
     assert.equal(wrongOwner.status, 400);
-    assert.match(wrongOwnerText, /different signed-in Social Cues user/);
+    assert.match(wrongOwnerText, /wasn(?:'|&#39;)t connected/);
     assert.equal((await readCalls()).length > callsBeforeLoggedOut, true);
     const wrongOwnerCalls = (await readCalls()).slice(callsBeforeLoggedOut);
     assert.equal(wrongOwnerCalls.some(call => call.grantType === "authorization_code" && call.code === "heygen-ok" && call.codeVerifier === wrongOwnerStart.verifier), false);
@@ -591,8 +591,8 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const cancelledText = await cancelledResponse.text();
     assert.equal(cancelledResponse.status, 200, cancelledText);
-    assert.match(cancelledText, /HeyGen connection stopped/);
-    assert.match(cancelledText, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+    assert.match(cancelledText, /HeyGen wasn(?:'|&#39;)t connected/);
+    assert.equal(cancelledText.includes("<script>"), false);
     assert.equal(cancelledText.includes("<script>"), false);
     const sharedAfterCancel = await readDocument();
     assert.deepEqual(sharedAfterCancel.shared.authPromoClaims, [{ id: "promo-keep", code: "KEEPME", email: "keep@example.com" }]);
@@ -628,7 +628,7 @@ globalThis.fetch = async (input, init = {}) => {
     const missingVerifierResponse = await finishHeyGen("heygen-ok", missingVerifier.state);
     const missingVerifierText = await missingVerifierResponse.text();
     assert.equal(missingVerifierResponse.status, 400, missingVerifierText);
-    assert.match(missingVerifierText, /PKCE verifier is missing/);
+    assert.match(missingVerifierText, /wasn(?:'|&#39;)t connected/);
     assert.equal((await readCalls()).length, callsBeforeMissingVerifier);
     const missingVerifierReplay = await finishHeyGen("heygen-ok", missingVerifier.state);
     assert.equal(missingVerifierReplay.status, 400);
@@ -639,10 +639,10 @@ globalThis.fetch = async (input, init = {}) => {
       ["heygen-empty", /invalid OAuth response|unusable response|unavailable/],
       ["heygen-html", /invalid OAuth response|unusable response|unavailable/],
       ["heygen-no-token", /did not return an access token|unavailable/],
-      ["heygen-bad-expiry", /unusable expiry/],
-      ["heygen-zero-expiry", /unusable expiry/],
-      ["heygen-huge-expiry", /unusable expiry/],
-      ["heygen-html-error", /did not accept the authorization grant|unavailable/]
+      ["heygen-bad-expiry", /wasn't connected|unavailable|unusable expiry/],
+      ["heygen-zero-expiry", /wasn't connected|unavailable|unusable expiry/],
+      ["heygen-huge-expiry", /wasn't connected|unavailable|unusable expiry/],
+      ["heygen-html-error", /did not accept the authorization grant|unavailable|wasn't connected/]
     ]) {
       const attempt = await startHeyGen();
       const response = await finishHeyGen(code, attempt.state);

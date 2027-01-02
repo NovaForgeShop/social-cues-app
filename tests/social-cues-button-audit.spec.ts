@@ -58,7 +58,9 @@ test('local workstation navigation and safe buttons respond', async ({ page }) =
   await expect(page.locator('#responseInbox')).toBeVisible();
   await expect(page.locator('#responseReadiness')).toBeVisible();
   await expect(page.locator('#refreshResponses')).toBeVisible();
-  const responseProviderGroups = page.locator('#responseInbox > [data-response-provider-group]');
+  await expect(page.locator('#responsesEmptyState [data-empty-connect="responses"]')).toBeVisible();
+  await page.locator('#responsesMoreSources > summary').click();
+  const responseProviderGroups = page.locator('#responseInbox [data-response-provider-group]');
   await expect(responseProviderGroups).toHaveCount(8);
   for (const provider of ['meta_comments', 'meta_messages', 'youtube', 'threads', 'x', 'linkedin', 'reddit', 'discord']) {
     const group = page.locator(`[data-response-provider-group="${provider}"]`);

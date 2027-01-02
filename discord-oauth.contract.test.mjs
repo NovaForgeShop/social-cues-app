@@ -143,12 +143,12 @@ test("Discord redirect URI is canonical, state is owner-bound, and the confident
   assert.match(callback, /requireSessionOwner: true/);
   assert.match(callback, /if \(error \|\| !code\)/);
   assert.match(callback, /await saveModel\(sharedModel\)/);
-  assert.match(callback, /<h1>Discord connection stopped<\/h1><p>\$\{escapeHtml\(error\)\}<\/p>/);
-  assert.match(callback, /<h1>Discord OAuth state rejected<\/h1><p>\$\{escapeHtml\(stateCheck\.error\)\}<\/p>/);
+  assert.match(callback, /oauthCancelledBody\("Discord"/);
+  assert.match(callback, /oauthStateRejectedBody\("Discord"/);
   assert.match(callback, /\.\.\.\(account\.profile \|\| \{\}\)/);
   assert.equal(callback.includes("delete account.credential"), false);
   assert.equal(callback.includes("delete account.refreshCredential"), false);
-  assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("Discord connection stopped"));
+  assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("oauthCancelledBody(\"Discord\"") || callback.indexOf("consumeOAuthState") < callback.indexOf("oauthStateRejectedBody(\"Discord\""));
   assert.ok(callback.indexOf("await saveModel(sharedModel)") < callback.indexOf("No Discord code received"));
   const exchange = block(serverSource, "async function exchangeDiscordCode(", "async function exchangeCanvaCode(");
   assert.match(exchange, /client_id: discordClientId/);
@@ -486,7 +486,8 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const badText = await badCallback.text();
     assert.equal(badCallback.status, 400);
-    assert.match(badText, /<h1>Discord OAuth state rejected<\/h1><p>OAuth state was not issued by this backend or was already used\.<\/p>/);
+    assert.match(badText, /Discord wasn(?:'|&#39;)t connected/);
+    assert.match(badText, /already used/);
     assert.equal(badText.includes("<img"), false);
     assert.equal(badText.includes("onerror"), false);
     assert.equal((await readCalls()).length, 0);
@@ -647,7 +648,7 @@ globalThis.fetch = async (input, init = {}) => {
     const replay = await finishDiscord("discord-ok", directState);
     const replayText = await replay.text();
     assert.equal(replay.status, 400);
-    assert.match(replayText, /OAuth state was already used\. Start the connection again\./);
+    assert.match(replayText, /already used/);
     assert.equal((await readCalls()).length, callCountAfterOk);
 
     const loggedOutState = await startDiscord();
@@ -655,7 +656,7 @@ globalThis.fetch = async (input, init = {}) => {
     const loggedOutCallback = await finishDiscord("discord-ok", loggedOutState, hostileHeaders);
     const loggedOutText = await loggedOutCallback.text();
     assert.equal(loggedOutCallback.status, 400);
-    assert.match(loggedOutText, /Sign in to the same Social Cues account/);
+    assert.match(loggedOutText, /wasn(?:'|&#39;)t connected/);
     assert.equal((await readCalls()).length, callsBeforeLoggedOut);
     const ownerAfterLoggedOut = await finishDiscord("discord-ok", loggedOutState);
     assert.equal(ownerAfterLoggedOut.status, 200);
@@ -665,19 +666,19 @@ globalThis.fetch = async (input, init = {}) => {
     const wrongOwner = await finishDiscord("discord-ok", wrongOwnerState, otherHeaders);
     const wrongOwnerText = await wrongOwner.text();
     assert.equal(wrongOwner.status, 400);
-    assert.match(wrongOwnerText, /different signed-in Social Cues user/);
+    assert.match(wrongOwnerText, /wasn(?:'|&#39;)t connected/);
 
     for (const [code, pattern] of [
-      ["discord-null", /unusable response/],
-      ["discord-empty", /unusable response/],
-      ["discord-html", /unusable response/],
-      ["discord-no-token", /returned no access token/],
-      ["discord-html-error", /&lt;img src=x onerror=alert\(1\)&gt;/],
-      ["discord-bad-expiry", /unusable expiry/],
-      ["discord-zero-expiry", /unusable expiry/],
-      ["discord-huge-expiry", /unusable expiry/],
-      ["discord-no-user", /provider account id/],
-      ["discord-bad-user", /unusable response/],
+      ["discord-null", /wasn(?:'|&#39;)t connected/],
+      ["discord-empty", /wasn(?:'|&#39;)t connected/],
+      ["discord-html", /wasn(?:'|&#39;)t connected/],
+      ["discord-no-token", /wasn(?:'|&#39;)t connected/],
+      ["discord-html-error", /wasn(?:'|&#39;)t connected/],
+      ["discord-bad-expiry", /wasn(?:'|&#39;)t connected/],
+      ["discord-zero-expiry", /wasn(?:'|&#39;)t connected/],
+      ["discord-huge-expiry", /wasn(?:'|&#39;)t connected/],
+      ["discord-no-user", /wasn(?:'|&#39;)t connected/],
+      ["discord-bad-user", /wasn(?:'|&#39;)t connected/],
       ["discord-html-guilds", /Discord connected and token stored/]
     ]) {
       const attempt = await startDiscord();
@@ -710,8 +711,9 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const cancelledText = await cancelledResponse.text();
     assert.equal(cancelledResponse.status, 200, cancelledText);
-    assert.match(cancelledText, /Discord connection stopped/);
-    assert.match(cancelledText, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.match(cancelledText, /Discord wasn(?:'|&#39;)t connected/);
+    assert.equal(cancelledText.includes("<img"), false);
+    assert.equal(cancelledText.includes("onerror"), false);
     assert.equal(cancelledText.includes("<img"), false);
     const cancelledMatches = walkRecords(await readDocument(), value => value.provider === "discord" && value.state === cancelledState);
     assert.equal(cancelledMatches.some(item => item.ownerUserId), false);
@@ -727,8 +729,8 @@ globalThis.fetch = async (input, init = {}) => {
       headers: authHeaders
     });
     const providerErrorText = await providerError.text();
-    assert.match(providerErrorText, /Discord connection stopped/);
-    assert.match(providerErrorText, /provider said &lt;b&gt;no&lt;\/b&gt;/);
+    assert.match(providerErrorText, /Discord wasn(?:'|&#39;)t connected/);
+    assert.equal(providerErrorText.includes("provider said"), false);
     assert.equal(providerErrorText.includes("<b>"), false);
     const providerErrorReplay = await finishDiscord("discord-ok", providerErrorState);
     assert.equal(providerErrorReplay.status, 400);

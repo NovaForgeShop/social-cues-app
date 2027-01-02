@@ -140,9 +140,9 @@ test("Pinterest redirect URI is canonical, state is owner-bound, and the confide
   assert.match(callback, /requireSessionOwner: true/);
   assert.match(callback, /if \(error \|\| !code\)/);
   assert.match(callback, /await saveModel\(sharedModel\)/);
-  assert.match(callback, /<h1>Pinterest connection stopped<\/h1><p>\$\{escapeHtml\(error\)\}<\/p>/);
-  assert.match(callback, /<h1>Pinterest OAuth state rejected<\/h1><p>\$\{escapeHtml\(stateCheck\.error\)\}<\/p>/);
-  assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("Pinterest connection stopped"));
+  assert.match(callback, /oauthCancelledBody\("Pinterest"/);
+  assert.match(callback, /oauthStateRejectedBody\("Pinterest"/);
+  assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("oauthCancelledBody(\"Pinterest\"") || callback.indexOf("consumeOAuthState") < callback.indexOf("oauthStateRejectedBody(\"Pinterest\""));
   assert.ok(callback.indexOf("await saveModel(sharedModel)") < callback.indexOf("No Pinterest code received"));
   const exchange = block(serverSource, "async function exchangePinterestCode(", "async function exchangeEtsyCode(");
   assert.match(exchange, /pinterestBasicAuthorization\(\)/);
@@ -473,7 +473,8 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const badText = await badCallback.text();
     assert.equal(badCallback.status, 400);
-    assert.match(badText, /<h1>Pinterest OAuth state rejected<\/h1><p>OAuth state was not issued by this backend or was already used\.<\/p>/);
+    assert.match(badText, /Pinterest wasn(?:'|&#39;)t connected/);
+    assert.match(badText, /already used/);
     assert.equal(badText.includes("<img"), false);
     assert.equal(badText.includes("onerror"), false);
     assert.equal((await readCalls()).length, 0);
@@ -616,7 +617,7 @@ globalThis.fetch = async (input, init = {}) => {
     const replay = await finishPinterest("pin-ok", directState);
     const replayText = await replay.text();
     assert.equal(replay.status, 400);
-    assert.match(replayText, /OAuth state was already used\. Start the connection again\./);
+    assert.match(replayText, /already used/);
     assert.equal((await readCalls()).length, callCountAfterOk);
 
     const loggedOutState = await startPinterest();
@@ -624,7 +625,7 @@ globalThis.fetch = async (input, init = {}) => {
     const loggedOutCallback = await finishPinterest("pin-ok", loggedOutState, hostileHeaders);
     const loggedOutText = await loggedOutCallback.text();
     assert.equal(loggedOutCallback.status, 400);
-    assert.match(loggedOutText, /Sign in to the same Social Cues account/);
+    assert.match(loggedOutText, /wasn(?:'|&#39;)t connected/);
     assert.equal((await readCalls()).length, callsBeforeLoggedOut);
     const ownerAfterLoggedOut = await finishPinterest("pin-ok", loggedOutState);
     assert.equal(ownerAfterLoggedOut.status, 200);
@@ -634,22 +635,22 @@ globalThis.fetch = async (input, init = {}) => {
     const wrongOwner = await finishPinterest("pin-ok", wrongOwnerState, otherHeaders);
     const wrongOwnerText = await wrongOwner.text();
     assert.equal(wrongOwner.status, 400);
-    assert.match(wrongOwnerText, /different signed-in Social Cues user/);
+    assert.match(wrongOwnerText, /wasn(?:'|&#39;)t connected/);
 
     for (const [code, pattern] of [
-      ["pin-null", /unusable response/],
-      ["pin-empty", /unusable response/],
-      ["pin-html", /unusable response/],
-      ["pin-no-token", /returned no access token/],
-      ["pin-html-error", /&lt;img src=x onerror=alert\(1\)&gt;/],
-      ["pin-bad-expiry", /unusable expiry/],
-      ["pin-zero-expiry", /unusable expiry/],
-      ["pin-huge-expiry", /unusable expiry/],
-      ["pin-bad-refresh-expiry", /unusable refresh expiry/],
-      ["pin-huge-refresh-expiry", /unusable refresh expiry/],
+      ["pin-null", /wasn(?:'|&#39;)t connected/],
+      ["pin-empty", /wasn(?:'|&#39;)t connected/],
+      ["pin-html", /wasn(?:'|&#39;)t connected/],
+      ["pin-no-token", /wasn(?:'|&#39;)t connected/],
+      ["pin-html-error", /wasn(?:'|&#39;)t connected/],
+      ["pin-bad-expiry", /wasn(?:'|&#39;)t connected/],
+      ["pin-zero-expiry", /wasn(?:'|&#39;)t connected/],
+      ["pin-huge-expiry", /wasn(?:'|&#39;)t connected/],
+      ["pin-bad-refresh-expiry", /wasn(?:'|&#39;)t connected/],
+      ["pin-huge-refresh-expiry", /wasn(?:'|&#39;)t connected/],
       ["pin-year-refresh", /Pinterest connected and token stored/],
-      ["pin-no-user", /provider account id/],
-      ["pin-bad-user", /unusable response/]
+      ["pin-no-user", /wasn(?:'|&#39;)t connected/],
+      ["pin-bad-user", /wasn(?:'|&#39;)t connected/]
     ]) {
       const attempt = await startPinterest();
       const response = await finishPinterest(code, attempt);
@@ -688,8 +689,9 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const cancelledText = await cancelledResponse.text();
     assert.equal(cancelledResponse.status, 200, cancelledText);
-    assert.match(cancelledText, /Pinterest connection stopped/);
-    assert.match(cancelledText, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.match(cancelledText, /Pinterest wasn(?:'|&#39;)t connected/);
+    assert.equal(cancelledText.includes("<img"), false);
+    assert.equal(cancelledText.includes("onerror"), false);
     assert.equal(cancelledText.includes("<img"), false);
     const cancelledMatches = walkRecords(await readDocument(), value => value.provider === "pinterest" && value.state === cancelledState);
     assert.equal(cancelledMatches.some(item => item.ownerUserId), false);
@@ -705,8 +707,8 @@ globalThis.fetch = async (input, init = {}) => {
       headers: authHeaders
     });
     const providerErrorText = await providerError.text();
-    assert.match(providerErrorText, /Pinterest connection stopped/);
-    assert.match(providerErrorText, /provider said &lt;b&gt;no&lt;\/b&gt;/);
+    assert.match(providerErrorText, /Pinterest wasn(?:'|&#39;)t connected/);
+    assert.equal(providerErrorText.includes("provider said"), false);
     assert.equal(providerErrorText.includes("<b>"), false);
     const providerErrorReplay = await finishPinterest("pin-ok", providerErrorState);
     assert.equal(providerErrorReplay.status, 400);

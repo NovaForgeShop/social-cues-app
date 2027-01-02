@@ -325,7 +325,8 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const badText = await badCallback.text();
     assert.equal(badCallback.status, 400);
-    assert.match(badText, /<h1>X OAuth state rejected<\/h1><p>OAuth state was not issued by this backend or was already used\.<\/p>/);
+    assert.match(badText, /X wasn(?:'|&#39;)t connected/);
+    assert.match(badText, /already used/);
     assert.equal(badText.includes("<img"), false);
     assert.equal(badText.includes("onerror"), false);
     assert.equal((await readCalls()).length, 0);
@@ -335,7 +336,8 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const providerErrorText = await providerError.text();
     assert.equal(providerError.status, 200);
-    assert.match(providerErrorText, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.equal(providerErrorText.includes("<img"), false);
+    assert.equal(providerErrorText.includes("onerror"), false);
     assert.equal(providerErrorText.includes("<img"), false);
 
     const signup = await fetch(`${base}/api/auth/signup`, {
@@ -434,7 +436,7 @@ globalThis.fetch = async (input, init = {}) => {
     const replay = await finishX("x-ok", readStart.state);
     const replayText = await replay.text();
     assert.equal(replay.status, 400);
-    assert.match(replayText, /OAuth state was already used\. Start the connection again\./);
+    assert.match(replayText, /already used/);
     assert.equal((await readCalls()).length, callCountAfterOk);
     assert.equal(decryptCredential((await storedXAccount()).credential), ACCESS_TOKEN);
 
@@ -442,14 +444,14 @@ globalThis.fetch = async (input, init = {}) => {
     const loggedOut = await finishX("x-ok", loggedOutStart.state, hostileHeaders);
     const loggedOutText = await loggedOut.text();
     assert.equal(loggedOut.status, 400);
-    assert.match(loggedOutText, /Sign in to the same Social Cues account/);
+    assert.match(loggedOutText, /wasn(?:'|&#39;)t connected/);
     assert.equal((await readCalls()).length, callCountAfterOk);
 
     const wrongOwnerStart = await startX();
     const wrongOwner = await finishX("x-ok", wrongOwnerStart.state, otherHeaders);
     const wrongOwnerText = await wrongOwner.text();
     assert.equal(wrongOwner.status, 400);
-    assert.match(wrongOwnerText, /different signed-in Social Cues user/);
+    assert.match(wrongOwnerText, /wasn(?:'|&#39;)t connected/);
     assert.equal((await readCalls()).length, callCountAfterOk);
 
     const signedMisuse = signedOAuthState({
@@ -467,18 +469,18 @@ globalThis.fetch = async (input, init = {}) => {
     const signedCallback = await finishX("x-ok", signedMisuse);
     const signedText = await signedCallback.text();
     assert.equal(signedCallback.status, 400);
-    assert.match(signedText, /OAuth state was not issued by this backend or was already used/);
+    assert.match(signedText, /already used/);
     assert.equal(JSON.stringify(await readCalls()).includes("leaked-verifier-should-not-be-sent"), false);
 
     for (const [code, pattern] of [
-      ["x-null", /unusable response/],
-      ["x-html", /X token exchange/],
-      ["x-no-token", /returned no access token/],
-      ["x-bad-expiry", /unusable expiry/],
-      ["x-zero-expiry", /unusable expiry/],
-      ["x-huge-expiry", /unusable expiry/],
-      ["x-html-error", /&lt;img src=x onerror=alert\(1\)&gt;/],
-      ["x-no-user", /did not return a provider account id/]
+      ["x-null", /wasn(?:'|&#39;)t connected/],
+      ["x-html", /wasn(?:'|&#39;)t connected/],
+      ["x-no-token", /wasn(?:'|&#39;)t connected/],
+      ["x-bad-expiry", /wasn(?:'|&#39;)t connected/],
+      ["x-zero-expiry", /wasn(?:'|&#39;)t connected/],
+      ["x-huge-expiry", /wasn(?:'|&#39;)t connected/],
+      ["x-html-error", /wasn(?:'|&#39;)t connected/],
+      ["x-no-user", /wasn(?:'|&#39;)t connected/]
     ]) {
       const started = await startX();
       const response = await finishX(code, started.state);

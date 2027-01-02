@@ -134,9 +134,9 @@ test("Twitch redirect URI is canonical, state is owner-bound, and the confidenti
   assert.match(callback, /requireSessionOwner: true/);
   assert.match(callback, /if \(error \|\| !code\)/);
   assert.match(callback, /await saveModel\(sharedModel\)/);
-  assert.match(callback, /<h1>Twitch connection stopped<\/h1><p>\$\{escapeHtml\(error\)\}<\/p>/);
-  assert.match(callback, /<h1>Twitch OAuth state rejected<\/h1><p>\$\{escapeHtml\(stateCheck\.error\)\}<\/p>/);
-  assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("Twitch connection stopped"));
+  assert.match(callback, /oauthCancelledBody\("Twitch"/);
+  assert.match(callback, /oauthStateRejectedBody\("Twitch"/);
+  assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("oauthCancelledBody(\"Twitch\"") || callback.indexOf("consumeOAuthState") < callback.indexOf("oauthStateRejectedBody(\"Twitch\""));
   assert.ok(callback.indexOf("await saveModel(sharedModel)") < callback.indexOf("No Twitch code received"));
   const exchange = block(serverSource, "async function exchangeTwitchCode(", "async function exchangeDiscordCode(");
   assert.doesNotMatch(exchange, /code_verifier/);
@@ -427,7 +427,8 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const badText = await badCallback.text();
     assert.equal(badCallback.status, 400);
-    assert.match(badText, /<h1>Twitch OAuth state rejected<\/h1><p>OAuth state was not issued by this backend or was already used\.<\/p>/);
+    assert.match(badText, /Twitch wasn(?:'|&#39;)t connected/);
+    assert.match(badText, /already used/);
     assert.equal(badText.includes("<img"), false);
     assert.equal(badText.includes("onerror"), false);
     assert.equal((await readCalls()).length, 0);
@@ -534,7 +535,7 @@ globalThis.fetch = async (input, init = {}) => {
     const replay = await finishTwitch("tw-ok", directState);
     const replayText = await replay.text();
     assert.equal(replay.status, 400);
-    assert.match(replayText, /OAuth state was already used\. Start the connection again\./);
+    assert.match(replayText, /already used/);
     assert.equal((await readCalls()).length, callCountAfterOk);
 
     const loggedOutState = await startTwitch();
@@ -542,7 +543,7 @@ globalThis.fetch = async (input, init = {}) => {
     const loggedOutCallback = await finishTwitch("tw-ok", loggedOutState, hostileHeaders);
     const loggedOutText = await loggedOutCallback.text();
     assert.equal(loggedOutCallback.status, 400);
-    assert.match(loggedOutText, /Sign in to the same Social Cues account/);
+    assert.match(loggedOutText, /wasn(?:'|&#39;)t connected/);
     assert.equal((await readCalls()).length, callsBeforeLoggedOut);
     const ownerAfterLoggedOut = await finishTwitch("tw-ok", loggedOutState);
     assert.equal(ownerAfterLoggedOut.status, 200);
@@ -552,19 +553,19 @@ globalThis.fetch = async (input, init = {}) => {
     const wrongOwner = await finishTwitch("tw-ok", wrongOwnerState, otherHeaders);
     const wrongOwnerText = await wrongOwner.text();
     assert.equal(wrongOwner.status, 400);
-    assert.match(wrongOwnerText, /different signed-in Social Cues user/);
+    assert.match(wrongOwnerText, /wasn(?:'|&#39;)t connected/);
 
     for (const [code, pattern] of [
-      ["tw-null", /unusable response/],
-      ["tw-empty", /unusable response/],
-      ["tw-html", /unusable response/],
-      ["tw-no-token", /returned no access token/],
-      ["tw-html-error", /&lt;img src=x onerror=alert\(1\)&gt;/],
-      ["tw-bad-expiry", /unusable expiry/],
-      ["tw-zero-expiry", /unusable expiry/],
-      ["tw-huge-expiry", /unusable expiry/],
-      ["tw-no-user", /provider account id/],
-      ["tw-bad-user", /unusable response/]
+      ["tw-null", /wasn(?:'|&#39;)t connected/],
+      ["tw-empty", /wasn(?:'|&#39;)t connected/],
+      ["tw-html", /wasn(?:'|&#39;)t connected/],
+      ["tw-no-token", /wasn(?:'|&#39;)t connected/],
+      ["tw-html-error", /wasn(?:'|&#39;)t connected/],
+      ["tw-bad-expiry", /wasn(?:'|&#39;)t connected/],
+      ["tw-zero-expiry", /wasn(?:'|&#39;)t connected/],
+      ["tw-huge-expiry", /wasn(?:'|&#39;)t connected/],
+      ["tw-no-user", /wasn(?:'|&#39;)t connected/],
+      ["tw-bad-user", /wasn(?:'|&#39;)t connected/]
     ]) {
       const attempt = await startTwitch();
       const response = await finishTwitch(code, attempt);
@@ -592,8 +593,9 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const cancelledText = await cancelledResponse.text();
     assert.equal(cancelledResponse.status, 200, cancelledText);
-    assert.match(cancelledText, /Twitch connection stopped/);
-    assert.match(cancelledText, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.match(cancelledText, /Twitch wasn(?:'|&#39;)t connected/);
+    assert.equal(cancelledText.includes("<img"), false);
+    assert.equal(cancelledText.includes("onerror"), false);
     assert.equal(cancelledText.includes("<img"), false);
     const cancelledMatches = walkRecords(await readDocument(), value => value.provider === "twitch" && value.state === cancelledState);
     assert.equal(cancelledMatches.some(item => item.ownerUserId), false);
@@ -609,8 +611,8 @@ globalThis.fetch = async (input, init = {}) => {
       headers: authHeaders
     });
     const providerErrorText = await providerError.text();
-    assert.match(providerErrorText, /Twitch connection stopped/);
-    assert.match(providerErrorText, /provider said &lt;b&gt;no&lt;\/b&gt;/);
+    assert.match(providerErrorText, /Twitch wasn(?:'|&#39;)t connected/);
+    assert.equal(providerErrorText.includes("provider said"), false);
     assert.equal(providerErrorText.includes("<b>"), false);
     const providerErrorReplay = await finishTwitch("tw-ok", providerErrorState);
     assert.equal(providerErrorReplay.status, 400);

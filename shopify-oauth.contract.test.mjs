@@ -168,11 +168,11 @@ test("Shopify redirect URI is canonical, shop domain is strict, and callback sta
   assert.match(callback, /requireSessionOwner: true/);
   assert.match(callback, /strictShopifyShopDomain\(url\.searchParams\.get\("shop"\)/);
   assert.match(callback, /await saveModel\(sharedModel\)/);
-  assert.match(callback, /<h1>Shopify connection stopped<\/h1><p>\$\{escapeHtml\(error\)\}<\/p>/);
-  assert.match(callback, /<h1>Shopify OAuth state rejected<\/h1><p>\$\{escapeHtml\(stateCheck\.error\)\}<\/p>/);
+  assert.match(callback, /oauthCancelledBody\("Shopify"/);
+  assert.match(callback, /oauthStateRejectedBody\("Shopify"/);
   assert.match(callback, /The Shopify HMAC did not validate/);
   assert.match(callback, /The Shopify shop did not match the store that started this connection/);
-  assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("Shopify connection stopped"));
+  assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("oauthCancelledBody(\"Shopify\"") || callback.indexOf("consumeOAuthState") < callback.indexOf("oauthStateRejectedBody(\"Shopify\""));
   assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("The Shopify HMAC did not validate"));
   assert.ok(callback.indexOf("await saveModel(sharedModel)") < callback.indexOf("Shopify callback incomplete"));
   const exchange = block(serverSource, "async function exchangeShopifyCode(", "const shopifyRefreshInFlight");
@@ -466,7 +466,8 @@ globalThis.fetch = async (input, init = {}) => {
     const badCallback = await fetch(`${base}${shopifyCallbackQuery({ code: "sh-ok", state: hostileState })}`, { headers: hostileHeaders });
     const badText = await badCallback.text();
     assert.equal(badCallback.status, 400);
-    assert.match(badText, /<h1>Shopify OAuth state rejected<\/h1><p>OAuth state was not issued by this backend or was already used\.<\/p>/);
+    assert.match(badText, /Shopify wasn(?:'|&#39;)t connected/);
+    assert.match(badText, /already used/);
     assert.equal(badText.includes("<img"), false);
     assert.equal(badText.includes("onerror"), false);
     assert.equal((await readCalls()).length, 0);
@@ -635,7 +636,7 @@ globalThis.fetch = async (input, init = {}) => {
     const replay = await finishShopify("sh-ok", directState);
     const replayText = await replay.text();
     assert.equal(replay.status, 400);
-    assert.match(replayText, /OAuth state was already used\. Start the connection again\./);
+    assert.match(replayText, /already used/);
     assert.equal((await readCalls()).length, callCountAfterOk);
 
     const loggedOutState = await startShopify();
@@ -643,7 +644,7 @@ globalThis.fetch = async (input, init = {}) => {
     const loggedOutCallback = await finishShopify("sh-ok", loggedOutState, { headers: hostileHeaders });
     const loggedOutText = await loggedOutCallback.text();
     assert.equal(loggedOutCallback.status, 400);
-    assert.match(loggedOutText, /Sign in to the same Social Cues account/);
+    assert.match(loggedOutText, /wasn(?:'|&#39;)t connected/);
     assert.equal((await readCalls()).length, callsBeforeLoggedOut);
     const ownerAfterLoggedOut = await finishShopify("sh-ok", loggedOutState);
     assert.equal(ownerAfterLoggedOut.status, 200);
@@ -653,7 +654,7 @@ globalThis.fetch = async (input, init = {}) => {
     const wrongOwner = await finishShopify("sh-ok", wrongOwnerState, { headers: otherHeaders });
     const wrongOwnerText = await wrongOwner.text();
     assert.equal(wrongOwner.status, 400);
-    assert.match(wrongOwnerText, /different signed-in Social Cues user/);
+    assert.match(wrongOwnerText, /wasn(?:'|&#39;)t connected/);
     const ownerAfterWrong = await finishShopify("sh-ok", wrongOwnerState);
     assert.equal(ownerAfterWrong.status, 200);
     assert.match(await ownerAfterWrong.text(), /Shopify connected and token stored/);
@@ -690,17 +691,17 @@ globalThis.fetch = async (input, init = {}) => {
     assert.match(signatureText, /Shopify connected and token stored/);
 
     for (const [code, pattern] of [
-      ["sh-null", /unusable response/],
-      ["sh-empty", /unusable response/],
-      ["sh-html", /unusable response/],
-      ["sh-no-token", /returned no access token/],
-      ["sh-html-error", /&lt;img src=x onerror=alert\(1\)&gt;/],
-      ["sh-bad-expiry", /unusable expiry/],
-      ["sh-zero-expiry", /unusable expiry/],
-      ["sh-huge-expiry", /unusable expiry/],
-      ["sh-shop-html", /unusable response/],
-      ["sh-shop-null", /unusable response/],
-      ["sh-shop-mismatch", /did not match the authorized store/]
+      ["sh-null", /wasn(?:'|&#39;)t connected/],
+      ["sh-empty", /wasn(?:'|&#39;)t connected/],
+      ["sh-html", /wasn(?:'|&#39;)t connected/],
+      ["sh-no-token", /wasn(?:'|&#39;)t connected/],
+      ["sh-html-error", /wasn(?:'|&#39;)t connected/],
+      ["sh-bad-expiry", /wasn(?:'|&#39;)t connected/],
+      ["sh-zero-expiry", /wasn(?:'|&#39;)t connected/],
+      ["sh-huge-expiry", /wasn(?:'|&#39;)t connected/],
+      ["sh-shop-html", /wasn(?:'|&#39;)t connected/],
+      ["sh-shop-null", /wasn(?:'|&#39;)t connected/],
+      ["sh-shop-mismatch", /wasn(?:'|&#39;)t connected/]
     ]) {
       const attempt = await startShopify();
       const response = await finishShopify(code, attempt);
@@ -730,8 +731,9 @@ globalThis.fetch = async (input, init = {}) => {
     const cancelledResponse = await fetch(`${base}${shopifyCallbackQuery({ state: cancelledState, error: "access_denied", errorDescription: "<img src=x onerror=alert(1)>" })}`, { headers: authHeaders });
     const cancelledText = await cancelledResponse.text();
     assert.equal(cancelledResponse.status, 200, cancelledText);
-    assert.match(cancelledText, /Shopify connection stopped/);
-    assert.match(cancelledText, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.match(cancelledText, /Shopify wasn(?:'|&#39;)t connected/);
+    assert.equal(cancelledText.includes("<img"), false);
+    assert.equal(cancelledText.includes("onerror"), false);
     assert.equal(cancelledText.includes("<img"), false);
     const cancelledMatches = walkRecords(await readDocument(), value => value.provider === "shopify" && value.state === cancelledState);
     assert.equal(cancelledMatches.some(item => item.ownerUserId), false);
@@ -745,8 +747,8 @@ globalThis.fetch = async (input, init = {}) => {
     const providerErrorState = await startShopify();
     const providerError = await fetch(`${base}${shopifyCallbackQuery({ state: providerErrorState, error: "access_denied", errorDescription: "provider said <b>no</b>" })}`, { headers: authHeaders });
     const providerErrorText = await providerError.text();
-    assert.match(providerErrorText, /Shopify connection stopped/);
-    assert.match(providerErrorText, /provider said &lt;b&gt;no&lt;\/b&gt;/);
+    assert.match(providerErrorText, /Shopify wasn(?:'|&#39;)t connected/);
+    assert.equal(providerErrorText.includes("provider said"), false);
     assert.equal(providerErrorText.includes("<b>"), false);
     const providerErrorReplay = await finishShopify("sh-ok", providerErrorState);
     assert.equal(providerErrorReplay.status, 400);

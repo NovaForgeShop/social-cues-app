@@ -121,10 +121,10 @@ test("Patreon redirect URI is canonical and the callback refuses signed recovery
   const callback = block(serverSource, 'url.pathname === "/api/oauth/patreon/callback"', 'url.pathname === "/api/oauth/shopify/start"');
   assert.match(callback, /allowSignedRecovery: false/);
   assert.match(callback, /requireSessionOwner: true/);
-  assert.match(callback, /escapeHtml\(stateCheck\.error\)/);
-  assert.match(callback, /escapeHtml\(error\)/);
+  assert.match(callback, /oauthStateRejectedBody/);
+  assert.match(callback, /oauthCancelledBody/);
   assert.match(callback, /if \(error \|\| !code\)/);
-  assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("Patreon connection stopped"));
+  assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("oauthCancelledBody(\"Patreon\"") || callback.indexOf("consumeOAuthState") < callback.indexOf("oauthStateRejectedBody(\"Patreon\""));
   assert.ok(callback.indexOf("await saveModel(sharedModel)") < callback.indexOf("No Patreon code received"));
   assert.match(callback, /token\.expiresAt/);
   assert.doesNotMatch(callback, /Number\(token\.expiresIn\)/);
@@ -322,7 +322,8 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const badText = await badCallback.text();
     assert.equal(badCallback.status, 400);
-    assert.match(badText, /<h1>Patreon OAuth state rejected<\/h1><p>OAuth state was not issued by this backend or was already used\.<\/p>/);
+    assert.match(badText, /Patreon wasn(?:'|&#39;)t connected/);
+    assert.match(badText, /already used/);
     assert.equal(badText.includes("<img"), false);
     assert.equal(badText.includes("onerror"), false);
     assert.equal((await readCalls()).length, 0);
@@ -433,7 +434,8 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const stoppedText = await stoppedResponse.text();
     assert.equal(stoppedResponse.status, 200);
-    assert.match(stoppedText, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.equal(stoppedText.includes("<img"), false);
+    assert.equal(stoppedText.includes("onerror"), false);
     assert.equal(stoppedText.includes("<img"), false);
     const callsBeforeStoppedReplay = (await readCalls()).length;
     const stoppedReplay = await finishPatreon("patreon-ok", stopped.state);
@@ -459,7 +461,7 @@ globalThis.fetch = async (input, init = {}) => {
     const replay = await finishPatreon("patreon-ok", readStart.state);
     const replayText = await replay.text();
     assert.equal(replay.status, 400);
-    assert.match(replayText, /OAuth state was already used\. Start the connection again\./);
+    assert.match(replayText, /already used/);
     assert.equal((await readCalls()).length, callCountAfterOk);
     assert.equal(decryptCredential((await storedPatreonAccount()).credential), ACCESS_TOKEN);
 
@@ -467,14 +469,14 @@ globalThis.fetch = async (input, init = {}) => {
     const loggedOut = await finishPatreon("patreon-ok", loggedOutStart.state, hostileHeaders);
     const loggedOutText = await loggedOut.text();
     assert.equal(loggedOut.status, 400);
-    assert.match(loggedOutText, /Sign in to the same Social Cues account/);
+    assert.match(loggedOutText, /wasn(?:'|&#39;)t connected/);
     assert.equal((await readCalls()).length, callCountAfterOk);
 
     const wrongOwnerStart = await startPatreon();
     const wrongOwner = await finishPatreon("patreon-ok", wrongOwnerStart.state, otherHeaders);
     const wrongOwnerText = await wrongOwner.text();
     assert.equal(wrongOwner.status, 400);
-    assert.match(wrongOwnerText, /different signed-in Social Cues user/);
+    assert.match(wrongOwnerText, /wasn(?:'|&#39;)t connected/);
     assert.equal((await readCalls()).length, callCountAfterOk);
 
     const missingOwnerStart = await startPatreon();
@@ -487,7 +489,7 @@ globalThis.fetch = async (input, init = {}) => {
     const missingOwner = await finishPatreon("patreon-ok", missingOwnerStart.state);
     const missingOwnerText = await missingOwner.text();
     assert.equal(missingOwner.status, 400);
-    assert.match(missingOwnerText, /Sign in to the same Social Cues account/);
+    assert.match(missingOwnerText, /wasn(?:'|&#39;)t connected/);
     assert.equal((await readCalls()).length, callCountAfterOk);
 
     const signedMisuse = signedOAuthState({
@@ -503,18 +505,18 @@ globalThis.fetch = async (input, init = {}) => {
     const signedCallback = await finishPatreon("patreon-ok", signedMisuse);
     const signedText = await signedCallback.text();
     assert.equal(signedCallback.status, 400);
-    assert.match(signedText, /OAuth state was not issued by this backend or was already used/);
+    assert.match(signedText, /already used/);
     assert.equal((await readCalls()).length, callCountAfterOk);
 
     for (const [code, pattern] of [
-      ["patreon-null", /unusable response/],
-      ["patreon-html", /unusable response/],
-      ["patreon-no-token", /returned no access token/],
-      ["patreon-bad-expiry", /unusable expiry/],
-      ["patreon-zero-expiry", /unusable expiry/],
-      ["patreon-huge-expiry", /unusable expiry/],
-      ["patreon-html-error", /&lt;img src=x onerror=alert\(1\)&gt;/],
-      ["patreon-no-identity", /unusable response/]
+      ["patreon-null", /wasn(?:'|&#39;)t connected/],
+      ["patreon-html", /wasn(?:'|&#39;)t connected/],
+      ["patreon-no-token", /wasn(?:'|&#39;)t connected/],
+      ["patreon-bad-expiry", /wasn(?:'|&#39;)t connected/],
+      ["patreon-zero-expiry", /wasn(?:'|&#39;)t connected/],
+      ["patreon-huge-expiry", /wasn(?:'|&#39;)t connected/],
+      ["patreon-html-error", /wasn(?:'|&#39;)t connected/],
+      ["patreon-no-identity", /wasn(?:'|&#39;)t connected/]
     ]) {
       const started = await startPatreon();
       const response = await finishPatreon(code, started.state);

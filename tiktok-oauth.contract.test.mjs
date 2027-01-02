@@ -144,8 +144,8 @@ test("TikTok redirect URI is canonical, state is owner-bound, and Web Login Kit 
   assert.match(callback, /requireSessionOwner: true/);
   assert.match(callback, /if \(error \|\| !code\)/);
   assert.match(callback, /await saveModel\(sharedModel\)/);
-  assert.match(callback, /<h1>TikTok connection stopped<\/h1><p>\$\{escapeHtml\(error\)\}<\/p>/);
-  assert.match(callback, /<h1>TikTok OAuth state rejected<\/h1><p>\$\{escapeHtml\(stateCheck\.error\)\}<\/p>/);
+  assert.match(callback, /oauthCancelledBody\("TikTok"/);
+  assert.match(callback, /oauthStateRejectedBody\("TikTok"/);
   const start = block(serverSource, 'url.pathname === "/api/oauth/tiktok/start"', 'url.pathname === "/api/oauth/tiktok/callback"');
   assert.match(start, /\/api\/oauth\/short-video\/start/);
   assert.match(start, /opaque: true/);
@@ -446,7 +446,8 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const badText = await badCallback.text();
     assert.equal(badCallback.status, 400);
-    assert.match(badText, /<h1>TikTok OAuth state rejected<\/h1><p>OAuth state was not issued by this backend or was already used\.<\/p>/);
+    assert.match(badText, /TikTok wasn(?:'|&#39;)t connected/);
+    assert.match(badText, /already used/);
     assert.equal(badText.includes("<img"), false);
     assert.equal(badText.includes("onerror"), false);
     assert.equal((await readCalls()).length, 0);
@@ -520,7 +521,7 @@ globalThis.fetch = async (input, init = {}) => {
       headers: authHeaders
     });
     assert.equal(aliasCancel.status, 200);
-    assert.match(await aliasCancel.text(), /TikTok connection stopped/);
+    assert.match(await aliasCancel.text(), /TikTok wasn(?:'|&#39;)t connected/);
 
     const started = await startTikTok();
     const callsBeforeOk = (await readCalls()).length;
@@ -555,7 +556,7 @@ globalThis.fetch = async (input, init = {}) => {
     const replay = await finishTikTok("tt-ok", started.state);
     const replayText = await replay.text();
     assert.equal(replay.status, 400);
-    assert.match(replayText, /OAuth state was already used\. Start the connection again\./);
+    assert.match(replayText, /already used/);
     assert.equal((await readCalls()).length, callCountAfterOk);
 
     const publishHeaders = { ...authHeaders, "Content-Type": "application/json" };
@@ -646,7 +647,7 @@ globalThis.fetch = async (input, init = {}) => {
     const loggedOutCallback = await finishTikTok("tt-ok", loggedOut.state, hostileHeaders);
     const loggedOutText = await loggedOutCallback.text();
     assert.equal(loggedOutCallback.status, 400);
-    assert.match(loggedOutText, /Sign in to the same Social Cues account/);
+    assert.match(loggedOutText, /wasn(?:'|&#39;)t connected/);
     assert.equal((await readCalls()).length, callsBeforeLoggedOut);
     const ownerAfterLoggedOut = await finishTikTok("tt-ok", loggedOut.state);
     assert.equal(ownerAfterLoggedOut.status, 200);
@@ -656,7 +657,7 @@ globalThis.fetch = async (input, init = {}) => {
     const wrongOwner = await finishTikTok("tt-ok", wrongOwnerStart.state, otherHeaders);
     const wrongOwnerText = await wrongOwner.text();
     assert.equal(wrongOwner.status, 400);
-    assert.match(wrongOwnerText, /different signed-in Social Cues user/);
+    assert.match(wrongOwnerText, /wasn(?:'|&#39;)t connected/);
 
     const signedMisuse = signedOAuthState({
       provider: "tiktok",
@@ -671,19 +672,19 @@ globalThis.fetch = async (input, init = {}) => {
     const signedCallback = await finishTikTok("tt-ok", signedMisuse);
     const signedText = await signedCallback.text();
     assert.equal(signedCallback.status, 400);
-    assert.match(signedText, /OAuth state was not issued by this backend or was already used/);
+    assert.match(signedText, /already used/);
     assert.equal(JSON.stringify(await readCalls()).includes("attacker.example"), false);
 
     for (const [code, pattern] of [
-      ["tt-null", /unusable response/],
-      ["tt-html", /unusable response/],
-      ["tt-no-token", /returned no access token/],
-      ["tt-html-error", /&lt;img src=x onerror=alert\(1\)&gt;/],
-      ["tt-bad-expiry", /unusable expiry/],
-      ["tt-zero-expiry", /unusable expiry/],
-      ["tt-huge-expiry", /unusable expiry/],
-      ["tt-bad-refresh-expiry", /unusable refresh expiry/],
-      ["tt-no-user", /provider account id/]
+      ["tt-null", /wasn(?:'|&#39;)t connected/],
+      ["tt-html", /wasn(?:'|&#39;)t connected/],
+      ["tt-no-token", /wasn(?:'|&#39;)t connected/],
+      ["tt-html-error", /wasn(?:'|&#39;)t connected/],
+      ["tt-bad-expiry", /wasn(?:'|&#39;)t connected/],
+      ["tt-zero-expiry", /wasn(?:'|&#39;)t connected/],
+      ["tt-huge-expiry", /wasn(?:'|&#39;)t connected/],
+      ["tt-bad-refresh-expiry", /wasn(?:'|&#39;)t connected/],
+      ["tt-no-user", /wasn(?:'|&#39;)t connected/]
     ]) {
       const attempt = await startTikTok();
       const response = await finishTikTok(code, attempt.state);
@@ -712,8 +713,9 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const cancelledText = await cancelledResponse.text();
     assert.equal(cancelledResponse.status, 200, cancelledText);
-    assert.match(cancelledText, /TikTok connection stopped/);
-    assert.match(cancelledText, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.match(cancelledText, /TikTok wasn(?:'|&#39;)t connected/);
+    assert.equal(cancelledText.includes("<img"), false);
+    assert.equal(cancelledText.includes("onerror"), false);
     assert.equal(cancelledText.includes("<img"), false);
     const cancelledDocument = await readDocument();
     assert.equal(walkRecords(cancelledDocument, "oauthStates", "tiktok").some(item => item.state === cancelled.state), false);
@@ -722,7 +724,7 @@ globalThis.fetch = async (input, init = {}) => {
     const cancelledReplay = await finishTikTok("tt-ok", cancelled.state);
     const cancelledReplayText = await cancelledReplay.text();
     assert.equal(cancelledReplay.status, 400);
-    assert.match(cancelledReplayText, /OAuth state was already used/);
+    assert.match(cancelledReplayText, /already used/);
     assert.equal((await readCalls()).length, callsBeforeCancelReplay);
 
     const missingCode = await startTikTok();

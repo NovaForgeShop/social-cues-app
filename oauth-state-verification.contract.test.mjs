@@ -211,10 +211,11 @@ test("callback error pages escape the OAuth state error", () => {
   assert.equal(serverSource.includes("<p>${stateCheck.error}</p>"), false);
   for (const name of CALLBACK_PROVIDERS) {
     assert.ok(
-      serverSource.includes(`<h1>${name} OAuth state rejected</h1><p>\${escapeHtml(stateCheck.error)}</p>`),
-      `${name} callback must escape stateCheck.error`
+      serverSource.includes(`oauthStateRejectedBody("${name}"`),
+      `${name} callback must use the friendly state-rejected return`
     );
   }
+  assert.equal(serverSource.includes("${escapeHtml(stateCheck.error)}"), false);
 });
 
 test("Meta redirect URI is the configured site URL, not the request host", () => {
@@ -359,7 +360,9 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const callbackText = await callback.text();
     assert.equal(callback.status, 400);
-    assert.match(callbackText, /<h1>Meta OAuth state rejected<\/h1><p>OAuth state was not issued by this backend or was already used\.<\/p>/);
+    assert.match(callbackText, /Facebook wasn(?:'|&#39;)t connected/);
+    assert.match(callbackText, /already used/);
+    assert.doesNotMatch(callbackText, /state rejected/i);
     assert.equal(callbackText.includes("<img"), false);
     assert.equal(callbackText.includes("onerror"), false);
     assert.equal(callbackText.includes("attacker.example"), false);
