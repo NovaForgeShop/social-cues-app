@@ -7452,17 +7452,20 @@ async function collectProviderLiveMetricsForWorkspace(model, user) {
 }
 
 async function collectCommerceDigestForWorkspace(model, user) {
-  if (commerceDigestIsFresh(model.commerceDigest)) return model.commerceDigest;
-  const now = Date.now();
-  const after = new Date(now - 14 * 24 * 60 * 60 * 1000).toISOString();
-  const sources = { woocommerce: null, etsy: null, patreon: null, shopify: null };
-  const outcomes = { woocommerce: "skipped", etsy: "skipped", patreon: "skipped", shopify: "skipped" };
   const hasCommerceAccount = (model.connectedAccounts || []).some(account =>
     ["woocommerce", "etsy", "patreon", "shopify"].includes(account.platform)
     && isRealConnectedAccount(account)
     && (!user?.id || ownedByUser(account, user.id))
   );
-  if (!hasCommerceAccount) return model.commerceDigest || null;
+  if (!hasCommerceAccount) {
+    model.commerceDigest = null;
+    return null;
+  }
+  if (commerceDigestIsFresh(model.commerceDigest)) return model.commerceDigest;
+  const now = Date.now();
+  const after = new Date(now - 14 * 24 * 60 * 60 * 1000).toISOString();
+  const sources = { woocommerce: null, etsy: null, patreon: null, shopify: null };
+  const outcomes = { woocommerce: "skipped", etsy: "skipped", patreon: "skipped", shopify: "skipped" };
 
   const connected = [];
   const woo = (model.connectedAccounts || []).find(account => account.platform === "woocommerce" && isRealConnectedAccount(account) && (!user?.id || ownedByUser(account, user.id)));
@@ -30912,9 +30915,9 @@ async function route(req, res) {
     const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
     if (session?.user) ensureUserWorkspace(model, session.user);
     if (session?.user) {
-      const previousDigestAt = model.commerceDigest?.observedAt || "";
+      const previousDigestJson = JSON.stringify(model.commerceDigest || null);
       await collectCommerceDigestForWorkspace(model, session.user).catch(() => null);
-      if (model.commerceDigest && model.commerceDigest.observedAt !== previousDigestAt) {
+      if (JSON.stringify(model.commerceDigest || null) !== previousDigestJson) {
         await saveModelForUser(model, session.user).catch(() => null);
       }
     }

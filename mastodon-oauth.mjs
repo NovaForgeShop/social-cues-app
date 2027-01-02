@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { stripHtml } from "./audience-signal-helpers.mjs";
 import {
   assertSafePublicHttpsUrl,
   normalizeSafeHttpsOrigin,
@@ -163,18 +164,7 @@ export async function verifyMastodonCredentials({
 }
 
 export function stripMastodonHtml(value = "") {
-  return String(value || "")
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/p>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .replace(/\s+/g, " ")
-    .trim();
+  return stripHtml(value);
 }
 
 export async function listMastodonNotifications({

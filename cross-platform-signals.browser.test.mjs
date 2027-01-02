@@ -106,6 +106,24 @@ test("Dashboard shows the commerce card and Bluesky/Mastodon/Instagram digest br
       memberships: { activePatrons: 0, newPatrons7d: 0, cancelled7d: 0 },
       observedAt
     };
+    const ownerUserId = document.workspaces[workspaceId].ownerUserId || document.shared?.workspaces?.find(row => row.id === workspaceId)?.ownerUserId;
+    document.workspaces[workspaceId].content.connectedAccounts = [
+      ...(document.workspaces[workspaceId].content.connectedAccounts || []),
+      {
+        id: "acct-woo-signals-browser",
+        platform: "woocommerce",
+        oauthProvider: "woocommerce",
+        providerAccountId: "https://woo-signals.example.test",
+        storeUrl: "https://woo-signals.example.test",
+        name: "Signal Woo",
+        status: "connected",
+        connectedAt: observedAt,
+        credential: "synthetic-woo-consumer-key",
+        refreshCredential: "synthetic-woo-consumer-secret",
+        ownerUserId,
+        workspaceId
+      }
+    ];
     const entry = document.workspaces[workspaceId];
     const canonical = value => {
       if (value === null || typeof value === "boolean" || typeof value === "string") return JSON.stringify(value);
