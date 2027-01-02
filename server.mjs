@@ -5958,6 +5958,7 @@ async function openaiStructuredResponse({ name, schema, instructions, input, max
   if (!response.ok) {
     const error = new Error(result.error?.message || `OpenAI request failed with status ${response.status}.`);
     error.status = response.status;
+    markProviderRetryable(error, response.status);
     error.requestId = response.headers.get("x-request-id") || "";
     throw error;
   }
@@ -13072,9 +13073,10 @@ async function metaGraph(pathname, params = {}, accessToken = "", options = {}) 
   const response = await fetch(url, { method: options.method || "GET" });
   const body = await response.json().catch(() => ({}));
   if (!response.ok || body.error) {
-    const message = body.error?.message || `Meta Graph API ${response.status}`;
+    const message = body.error?.message || providerReturnedErrorMessage("Meta", response.status);
     const error = new Error(message);
     error.status = response.status;
+    markProviderRetryable(error, response.status);
     const retryAfter = Number(response.headers?.get?.("retry-after") || 0);
     if (Number.isFinite(retryAfter) && retryAfter > 0) error.retryAfterSeconds = retryAfter;
     throw error;
@@ -13111,9 +13113,9 @@ function instagramProviderMessage(body, status, fallback = "") {
     typeof source.error_description === "string" ? source.error_description : "",
     typeof source.error === "string" ? source.error : "",
     fallback,
-    `Instagram API ${status}`
+    providerReturnedErrorMessage("Instagram", status)
   ].find(item => String(item || "").trim());
-  return String(message || `Instagram API ${status}`).replace(/\s+/g, " ").trim().slice(0, 300);
+  return String(message || providerReturnedErrorMessage("Instagram", status)).replace(/\s+/g, " ").trim().slice(0, 300);
 }
 
 function instagramTokenRejected(body, response) {
@@ -13180,8 +13182,9 @@ async function instagramGraph(pathname, params = {}, accessToken = "", options =
   });
   const body = await readInstagramJson(response);
   if (instagramTokenRejected(body, response)) {
-    const error = new Error(instagramProviderMessage(body, response.status, body ? `Instagram API ${response.status}` : "Instagram returned an unusable response."));
+    const error = new Error(instagramProviderMessage(body, response.status, body ? providerReturnedErrorMessage("Instagram", response.status) : "Instagram returned an unusable response."));
     error.status = response.status;
+    markProviderRetryable(error, response.status);
     const retryAfter = Number(response.headers?.get?.("retry-after") || 0);
     if (Number.isFinite(retryAfter) && retryAfter > 0) error.retryAfterSeconds = retryAfter;
     throw error;
@@ -13200,10 +13203,10 @@ function threadsGraphBase(pathname = "") {
 }
 
 function threadsApiErrorMessage(body, status) {
-  if (!body || typeof body !== "object") return `Threads API ${status}`;
+  if (!body || typeof body !== "object") return providerReturnedErrorMessage("Threads", status);
   const nested = body.error;
   if (typeof nested === "string" && nested) return body.error_message || body.error_description || nested;
-  if (nested && typeof nested === "object") return nested.message || nested.error_user_msg || `Threads API ${status}`;
+  if (nested && typeof nested === "object") return nested.message || nested.error_user_msg || providerReturnedErrorMessage("Threads", status);
   if (typeof body.error_message === "string" && body.error_message) return body.error_message;
   return "";
 }
@@ -13237,7 +13240,12 @@ async function threadsApi(pathname, params = {}, accessToken = "", options = {})
     body = {};
   }
   const message = threadsApiErrorMessage(body, response.status);
-  if (!response.ok || message) throw new Error(message || `Threads API ${response.status}`);
+  if (!response.ok || message) {
+    const error = new Error(message || providerReturnedErrorMessage("Threads", response.status));
+    error.status = response.status;
+    markProviderRetryable(error, response.status);
+    throw error;
+  }
   return body;
 }
 
@@ -13260,8 +13268,8 @@ function xProviderMessage(body, status, fallback = "") {
   const first = Array.isArray(source.errors) ? source.errors.find(item => xJsonObject(item)) : null;
   const detail = [first?.detail, first?.message, first?.title, source.detail, source.title]
     .find(item => typeof item === "string" && item.trim()) || "";
-  const message = String(description || detail || error || fallback || `X API ${status}`).replace(/\s+/g, " ").trim();
-  return message.slice(0, 300) || `X API ${status}`;
+  const message = String(description || detail || error || fallback || providerReturnedErrorMessage("X", status)).replace(/\s+/g, " ").trim();
+  return message.slice(0, 300) || providerReturnedErrorMessage("X", status);
 }
 
 function xTokenRejected(token, response) {
@@ -13309,8 +13317,9 @@ async function xApi(pathname, params = {}, accessToken = "", options = {}) {
   });
   const body = await readXJson(response);
   if (xTokenRejected(body, response)) {
-    const error = new Error(xProviderMessage(body, response.status, response.ok ? "X returned an unusable response." : `X API ${response.status}`));
+    const error = new Error(xProviderMessage(body, response.status, response.ok ? "X returned an unusable response." : providerReturnedErrorMessage("X", response.status)));
     error.status = response.status;
+    markProviderRetryable(error, response.status);
     throw error;
   }
   return body;
@@ -13527,9 +13536,9 @@ function tiktokProviderMessage(body, status, fallback = "") {
     typeof source.error === "string" ? source.error : "",
     typeof nested?.code === "string" && nested.code && nested.code !== "ok" ? nested.code : "",
     fallback,
-    `TikTok API ${status}`
+    providerReturnedErrorMessage("TikTok", status)
   ].find(item => String(item || "").trim());
-  return String(message || `TikTok API ${status}`).replace(/\s+/g, " ").trim().slice(0, 300);
+  return String(message || providerReturnedErrorMessage("TikTok", status)).replace(/\s+/g, " ").trim().slice(0, 300);
 }
 
 function tiktokResponseRejected(body, response) {
@@ -13679,7 +13688,10 @@ async function tiktokApi(pathname, params = {}, accessToken = "", options = {}) 
   });
   const body = await readTikTokJson(response);
   if (tiktokResponseRejected(body, response)) {
-    throw new Error(tiktokProviderMessage(body, response.status, body ? `TikTok API ${response.status}` : "TikTok returned an unusable response."));
+    const error = new Error(tiktokProviderMessage(body, response.status, body ? providerReturnedErrorMessage("TikTok", response.status) : "TikTok returned an unusable response."));
+    error.status = response.status;
+    markProviderRetryable(error, response.status);
+    throw error;
   }
   return body;
 }
@@ -13788,9 +13800,9 @@ function pinterestProviderMessage(body, status, fallback = "") {
     typeof nested?.message === "string" ? nested.message : "",
     typeof source.error === "string" ? source.error : "",
     fallback,
-    `Pinterest API ${status}`
+    providerReturnedErrorMessage("Pinterest", status)
   ].find(item => String(item || "").trim());
-  return String(message || `Pinterest API ${status}`).replace(/\s+/g, " ").trim().slice(0, 300);
+  return String(message || providerReturnedErrorMessage("Pinterest", status)).replace(/\s+/g, " ").trim().slice(0, 300);
 }
 
 function pinterestResponseRejected(body, response) {
@@ -13871,7 +13883,10 @@ async function pinterestApi(pathname, params = {}, accessToken = "", options = {
   });
   const body = await readPinterestJson(response);
   if (pinterestResponseRejected(body, response)) {
-    throw new Error(pinterestProviderMessage(body, response.status, body ? `Pinterest API ${response.status}` : "Pinterest API returned an unusable response."));
+    const error = new Error(pinterestProviderMessage(body, response.status, body ? providerReturnedErrorMessage("Pinterest", response.status) : "Pinterest returned an unusable response."));
+    error.status = response.status;
+    markProviderRetryable(error, response.status);
+    throw error;
   }
   return body;
 }
@@ -13955,9 +13970,9 @@ function shopifyProviderMessage(body, status, fallback = "") {
     typeof source.error === "string" ? source.error : "",
     errors,
     fallback,
-    `Shopify API ${status}`
+    providerReturnedErrorMessage("Shopify", status)
   ].find(item => String(item || "").trim());
-  return String(message || `Shopify API ${status}`).replace(/\s+/g, " ").trim().slice(0, 300);
+  return String(message || providerReturnedErrorMessage("Shopify", status)).replace(/\s+/g, " ").trim().slice(0, 300);
 }
 
 function shopifyAdminApiVersion() {
@@ -14015,9 +14030,9 @@ function etsyProviderMessage(body, status, fallback = "") {
     typeof nested?.message === "string" ? nested.message : "",
     typeof source.error === "string" ? source.error : "",
     fallback,
-    `Etsy API ${status}`
+    providerReturnedErrorMessage("Etsy", status)
   ].find(item => String(item || "").trim());
-  return String(message || `Etsy API ${status}`).replace(/\s+/g, " ").trim().slice(0, 300);
+  return String(message || providerReturnedErrorMessage("Etsy", status)).replace(/\s+/g, " ").trim().slice(0, 300);
 }
 
 function etsyResponseRejected(body, response) {
@@ -14049,7 +14064,10 @@ async function etsyApi(pathname, params = {}, accessToken = "", options = {}) {
   });
   const body = await readEtsyJson(response);
   if (etsyResponseRejected(body, response)) {
-    throw new Error(etsyProviderMessage(body, response.status, body ? `Etsy API ${response.status}` : "Etsy API returned an unusable response."));
+    const error = new Error(etsyProviderMessage(body, response.status, body ? providerReturnedErrorMessage("Etsy", response.status) : "Etsy returned an unusable response."));
+    error.status = response.status;
+    markProviderRetryable(error, response.status);
+    throw error;
   }
   return body;
 }
@@ -14077,7 +14095,10 @@ async function linkedInApi(pathname, params = {}, accessToken = "", options = {}
   });
   const body = await readLinkedInJson(response);
   if (linkedInResponseRejected(body, response)) {
-    throw new Error(linkedInProviderMessage(body, response.status, body ? `LinkedIn API ${response.status}` : "LinkedIn API returned an unusable response."));
+    const error = new Error(linkedInProviderMessage(body, response.status, body ? providerReturnedErrorMessage("LinkedIn", response.status) : "LinkedIn returned an unusable response."));
+    error.status = response.status;
+    markProviderRetryable(error, response.status);
+    throw error;
   }
   const restliId = response.headers.get("x-restli-id");
   return restliId && !body.id ? { ...body, id: restliId } : body;
@@ -14111,6 +14132,7 @@ async function patreonApi(pathname, params = {}, accessToken = "", options = {})
     });
     const error = new Error(`Patreon API returned an unusable response (${response.status}).`);
     error.status = response.status;
+    markProviderRetryable(error, response.status);
     throw error;
   }
   const apiErrors = Array.isArray(body.errors)
@@ -14120,7 +14142,7 @@ async function patreonApi(pathname, params = {}, accessToken = "", options = {})
     }).join("; ")
     : "";
   if (!response.ok || apiErrors || body.error) {
-    const message = apiErrors || body.error_description || body.error || `Patreon API ${response.status}`;
+    const message = apiErrors || body.error_description || body.error || providerReturnedErrorMessage("Patreon", response.status);
     oauthRuntimeLog("patreon", "api_http_error", {
       pathname,
       method,
@@ -14130,6 +14152,7 @@ async function patreonApi(pathname, params = {}, accessToken = "", options = {})
     });
     const error = new Error(message);
     error.status = response.status;
+    markProviderRetryable(error, response.status);
     error.retryAfterSeconds = Number(body.retry_after_seconds || body.errors?.[0]?.retry_after_seconds || 0) || null;
     throw error;
   }
@@ -14448,9 +14471,9 @@ function twitchProviderMessage(body, status, fallback = "") {
     typeof source.error_description === "string" ? source.error_description : "",
     typeof source.error === "string" ? source.error : "",
     fallback,
-    `Twitch API ${status}`
+    providerReturnedErrorMessage("Twitch", status)
   ].find(item => String(item || "").trim());
-  return String(message || `Twitch API ${status}`).replace(/\s+/g, " ").trim().slice(0, 300);
+  return String(message || providerReturnedErrorMessage("Twitch", status)).replace(/\s+/g, " ").trim().slice(0, 300);
 }
 
 function twitchResponseRejected(body, response) {
@@ -14500,8 +14523,9 @@ async function twitchApi(pathname, params = {}, accessToken = "", options = {}) 
   });
   const body = await readTwitchJson(response);
   if (twitchResponseRejected(body, response)) {
-    const error = new Error(twitchProviderMessage(body, response.status, body ? `Twitch API ${response.status}` : "Twitch API returned an unusable response."));
+    const error = new Error(twitchProviderMessage(body, response.status, body ? providerReturnedErrorMessage("Twitch", response.status) : "Twitch API returned an unusable response."));
     error.status = response.status;
+    markProviderRetryable(error, response.status);
     error.providerMessage = error.message;
     throw error;
   }
@@ -14586,9 +14610,9 @@ function discordProviderMessage(body, status, fallback = "") {
     typeof source.message === "string" ? source.message : "",
     typeof source.error === "string" ? source.error : "",
     fallback,
-    `Discord API ${status}`
+    providerReturnedErrorMessage("Discord", status)
   ].find(item => String(item || "").trim());
-  return String(message || `Discord API ${status}`).replace(/\s+/g, " ").trim().slice(0, 300);
+  return String(message || providerReturnedErrorMessage("Discord", status)).replace(/\s+/g, " ").trim().slice(0, 300);
 }
 
 function discordResponseRejected(body, response) {
@@ -14661,7 +14685,10 @@ async function discordApi(pathname, params = {}, accessToken = "", options = {})
   });
   const body = await readDiscordJson(response);
   if (discordResponseRejected(body, response)) {
-    throw new Error(discordProviderMessage(body, response.status, body ? `Discord API ${response.status}` : "Discord API returned an unusable response."));
+    const error = new Error(discordProviderMessage(body, response.status, body ? providerReturnedErrorMessage("Discord", response.status) : "Discord returned an unusable response."));
+    error.status = response.status;
+    markProviderRetryable(error, response.status);
+    throw error;
   }
   return body;
 }
@@ -14716,8 +14743,9 @@ async function manychatApi(pathname, params = {}, apiKey = "", options = {}) {
   });
   const body = await response.json().catch(() => ({}));
   if (!response.ok || body.status === "error" || body.status === "exception") {
-    const error = new Error(body.message || body.error?.message || body.error || `Manychat API ${response.status}`);
+    const error = new Error(body.message || body.error?.message || body.error || providerReturnedErrorMessage("Manychat", response.status));
     error.status = response.status;
+    markProviderRetryable(error, response.status);
     error.retryAfterSeconds = Math.max(0, Number(response.headers.get("retry-after") || 0));
     throw error;
   }
@@ -14849,9 +14877,10 @@ async function elevenlabsApi(pathname, params = {}, apiKey = "", options = {}) {
     const detail = body.detail;
     const message = typeof detail === "string"
       ? detail
-      : detail?.message || body.message || body.error?.message || body.error || `ElevenLabs API ${response.status}`;
+      : detail?.message || body.message || body.error?.message || body.error || providerReturnedErrorMessage("ElevenLabs", response.status);
     const error = new Error(message);
     error.status = response.status;
+    markProviderRetryable(error, response.status);
     error.retryAfterSeconds = Math.max(0, Number(response.headers.get("retry-after") || 0));
     throw error;
   }
@@ -15990,7 +16019,7 @@ async function canvaApi(pathname, params = {}, accessToken = "", options = {}) {
   });
   const body = await response.json().catch(() => ({}));
   if (!response.ok || body.error) {
-    const message = body.error_description || body.error?.message || body.message || body.error || `Canva API ${response.status}`;
+    const message = body.error_description || body.error?.message || body.message || body.error || providerReturnedErrorMessage("Canva", response.status);
     throw new Error(message);
   }
   return body;
@@ -16021,8 +16050,8 @@ function googleProviderMessage(body, status, fallback = "") {
   const description = typeof source.error_description === "string" ? source.error_description : "";
   const error = typeof source.error === "string" ? source.error : "";
   const nestedMessage = typeof nested?.message === "string" ? nested.message : "";
-  const message = String(description || nestedMessage || error || fallback || `Google API ${status}`).replace(/\s+/g, " ").trim();
-  return message.slice(0, 300) || `Google API ${status}`;
+  const message = String(description || nestedMessage || error || fallback || providerReturnedErrorMessage("Google", status)).replace(/\s+/g, " ").trim();
+  return message.slice(0, 300) || providerReturnedErrorMessage("Google", status);
 }
 
 function googleResponseRejected(body, response) {
@@ -16058,9 +16087,10 @@ async function googleApi(baseUrl, pathname, params = {}, accessToken = "", optio
   });
   const body = await readGoogleJson(response);
   if (googleResponseRejected(body, response)) {
-    const message = googleProviderMessage(body, response.status, response.ok ? "Google returned an unusable response." : `Google API ${response.status}`);
+    const message = googleProviderMessage(body, response.status, response.ok ? "Google returned an unusable response." : providerReturnedErrorMessage("Google", response.status));
     const error = new Error(message);
     error.status = response.status;
+    markProviderRetryable(error, response.status);
     const nested = googleJsonObject(body?.error);
     error.providerCode = nested?.status || nested?.code || "";
     error.reason = googleErrorReason(body);
@@ -16547,6 +16577,7 @@ async function exchangePatreonCode(code, redirectUri = patreonRedirectUri()) {
     });
     const error = new Error(unusable ? label : `Patreon token exchange failed (${response.status}): ${label}`);
     error.status = response.status;
+    markProviderRetryable(error, response.status);
     error.providerCode = providerError.code;
     throw error;
   }
@@ -16749,9 +16780,9 @@ function canvaProviderMessage(body, status, fallback = "") {
     typeof nested?.message === "string" ? nested.message : "",
     typeof source.error === "string" ? source.error : "",
     fallback,
-    `Canva API ${status}`
+    providerReturnedErrorMessage("Canva", status)
   ].find(item => String(item || "").trim());
-  return String(message || `Canva API ${status}`).replace(/\s+/g, " ").trim().slice(0, 300);
+  return String(message || providerReturnedErrorMessage("Canva", status)).replace(/\s+/g, " ").trim().slice(0, 300);
 }
 
 function canvaResponseRejected(body, response) {
@@ -16804,7 +16835,10 @@ async function canvaAuthorizedJson(pathname, accessToken) {
   });
   const body = await readCanvaJson(response);
   if (canvaResponseRejected(body, response)) {
-    throw new Error(canvaProviderMessage(body, response.status, body ? `Canva API ${response.status}` : "Canva API returned an unusable response."));
+    const error = new Error(canvaProviderMessage(body, response.status, body ? providerReturnedErrorMessage("Canva", response.status) : "Canva returned an unusable response."));
+    error.status = response.status;
+    markProviderRetryable(error, response.status);
+    throw error;
   }
   return body;
 }
@@ -17025,9 +17059,9 @@ function linkedInProviderMessage(body, status, fallback = "") {
     typeof source.message === "string" ? source.message : "",
     typeof source.error === "string" ? source.error : "",
     fallback,
-    `LinkedIn API ${status}`
+    providerReturnedErrorMessage("LinkedIn", status)
   ].find(item => String(item || "").trim());
-  return String(message || `LinkedIn API ${status}`).replace(/\s+/g, " ").trim().slice(0, 300);
+  return String(message || providerReturnedErrorMessage("LinkedIn", status)).replace(/\s+/g, " ").trim().slice(0, 300);
 }
 
 function linkedInResponseRejected(body, response) {
@@ -22056,28 +22090,111 @@ function html(res, status, body, canonicalPath = "/") {
   return text(res, status, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Social Cues Connection</title><meta name="description" content="Social Cues helps users plan, approve, schedule, and analyze social media campaigns."><meta property="og:url" content="${canonicalUrl}"><meta property="og:type" content="website"><meta property="og:site_name" content="Social Cues"><meta property="og:title" content="Social Cues Connection"><meta property="og:description" content="Social Cues helps users plan, approve, schedule, and analyze social media campaigns."><meta property="og:image" content="${brandHomeUrl}/sc-icon-512.png">${fbAppMeta}<meta name="twitter:card" content="summary"><meta name="twitter:title" content="Social Cues Connection"><meta name="twitter:description" content="Social Cues helps users plan, approve, schedule, and analyze social media campaigns."><meta name="twitter:image" content="${brandHomeUrl}/sc-icon-512.png"><link rel="canonical" href="${canonicalUrl}"><link rel="icon" href="/favicon.png" type="image/png"><link rel="icon" href="/icon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><style>body{font-family:Inter,Segoe UI,sans-serif;max-width:720px;margin:48px auto;padding:0 18px;line-height:1.5;background:#08080f;color:#f8fafc}a{color:#ff2d78}.box{border:1px solid rgba(255,255,255,.12);border-radius:8px;padding:18px;background:#10131a}</style>${clientMonitoringScriptHtml()}</head><body><div class="box">${body}</div></body></html>`, "text/html; charset=utf-8");
 }
 
+function oauthReconnectProviderId(provider = "") {
+  const id = String(provider || "").toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+  if (id === "meta") return "facebook";
+  if (id === "google-business-profile") return "google_business";
+  return id || "accounts";
+}
+
+function oauthCustomerProviderLabel(providerLabel = "Provider") {
+  if (/^meta$/i.test(providerLabel)) return "Facebook";
+  return providerLabel || "Provider";
+}
+
+function oauthCancelledMessage(providerLabel = "Provider") {
+  const label = oauthCustomerProviderLabel(providerLabel);
+  return `${label} wasn't connected. You cancelled or didn't approve access. Nothing changed.`;
+}
+
+function oauthFailedMessage(providerLabel = "Provider") {
+  const label = oauthCustomerProviderLabel(providerLabel);
+  return `${label} wasn't connected. The connection didn't finish. Your other accounts are unaffected.`;
+}
+
+function oauthStateFailedMessage(providerLabel = "Provider") {
+  const label = oauthCustomerProviderLabel(providerLabel);
+  return `${label} wasn't connected. This connection link expired or was already used. Try connecting again.`;
+}
+
 function oauthReturnBody(providerLabel = "Provider", message = "", options = {}) {
   const provider = String(options.provider || providerLabel || "provider").toLowerCase().replace(/[^a-z0-9_-]/g, "-") || "provider";
   const status = options.status || "connected";
+  const failed = status === "error" || status === "cancelled";
+  const customerLabel = oauthCustomerProviderLabel(providerLabel);
   const params = new URLSearchParams({
     oauth_provider: provider,
     oauth_status: status,
     refresh: String(Date.now())
   });
+  if (failed) {
+    params.set("view", "accounts");
+    params.set("reconnect", oauthReconnectProviderId(provider));
+  }
   const appPath = `/app?${params.toString()}`;
-  const title = options.title || `${providerLabel} callback handled`;
-  const safeMessage = escapeHtml(message || `${providerLabel} connection finished.`);
+  const retryPath = `/app?view=accounts&reconnect=${encodeURIComponent(oauthReconnectProviderId(provider))}`;
+  const title = options.title || (failed ? `${customerLabel} wasn't connected` : `${providerLabel} callback handled`);
+  const customerMessage = status === "cancelled"
+    ? oauthCancelledMessage(providerLabel)
+    : status === "error"
+      ? (options.customerMessage || oauthFailedMessage(providerLabel))
+      : (message || `${providerLabel} connection finished.`);
+  const safeMessage = escapeHtml(customerMessage);
   const safeAppPath = escapeHtml(appPath);
+  const retryLink = failed
+    ? `<p><a href="${escapeHtml(retryPath)}">Try connecting ${escapeHtml(customerLabel)} again</a></p>`
+    : "";
+  const returnCopy = failed
+    ? "Returning to Social Cues. Your other accounts are unaffected."
+    : "Returning to Social Cues so the connected account and provider checks can refresh.";
   return `
     <h1>${escapeHtml(title)}</h1>
     <p>${safeMessage}</p>
-    <p>Returning to Social Cues so the connected account and provider checks can refresh.</p>
+    <p>${returnCopy}</p>
+    ${retryLink}
     <p><a href="${safeAppPath}">Back to Social Cues</a></p>
     <script>
       sessionStorage.setItem("sc_last_oauth_return", ${JSON.stringify(provider)});
       setTimeout(() => location.replace(${JSON.stringify(appPath)}), 650);
     </script>
   `;
+}
+
+function oauthCancelledBody(providerLabel = "Provider", provider = "") {
+  return oauthReturnBody(providerLabel, oauthCancelledMessage(providerLabel), {
+    provider: provider || providerLabel,
+    status: "cancelled",
+    title: `${oauthCustomerProviderLabel(providerLabel)} wasn't connected`
+  });
+}
+
+function oauthFailedBody(providerLabel = "Provider", provider = "") {
+  return oauthReturnBody(providerLabel, oauthFailedMessage(providerLabel), {
+    provider: provider || providerLabel,
+    status: "error",
+    title: `${oauthCustomerProviderLabel(providerLabel)} wasn't connected`
+  });
+}
+
+function oauthStateRejectedBody(providerLabel = "Provider", provider = "") {
+  return oauthReturnBody(providerLabel, oauthStateFailedMessage(providerLabel), {
+    provider: provider || providerLabel,
+    status: "error",
+    title: `${oauthCustomerProviderLabel(providerLabel)} wasn't connected`,
+    customerMessage: oauthStateFailedMessage(providerLabel)
+  });
+}
+
+function providerReturnedErrorMessage(providerLabel = "Provider", status = 0) {
+  return `${providerLabel} returned an error (${status}).`;
+}
+
+function markProviderRetryable(error, status = error?.status) {
+  if (!error || typeof error !== "object") return error;
+  const code = Number(status || error.status || 0);
+  if (code) error.status = code;
+  if (code === 429 || code >= 500) error.retryable = true;
+  return error;
 }
 
 function legalPageHtml(title, body, canonicalPath = "/") {
@@ -22162,6 +22279,7 @@ function marketingShell(title, body, canonicalPath = "/") {
     #alertList .status-row{display:grid;gap:8px}
     #alertList .pill{justify-self:start;max-width:100%;overflow-wrap:anywhere}
     @media(max-width:520px){.wrap{padding-left:16px;padding-right:16px}.nav-actions{justify-content:flex-start}.hero h1{font-size:clamp(36px,11vw,52px)}.lead{font-size:17px}.metric{align-items:flex-start;flex-direction:column}.status-row{gap:8px}}
+    @media(max-width:480px){.nav{height:auto;flex-wrap:wrap;align-items:stretch;padding:14px 0}.nav-actions{width:100%;justify-content:flex-start;gap:8px}.nav-actions .btn{min-height:40px;display:inline-flex;align-items:center}}
   </style>
   ${clientMonitoringScriptHtml()}
 </head>
@@ -24112,6 +24230,7 @@ async function postCommentToDmGraph(request = {}, accessToken = "") {
   if (!response.ok || payload.error) {
     const error = new Error(payload.error?.message || `Meta Private Reply ${response.status}`);
     error.status = response.status;
+    markProviderRetryable(error, response.status);
     throw error;
   }
   return payload;
@@ -25762,7 +25881,7 @@ async function attemptQueuedVariantPublish(model, item, options = {}) {
 
     return publishBlocked(item.variant.platform, item, `${item.variant.platform} does not have a native publish adapter yet. Keep this item queued for reminder/export workflow.`);
   } catch (error) {
-    if (item.variant.platform === "x" && /X API 402/i.test(error.message || "")) {
+    if (item.variant.platform === "x" && /X API 402|returned an error \(402\)/i.test(error.message || "")) {
       return publishBlocked("x", item, "X returned 402 Payment Required. OAuth is connected, but the X developer project/API plan is not allowing this write request yet.", {
         nextAction: "Check the X developer portal plan, app access level, project billing, and post-write quota before retrying live X publishing."
       });
@@ -25775,7 +25894,12 @@ async function attemptQueuedVariantPublish(model, item, options = {}) {
         reason: error.reason || "quotaExceeded"
       });
     }
-    return publishBlocked(item.variant.platform, item, error.message || "Provider publish attempt failed.");
+    return publishBlocked(item.variant.platform, item, error.message || "Provider publish attempt failed.", {
+      status: error.status || 0,
+      retryable: Boolean(error.retryable || error.status === 429 || Number(error.status) >= 500),
+      needsReconnect: Boolean(error.needsReconnect),
+      connectRoute: error.connectRoute || ""
+    });
   }
 }
 
@@ -27033,7 +27157,8 @@ async function route(req, res) {
     });
     if (!stateCheck.ok) {
       if (!localWorkspacePersistence) await saveModel(context.sharedModel);
-      return html(res, 400, `<h1>OpusClip OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (providerError) return html(res, 200, oauthCancelledBody("OpusClip", "opusclip"));
+      return html(res, 400, oauthStateRejectedBody("OpusClip", "opusclip"));
     }
     copyOAuthRegistry(context.model, context.sharedModel);
     try {
@@ -27063,9 +27188,9 @@ async function route(req, res) {
           context.sharedModel.opusclipOAuthStates = cloneJson(context.model.opusclipOAuthStates);
         }
         await saveModel(context.sharedModel);
-        if (providerError) return html(res, 200, `<h1>OpusClip connection stopped</h1><p>${escapeHtml(providerError)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+        if (providerError) return html(res, 200, oauthCancelledBody("OpusClip", "opusclip"));
         if (!code) return html(res, 200, `<h1>No OpusClip code received</h1><p>OpusClip did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
-        return html(res, 400, `<h1>OpusClip OAuth state rejected</h1><p>${escapeHtml("OpusClip PKCE verifier is missing. Start the connection again.")}</p><p><a href="/app">Back to Social Cues</a></p>`);
+        return html(res, 400, oauthStateRejectedBody("OpusClip", "opusclip"));
       }
       const completed = await application.completeOAuth({
         ledger: context.model.opusclipOAuthStates,
@@ -27336,7 +27461,8 @@ async function route(req, res) {
     });
     if (!stateCheck.ok) {
       if (!localWorkspacePersistence) await saveModel(context.sharedModel);
-      return html(res, 400, `<h1>HeyGen OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (providerError) return html(res, 200, oauthCancelledBody("HeyGen", "heygen"));
+      return html(res, 400, oauthStateRejectedBody("HeyGen", "heygen"));
     }
     copyOAuthRegistry(context.model, context.sharedModel);
     try {
@@ -27370,9 +27496,9 @@ async function route(req, res) {
           context.sharedModel.heygenOAuthStates = cloneJson(context.model.heygenOAuthStates);
         }
         await saveModel(context.sharedModel);
-        if (providerError) return html(res, 200, `<h1>HeyGen connection stopped</h1><p>${escapeHtml(providerError)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+        if (providerError) return html(res, 200, oauthCancelledBody("HeyGen", "heygen"));
         if (!code) return html(res, 200, `<h1>No HeyGen code received</h1><p>HeyGen did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
-        return html(res, 400, `<h1>HeyGen OAuth state rejected</h1><p>${escapeHtml("HeyGen PKCE verifier is missing. Start the connection again.")}</p><p><a href="/app">Back to Social Cues</a></p>`);
+        return html(res, 400, oauthStateRejectedBody("HeyGen", "heygen"));
       }
       const completed = await application.completeOAuth({
         ledger: durable ? undefined : context.model.heygenOAuthStates,
@@ -28175,7 +28301,7 @@ async function route(req, res) {
     const code = url.searchParams.get("code");
     const state = url.searchParams.get("state") || "";
     if (error) {
-      return html(res, 200, `<h1>Threads connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, oauthCancelledBody("Threads", "threads"));
     }
     if (!code) {
       return html(res, 200, `<h1>No Threads code received</h1><p>Threads did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
@@ -28189,7 +28315,7 @@ async function route(req, res) {
     });
     if (!stateCheck.ok) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
-      return html(res, 400, `<h1>Threads OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, oauthStateRejectedBody("Threads", "threads"));
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     if (!owner?.id) {
@@ -28306,7 +28432,7 @@ async function route(req, res) {
     const code = url.searchParams.get("code");
     const state = url.searchParams.get("state") || "";
     const iss = url.searchParams.get("iss") || "";
-    if (error) return html(res, 200, `<h1>Bluesky connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    if (error) return html(res, 200, oauthCancelledBody("Bluesky", "bluesky"));
     if (!code) return html(res, 200, `<h1>No Bluesky code received</h1><p>Bluesky did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
     const sharedModel = await getModel();
     const session = await sessionFromRequest(sharedModel, req);
@@ -28317,13 +28443,13 @@ async function route(req, res) {
     });
     if (!stateCheck.ok) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
-      return html(res, 400, `<h1>Bluesky OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, oauthStateRejectedBody("Bluesky", "bluesky"));
     }
     const pending = (sharedModel.blueskyOAuthStates || []).find(item => item.state === state);
     sharedModel.blueskyOAuthStates = (sharedModel.blueskyOAuthStates || []).filter(item => item.state !== state);
     if (!pending) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
-      return html(res, 400, `<h1>Bluesky OAuth state rejected</h1><p>Bluesky pending OAuth state is missing. Start the connection again.</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, oauthStateRejectedBody("Bluesky", "bluesky"));
     }
     if (!iss || !pending.issuer || iss.replace(/\/$/, "") !== String(pending.issuer).replace(/\/$/, "")) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
@@ -28440,7 +28566,7 @@ async function route(req, res) {
     const error = url.searchParams.get("error_description") || url.searchParams.get("error");
     const code = url.searchParams.get("code");
     const state = url.searchParams.get("state") || "";
-    if (error) return html(res, 200, `<h1>Mastodon connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    if (error) return html(res, 200, oauthCancelledBody("Mastodon", "mastodon"));
     if (!code) return html(res, 200, `<h1>No Mastodon code received</h1><p>Mastodon did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
     const sharedModel = await getModel();
     const session = await sessionFromRequest(sharedModel, req);
@@ -28451,13 +28577,13 @@ async function route(req, res) {
     });
     if (!stateCheck.ok) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
-      return html(res, 400, `<h1>Mastodon OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, oauthStateRejectedBody("Mastodon", "mastodon"));
     }
     const pending = (sharedModel.mastodonOAuthStates || []).find(item => item.state === state);
     sharedModel.mastodonOAuthStates = (sharedModel.mastodonOAuthStates || []).filter(item => item.state !== state);
     if (!pending) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
-      return html(res, 400, `<h1>Mastodon OAuth state rejected</h1><p>Mastodon pending OAuth state is missing. Start the connection again.</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, oauthStateRejectedBody("Mastodon", "mastodon"));
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     if (!owner?.id) {
@@ -28674,21 +28800,13 @@ async function route(req, res) {
     if (!stateCheck.ok) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
       else await saveModelForUser(sharedModel, session.user);
-      return html(res, 400, oauthReturnBody("WooCommerce", stateCheck.error, {
-        provider: "woocommerce",
-        status: "error",
-        title: "WooCommerce return rejected"
-      }), "/app");
+      return html(res, 400, oauthStateRejectedBody("WooCommerce", "woocommerce"), "/app");
     }
     const pending = stateCheck.pending;
     if (String(pending.userId || pending.ownerUserId || "") !== String(session.user.id)) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
       else await saveModelForUser(sharedModel, session.user);
-      return html(res, 403, oauthReturnBody("WooCommerce", "This WooCommerce return does not belong to the signed-in workspace.", {
-        provider: "woocommerce",
-        status: "error",
-        title: "WooCommerce return rejected"
-      }), "/app");
+      return html(res, 403, oauthFailedBody("WooCommerce", "woocommerce"), "/app");
     }
     const model = await modelForSession(session, sharedModel);
     if (model !== sharedModel) {
@@ -28700,10 +28818,10 @@ async function route(req, res) {
     renewOAuthReturnSession(res, sharedModel, model, session.user, pending, req, session);
     if (!localWorkspacePersistence) await saveModel(sharedModel);
     else await saveModelForUser(model, session.user);
-    return html(res, 200, oauthReturnBody("WooCommerce", connected ? "WooCommerce store connected." : (pending.error || "WooCommerce did not finish connecting this store."), {
+    return html(res, 200, oauthReturnBody("WooCommerce", connected ? "WooCommerce store connected." : oauthFailedMessage("WooCommerce"), {
       provider: "woocommerce",
       status: connected ? "connected" : "error",
-      title: connected ? "WooCommerce connected" : "WooCommerce connection failed"
+      title: connected ? "WooCommerce connected" : "WooCommerce wasn't connected"
     }), "/app");
   }
 
@@ -28731,7 +28849,7 @@ async function route(req, res) {
     const code = url.searchParams.get("code");
     const state = url.searchParams.get("state") || "";
     if (error) {
-      return html(res, 200, `<h1>X connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, oauthCancelledBody("X", "x"));
     }
     if (!code) {
       return html(res, 200, `<h1>No X code received</h1><p>X did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
@@ -28745,7 +28863,7 @@ async function route(req, res) {
     });
     if (!stateCheck.ok) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
-      return html(res, 400, `<h1>X OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, oauthStateRejectedBody("X", "x"));
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     if (!owner?.id) {
@@ -28770,7 +28888,7 @@ async function route(req, res) {
         error: "X PKCE verifier is missing. Start the connection again."
       });
       if (!localWorkspacePersistence) await saveModel(sharedModel);
-      return html(res, 400, `<h1>X OAuth state rejected</h1><p>X PKCE verifier is missing. Start the connection again.</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, oauthStateRejectedBody("X", "x"));
     }
     const model = await modelForSession({ user: owner }, sharedModel);
     const ownerPatch = accountOwnerPatch(owner);
@@ -28895,7 +29013,8 @@ async function route(req, res) {
     if (!stateCheck.ok) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
       oauthRuntimeLog("tiktok", "state_rejected", { reason: stateCheck.error });
-      return html(res, 400, `<h1>TikTok OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (error) return html(res, 200, oauthCancelledBody("TikTok", "tiktok"));
+      return html(res, 400, oauthStateRejectedBody("TikTok", "tiktok"));
     }
     // A cancel or a return with no code already used the one-time state. Save that
     // before leaving so the same link cannot be replayed.
@@ -28903,7 +29022,7 @@ async function route(req, res) {
       await saveModel(sharedModel);
       if (error) {
         oauthRuntimeLog("tiktok", "callback_provider_error", { returnedError: "provider-error" });
-        return html(res, 200, `<h1>TikTok connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+        return html(res, 200, oauthCancelledBody("TikTok", "tiktok"));
       }
       oauthRuntimeLog("tiktok", "callback_missing_code", { hasState: Boolean(state) });
       return html(res, 200, `<h1>No TikTok code received</h1><p>TikTok did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
@@ -29021,13 +29140,14 @@ async function route(req, res) {
     });
     if (!stateCheck.ok) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
-      return html(res, 400, `<h1>Pinterest OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (error) return html(res, 200, oauthCancelledBody("Pinterest", "pinterest"));
+      return html(res, 400, oauthStateRejectedBody("Pinterest", "pinterest"));
     }
     // A cancel or a return with no code already used the one-time state. Save that
     // before leaving so the same link cannot be replayed.
     if (error || !code) {
       await saveModel(sharedModel);
-      if (error) return html(res, 200, `<h1>Pinterest connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (error) return html(res, 200, oauthCancelledBody("Pinterest", "pinterest"));
       return html(res, 200, `<h1>No Pinterest code received</h1><p>Pinterest did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
@@ -29125,16 +29245,17 @@ async function route(req, res) {
     });
     if (!stateCheck.ok) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
-      return html(res, 400, `<h1>Etsy OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (error) return html(res, 200, oauthCancelledBody("Etsy", "etsy"));
+      return html(res, 400, oauthStateRejectedBody("Etsy", "etsy"));
     }
     // A cancel, a return with no code, or a state with no server-side PKCE verifier
     // already used the one-time state. Save that before leaving so the same link
     // cannot be replayed.
     if (error || !code || !stateCheck.record?.codeVerifier) {
       await saveModel(sharedModel);
-      if (error) return html(res, 200, `<h1>Etsy connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (error) return html(res, 200, oauthCancelledBody("Etsy", "etsy"));
       if (!code) return html(res, 200, `<h1>No Etsy code received</h1><p>Etsy did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
-      return html(res, 400, `<h1>Etsy OAuth state rejected</h1><p>${escapeHtml("Etsy PKCE verifier is missing. Start the connection again.")}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, oauthStateRejectedBody("Etsy", "etsy"));
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
@@ -29240,13 +29361,14 @@ async function route(req, res) {
     const stateCheck = consumeOAuthState(sharedModel, "linkedin", state, { session, allowSignedRecovery: false, requireSessionOwner: true });
     if (!stateCheck.ok) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
-      return html(res, 400, `<h1>LinkedIn OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (error) return html(res, 200, oauthCancelledBody("LinkedIn", "linkedin"));
+      return html(res, 400, oauthStateRejectedBody("LinkedIn", "linkedin"));
     }
     // A cancel or a return with no code already used the one-time state. Save that
     // before leaving so the same link cannot be replayed.
     if (error || !code) {
       await saveModel(sharedModel);
-      if (error) return html(res, 200, `<h1>LinkedIn connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (error) return html(res, 200, oauthCancelledBody("LinkedIn", "linkedin"));
       return html(res, 200, `<h1>No LinkedIn code received</h1><p>LinkedIn did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
@@ -29379,13 +29501,14 @@ async function route(req, res) {
     const stateCheck = consumeOAuthState(sharedModel, "patreon", state, { session, allowSignedRecovery: false, requireSessionOwner: true });
     if (!stateCheck.ok) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
-      return html(res, 400, `<h1>Patreon OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (error) return html(res, 200, oauthCancelledBody("Patreon", "patreon"));
+      return html(res, 400, oauthStateRejectedBody("Patreon", "patreon"));
     }
     // A cancel or a return with no code already used the one-time state. Save that
     // before leaving so the same link cannot be replayed.
     if (error || !code) {
       await saveModel(sharedModel);
-      if (error) return html(res, 200, `<h1>Patreon connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (error) return html(res, 200, oauthCancelledBody("Patreon", "patreon"));
       return html(res, 200, `<h1>No Patreon code received</h1><p>Patreon did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
@@ -29477,7 +29600,11 @@ async function route(req, res) {
       model.oauthConsumedStates = cloneJson(sharedModel.oauthConsumedStates || []);
       await saveModelForUser(model, owner);
     }
-    return html(res, 200, oauthReturnBody("Patreon", model.integrations.patreon, { provider: "patreon" }), "/app");
+    return html(res, 200, oauthReturnBody("Patreon", model.integrations.patreon, {
+      provider: "patreon",
+      status: exchangeSucceeded ? "connected" : "error",
+      title: exchangeSucceeded ? "Patreon connected" : "Patreon wasn't connected"
+    }), "/app");
   }
 
   if (url.pathname === "/api/oauth/shopify/start" && req.method === "GET") {
@@ -29526,7 +29653,8 @@ async function route(req, res) {
       if (!hmacOk && !error && stateWasNeverIssued) {
         return html(res, 400, `<h1>Shopify callback rejected</h1><p>The Shopify HMAC did not validate. Restart the Shopify connection from Social Cues.</p><p><a href="/app">Back to Social Cues</a></p>`);
       }
-      return html(res, 400, `<h1>Shopify OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (error) return html(res, 200, oauthCancelledBody("Shopify", "shopify"));
+      return html(res, 400, oauthStateRejectedBody("Shopify", "shopify"));
     }
     const pendingShop = strictShopifyShopDomain(stateCheck.record.shop || "");
     const shopMatches = Boolean(shop && pendingShop && shop === pendingShop);
@@ -29535,7 +29663,7 @@ async function route(req, res) {
     // be replayed.
     if (error || !hmacOk || !shopMatches || !code) {
       await saveModel(sharedModel);
-      if (error) return html(res, 200, `<h1>Shopify connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (error) return html(res, 200, oauthCancelledBody("Shopify", "shopify"));
       if (!hmacOk) return html(res, 400, `<h1>Shopify callback rejected</h1><p>The Shopify HMAC did not validate. Restart the Shopify connection from Social Cues.</p><p><a href="/app">Back to Social Cues</a></p>`);
       if (!shopMatches) return html(res, 400, `<h1>Shopify shop rejected</h1><p>The Shopify shop did not match the store that started this connection.</p><p><a href="/app">Back to Social Cues</a></p>`);
       return html(res, 200, `<h1>Shopify callback incomplete</h1><p>Shopify did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
@@ -29639,13 +29767,14 @@ async function route(req, res) {
     });
     if (!stateCheck.ok) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
-      return html(res, 400, `<h1>Twitch OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (error) return html(res, 200, oauthCancelledBody("Twitch", "twitch"));
+      return html(res, 400, oauthStateRejectedBody("Twitch", "twitch"));
     }
     // A cancel or a return with no code already used the one-time state. Save that
     // before leaving so the same link cannot be replayed.
     if (error || !code) {
       await saveModel(sharedModel);
-      if (error) return html(res, 200, `<h1>Twitch connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (error) return html(res, 200, oauthCancelledBody("Twitch", "twitch"));
       return html(res, 200, `<h1>No Twitch code received</h1><p>Twitch did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
@@ -29744,16 +29873,17 @@ async function route(req, res) {
     });
     if (!stateCheck.ok) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
-      return html(res, 400, `<h1>Canva OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (error) return html(res, 200, oauthCancelledBody("Canva", "canva"));
+      return html(res, 400, oauthStateRejectedBody("Canva", "canva"));
     }
     // A cancel, a return with no code, or a state with no server-side PKCE verifier
     // already used the one-time state. Save that before leaving so the same link
     // cannot be replayed.
     if (error || !code || !stateCheck.record?.codeVerifier) {
       await saveModel(sharedModel);
-      if (error) return html(res, 200, `<h1>Canva connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (error) return html(res, 200, oauthCancelledBody("Canva", "canva"));
       if (!code) return html(res, 200, `<h1>No Canva code received</h1><p>Canva did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
-      return html(res, 400, `<h1>Canva OAuth state rejected</h1><p>${escapeHtml("Canva PKCE verifier is missing. Start the connection again.")}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, oauthStateRejectedBody("Canva", "canva"));
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
@@ -29857,15 +29987,16 @@ async function route(req, res) {
     });
     if (!stateCheck.ok) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
-      return html(res, 400, `<h1>YouTube OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (error) return html(res, 200, oauthCancelledBody("YouTube", "youtube"));
+      return html(res, 400, oauthStateRejectedBody("YouTube", "youtube"));
     }
     // A cancel or a return with no code already used the one-time state. Save that
     // before leaving so the same link cannot be replayed.
     if (error || !code || !stateCheck.record?.codeVerifier) {
       await saveModel(sharedModel);
-      if (error) return html(res, 200, `<h1>YouTube connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (error) return html(res, 200, oauthCancelledBody("YouTube", "youtube"));
       if (!code) return html(res, 200, `<h1>No YouTube code received</h1><p>Google did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
-      return html(res, 400, `<h1>YouTube OAuth state rejected</h1><p>${escapeHtml("Google PKCE verifier is missing. Start the connection again.")}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, oauthStateRejectedBody("YouTube", "youtube"));
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
@@ -29961,7 +30092,11 @@ async function route(req, res) {
       if (!persistenceCheck.ok) model.integrations[googleBusinessMode ? "google_business" : "youtube"] = `${account.name} authorized; secure token storage still needs attention.`;
     }
     const providerKey = googleBusinessMode ? "google_business" : "youtube";
-    return html(res, 200, oauthReturnBody(googleBusinessMode ? "Google Business Profile" : "YouTube", model.integrations[providerKey], { provider: providerKey }), "/app");
+    return html(res, 200, oauthReturnBody(googleBusinessMode ? "Google Business Profile" : "YouTube", model.integrations[providerKey], {
+      provider: providerKey,
+      status: account?.status === "connected" ? "connected" : "error",
+      title: account?.status === "connected" ? `${googleBusinessMode ? "Google Business Profile" : "YouTube"} connected` : `${googleBusinessMode ? "Google Business Profile" : "YouTube"} wasn't connected`
+    }), "/app");
   }
 
   if (url.pathname === "/api/oauth/meta/start" && req.method === "GET") {
@@ -30019,13 +30154,14 @@ async function route(req, res) {
     });
     if (!stateCheck.ok) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
-      return html(res, 400, `<h1>Instagram OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (error) return html(res, 200, oauthCancelledBody("Instagram", "instagram"));
+      return html(res, 400, oauthStateRejectedBody("Instagram", "instagram"));
     }
     // A cancel or a return with no code already used the one-time state. Save that
     // before leaving so the same link cannot be replayed.
     if (error || !code) {
       await saveModel(sharedModel);
-      if (error) return html(res, 200, `<h1>Instagram connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (error) return html(res, 200, oauthCancelledBody("Instagram", "instagram"));
       return html(res, 200, `<h1>No Instagram code received</h1><p>Instagram did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
@@ -30057,7 +30193,7 @@ async function route(req, res) {
     if (account) {
       return html(res, 200, oauthReturnBody("Instagram", `Social Cues exchanged the Instagram authorization code, encrypted the token material, and stored ${account.handle || account.name || "the Instagram account"}.`, { provider: "instagram", title: "Instagram connected" }), "/app");
     }
-    return html(res, 200, `<h1>Instagram returned an authorization code</h1><p>Social Cues captured the callback but could not complete token exchange yet.</p><p>${escapeHtml(exchangeError ? exchangeError.message : "Add the Instagram app secret and retry.")}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    return html(res, 200, oauthFailedBody("Instagram", "instagram"), "/app");
   }
 
   if (url.pathname === "/api/oauth/meta/callback" && req.method === "GET") {
@@ -30065,7 +30201,7 @@ async function route(req, res) {
     const code = url.searchParams.get("code");
     const state = url.searchParams.get("state") || "";
     if (error) {
-      return html(res, 200, `<h1>Meta connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 200, oauthCancelledBody("Meta", "meta"));
     }
     if (!code) {
       return html(res, 200, `<h1>No Meta code received</h1><p>Meta did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
@@ -30079,7 +30215,7 @@ async function route(req, res) {
     });
     if (!stateCheck.ok) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
-      return html(res, 400, `<h1>Meta OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      return html(res, 400, oauthStateRejectedBody("Meta", "meta"));
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);
     const model = owner ? await modelForSession({ user: owner }, sharedModel) : sharedModel;
@@ -30116,7 +30252,7 @@ async function route(req, res) {
       const items = connected.map(account => `<li>${account.name} (${account.platform})</li>`).join("");
       return html(res, 200, oauthReturnBody("Meta", `Social Cues exchanged the authorization code, encrypted the token material, and stored the accounts it could discover from the granted permissions.<ul>${items}</ul>`, { provider: "meta", title: "Meta connected" }), "/app");
     }
-    return html(res, 200, `<h1>Meta returned an authorization code</h1><p>Social Cues captured the callback but could not complete token exchange yet.</p><p>${escapeHtml(exchangeError ? exchangeError.message : "Add the Meta app secret and retry.")}</p><p><a href="/app">Back to Social Cues</a></p>`);
+    return html(res, 200, oauthFailedBody("Meta", "meta"), "/app");
   }
 
   if (url.pathname === "/api/supabase/status" && req.method === "GET") {
@@ -33277,13 +33413,14 @@ async function route(req, res) {
     });
     if (!stateCheck.ok) {
       if (!localWorkspacePersistence) await saveModel(sharedModel);
-      return html(res, 400, `<h1>Discord OAuth state rejected</h1><p>${escapeHtml(stateCheck.error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (error) return html(res, 200, oauthCancelledBody("Discord", "discord"));
+      return html(res, 400, oauthStateRejectedBody("Discord", "discord"));
     }
     // A cancel or a return with no code already used the one-time state. Save that
     // before leaving so the same link cannot be replayed.
     if (error || !code) {
       await saveModel(sharedModel);
-      if (error) return html(res, 200, `<h1>Discord connection stopped</h1><p>${escapeHtml(error)}</p><p><a href="/app">Back to Social Cues</a></p>`);
+      if (error) return html(res, 200, oauthCancelledBody("Discord", "discord"));
       return html(res, 200, `<h1>No Discord code received</h1><p>Discord did not return an authorization code.</p><p><a href="/app">Back to Social Cues</a></p>`);
     }
     const owner = userFromOAuthRecord(sharedModel, stateCheck.record, session);

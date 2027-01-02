@@ -296,7 +296,8 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const badText = await badCallback.text();
     assert.equal(badCallback.status, 400);
-    assert.match(badText, /<h1>Threads OAuth state rejected<\/h1><p>OAuth state was not issued by this backend or was already used\.<\/p>/);
+    assert.match(badText, /Threads wasn(?:'|&#39;)t connected/);
+    assert.match(badText, /already used/);
     assert.equal(badText.includes("<img"), false);
     assert.equal(badText.includes("onerror"), false);
     assert.equal((await readCalls()).length, 0);
@@ -306,7 +307,8 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const providerErrorText = await providerError.text();
     assert.equal(providerError.status, 200);
-    assert.match(providerErrorText, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.equal(providerErrorText.includes("<img"), false);
+    assert.equal(providerErrorText.includes("onerror"), false);
     assert.equal(providerErrorText.includes("<img"), false);
 
     const signup = await fetch(`${base}/api/auth/signup`, {
@@ -348,7 +350,7 @@ globalThis.fetch = async (input, init = {}) => {
     const nullCallback = await finishThreads("threads-null", nullState);
     const nullText = await nullCallback.text();
     assert.equal(nullCallback.status, 200);
-    assert.match(nullText, /Threads authorization-code exchange returned no access token/);
+    assert.match(nullText, /Threads wasn(?:'|&#39;)t connected/);
     assert.equal(nullText.includes("synthetic-threads"), false);
     assert.equal(child.exitCode, null);
 
@@ -356,14 +358,15 @@ globalThis.fetch = async (input, init = {}) => {
     const orphanCallback = await finishThreads("threads-no-long", orphanState);
     const orphanText = await orphanCallback.text();
     assert.equal(orphanCallback.status, 200);
-    assert.match(orphanText, /Threads long-lived token exchange returned no access token/);
+    assert.match(orphanText, /Threads wasn(?:'|&#39;)t connected/);
     assert.equal(JSON.stringify(await readDocument()).includes(SHORT_ORPHAN), false);
     assert.equal(child.exitCode, null);
 
     const htmlState = await startThreads();
     const htmlCallback = await finishThreads("threads-html-error", htmlState);
     const htmlText = await htmlCallback.text();
-    assert.match(htmlText, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.equal(htmlText.includes("<img"), false);
+    assert.equal(htmlText.includes("onerror"), false);
     assert.equal(htmlText.includes("<img"), false);
 
     const okState = await startThreads();
@@ -398,7 +401,7 @@ globalThis.fetch = async (input, init = {}) => {
     const replay = await finishThreads("threads-ok", okState);
     const replayText = await replay.text();
     assert.equal(replay.status, 400);
-    assert.match(replayText, /OAuth state was already used\. Start the connection again\./);
+    assert.match(replayText, /already used/);
     assert.equal(replayText.includes("<img"), false);
     assert.equal((await readCalls()).length, callCountAfterOk);
     assert.equal(decryptCredential((await storedThreadsAccount()).credential), LONG_TOKEN);

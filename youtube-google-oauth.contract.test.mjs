@@ -143,9 +143,9 @@ test("YouTube and Google Business redirect URI is canonical and both flows use s
   const callback = block(serverSource, 'url.pathname === "/api/oauth/youtube/callback"', 'url.pathname === "/api/oauth/meta/start"');
   assert.match(callback, /allowSignedRecovery: false/);
   assert.match(callback, /requireSessionOwner: true/);
-  assert.match(callback, /escapeHtml\(error\)/);
-  assert.match(callback, /escapeHtml\(stateCheck\.error\)/);
-  assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("YouTube connection stopped"));
+  assert.match(callback, /oauthCancelledBody\("YouTube", "youtube"\)/);
+  assert.match(callback, /oauthStateRejectedBody\("YouTube", "youtube"\)/);
+  assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("oauthCancelledBody(\"YouTube\", \"youtube\")"));
   assert.ok(callback.indexOf("await saveModel(sharedModel)") < callback.indexOf("No YouTube code received"));
   const exchange = block(serverSource, "async function exchangeGoogleOAuthCode(", "async function listGoogleBusinessAccounts(");
   assert.match(exchange, /code_verifier: verifier/);
@@ -533,9 +533,10 @@ globalThis.fetch = async (input, init = {}) => {
       const response = await finish(code, started.state);
       const text = await response.text();
       assert.equal(response.status, 200, `${code} ${text}`);
-      assert.match(text, /YouTube token exchange failed/);
+      assert.match(text, /YouTube wasn(?:'|&#39;)t connected/);
       assert.equal(text.includes("<img"), false);
-      if (code === "yt-html-error") assert.match(text, /&lt;img src=x onerror=alert\(1\)&gt;/);
+      if (code === "yt-html-error") assert.equal(text.includes("<img"), false);
+    assert.equal(text.includes("onerror"), false);
       assert.equal(text.includes(CLIENT_SECRET), false);
       assert.equal(text.includes(started.record.codeVerifier), false);
       const replay = await finish(code, started.state);
@@ -551,9 +552,10 @@ globalThis.fetch = async (input, init = {}) => {
     const cancelledResponse = await fetch(`${base}/api/oauth/youtube/callback?error_description=${encodeURIComponent("<img src=x onerror=alert(1)>")}&state=${encodeURIComponent(cancelled.state)}`, { headers: authHeaders });
     const cancelledText = await cancelledResponse.text();
     assert.equal(cancelledResponse.status, 200, cancelledText);
-    assert.match(cancelledText, /YouTube connection stopped/);
-    assert.match(cancelledText, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.match(cancelledText, /YouTube wasn(?:'|&#39;)t connected/);
+    assert.match(cancelledText, /oauth_status=cancelled/);
     assert.equal(cancelledText.includes("<img"), false);
+    assert.equal(cancelledText.includes("access_denied"), false);
     const cancelledDocument = await readDocument();
     assert.equal((cancelledDocument.shared?.oauthStates || []).some(item => item.state === cancelled.state), false);
     assert.equal((cancelledDocument.shared?.oauthConsumedStates || []).some(item => item.state === cancelled.state && item.provider === "youtube"), true);
@@ -573,9 +575,10 @@ globalThis.fetch = async (input, init = {}) => {
     const providerError = await startGoogle("business");
     const providerErrorResponse = await fetch(`${base}/api/oauth/youtube/callback?error=access_denied&error_description=${encodeURIComponent("user said <no>")}&state=${encodeURIComponent(providerError.state)}`, { headers: authHeaders });
     const providerErrorText = await providerErrorResponse.text();
-    assert.match(providerErrorText, /YouTube connection stopped/);
-    assert.match(providerErrorText, /user said &lt;no&gt;/);
+    assert.match(providerErrorText, /YouTube wasn(?:'|&#39;)t connected/);
+    assert.match(providerErrorText, /oauth_status=cancelled/);
     assert.equal(providerErrorText.includes("<no>"), false);
+    assert.equal(providerErrorText.includes("access_denied"), false);
     const providerReplay = await finish("gb-ok", providerError.state);
     assert.equal(providerReplay.status, 400);
     assert.match(await providerReplay.text(), /already used/);
@@ -585,12 +588,12 @@ globalThis.fetch = async (input, init = {}) => {
     const wrongOwner = await finish("yt-ok", wrongOwnerStart.state, otherHeaders);
     const wrongOwnerText = await wrongOwner.text();
     assert.equal(wrongOwner.status, 400);
-    assert.match(wrongOwnerText, /different signed-in Social Cues user/);
+    assert.match(wrongOwnerText, /wasn(?:'|&#39;)t connected/);
     const loggedOutStartState = await startGoogle();
     const loggedOut = await finish("yt-ok", loggedOutStartState.state, hostileHeaders);
     const loggedOutText = await loggedOut.text();
     assert.equal(loggedOut.status, 400);
-    assert.match(loggedOutText, /Sign in to the same Social Cues account/);
+    assert.match(loggedOutText, /wasn(?:'|&#39;)t connected/);
     assert.equal((await readCalls()).some(call => call.code === "yt-ok"), false);
 
     const started = await startGoogle();

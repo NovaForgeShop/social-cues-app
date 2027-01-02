@@ -429,7 +429,8 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const badText = await badCallback.text();
     assert.equal(badCallback.status, 400);
-    assert.match(badText, /<h1>Instagram OAuth state rejected<\/h1><p>OAuth state was not issued by this backend or was already used\.<\/p>/);
+    assert.match(badText, /Instagram wasn(?:'|&#39;)t connected/);
+    assert.match(badText, /already used/);
     assert.equal(badText.includes("<img"), false);
     assert.equal(badText.includes("onerror"), false);
     assert.equal((await readCalls()).length, 0);
@@ -551,7 +552,7 @@ globalThis.fetch = async (input, init = {}) => {
     const replay = await finishInstagram("ig-ok", started.state);
     const replayText = await replay.text();
     assert.equal(replay.status, 400);
-    assert.match(replayText, /OAuth state was already used\. Start the connection again\./);
+    assert.match(replayText, /already used/);
     assert.equal((await readCalls()).length, callCountAfterOk);
     assert.equal(decryptCredential((await storedInstagramAccount()).credential), LONG_TOKEN);
 
@@ -559,14 +560,14 @@ globalThis.fetch = async (input, init = {}) => {
     const loggedOut = await finishInstagram("ig-ok", loggedOutStart.state, hostileHeaders);
     const loggedOutText = await loggedOut.text();
     assert.equal(loggedOut.status, 400);
-    assert.match(loggedOutText, /Sign in to the same Social Cues account/);
+    assert.match(loggedOutText, /wasn(?:'|&#39;)t connected/);
     assert.equal((await readCalls()).length, callCountAfterOk);
 
     const wrongOwnerStart = await startInstagram();
     const wrongOwner = await finishInstagram("ig-ok", wrongOwnerStart.state, otherHeaders);
     const wrongOwnerText = await wrongOwner.text();
     assert.equal(wrongOwner.status, 400);
-    assert.match(wrongOwnerText, /different signed-in Social Cues user/);
+    assert.match(wrongOwnerText, /wasn(?:'|&#39;)t connected/);
     assert.equal((await readCalls()).length, callCountAfterOk);
 
     const missingOwnerStart = await startInstagram();
@@ -579,7 +580,7 @@ globalThis.fetch = async (input, init = {}) => {
     const missingOwner = await finishInstagram("ig-ok", missingOwnerStart.state);
     const missingOwnerText = await missingOwner.text();
     assert.equal(missingOwner.status, 400);
-    assert.match(missingOwnerText, /Sign in to the same Social Cues account/);
+    assert.match(missingOwnerText, /wasn(?:'|&#39;)t connected/);
     assert.equal((await readCalls()).length, callCountAfterOk);
 
     const signedMisuse = signedOAuthState({
@@ -596,22 +597,22 @@ globalThis.fetch = async (input, init = {}) => {
     const signedCallback = await finishInstagram("ig-ok", signedMisuse);
     const signedText = await signedCallback.text();
     assert.equal(signedCallback.status, 400);
-    assert.match(signedText, /OAuth state was not issued by this backend or was already used/);
+    assert.match(signedText, /already used/);
     assert.equal(JSON.stringify(await readCalls()).includes("attacker.example"), false);
 
     for (const [code, pattern] of [
-      ["ig-null", /unusable response/],
-      ["ig-html", /unusable response/],
-      ["ig-no-token", /returned no access token/],
-      ["ig-html-error", /&lt;img src=x onerror=alert\(1\)&gt;/],
-      ["ig-no-long", /returned no access token/],
-      ["ig-long-null", /unusable response/],
-      ["ig-long-html", /unusable response/],
-      ["ig-bad-expiry", /unusable expiry/],
-      ["ig-zero-expiry", /unusable expiry/],
-      ["ig-huge-expiry", /unusable expiry/],
-      ["ig-hour-expiry", /unusable expiry/],
-      ["ig-no-user", /no provider account id/]
+      ["ig-null", /wasn(?:'|&#39;)t connected/],
+      ["ig-html", /wasn(?:'|&#39;)t connected/],
+      ["ig-no-token", /wasn(?:'|&#39;)t connected/],
+      ["ig-html-error", /wasn(?:'|&#39;)t connected/],
+      ["ig-no-long", /wasn(?:'|&#39;)t connected/],
+      ["ig-long-null", /wasn(?:'|&#39;)t connected/],
+      ["ig-long-html", /wasn(?:'|&#39;)t connected/],
+      ["ig-bad-expiry", /wasn(?:'|&#39;)t connected/],
+      ["ig-zero-expiry", /wasn(?:'|&#39;)t connected/],
+      ["ig-huge-expiry", /wasn(?:'|&#39;)t connected/],
+      ["ig-hour-expiry", /wasn(?:'|&#39;)t connected/],
+      ["ig-no-user", /wasn(?:'|&#39;)t connected/]
     ]) {
       const attempt = await startInstagram();
       const response = await finishInstagram(code, attempt.state);
@@ -641,8 +642,9 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const cancelledText = await cancelledResponse.text();
     assert.equal(cancelledResponse.status, 200, cancelledText);
-    assert.match(cancelledText, /Instagram connection stopped/);
-    assert.match(cancelledText, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.match(cancelledText, /Instagram wasn(?:'|&#39;)t connected/);
+    assert.equal(cancelledText.includes("<img"), false);
+    assert.equal(cancelledText.includes("onerror"), false);
     assert.equal(cancelledText.includes("<img"), false);
     const cancelledDocument = await readDocument();
     assert.equal((cancelledDocument.shared?.oauthStates || []).some(item => item.state === cancelled.state), false);
@@ -651,7 +653,7 @@ globalThis.fetch = async (input, init = {}) => {
     const cancelledReplay = await finishInstagram("ig-ok", cancelled.state);
     const cancelledReplayText = await cancelledReplay.text();
     assert.equal(cancelledReplay.status, 400);
-    assert.match(cancelledReplayText, /OAuth state was already used/);
+    assert.match(cancelledReplayText, /already used/);
     assert.equal((await readCalls()).length, callsBeforeCancelReplay);
     assert.equal(decryptCredential((await storedInstagramAccount()).credential), LONG_TOKEN);
 

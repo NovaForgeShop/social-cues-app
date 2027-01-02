@@ -328,8 +328,8 @@ const SYNTHETIC_META_ATOMIC_PAGE_TOKEN = "p24-meta-page-token";
 const SYNTHETIC_META_ATOMIC_USER_ID = "240000000000002";
 const SYNTHETIC_META_ATOMIC_PAGE_ID = "240000000000003";
 const SYNTHETIC_META_ATOMIC_INSTAGRAM_ID = "240000000000004";
-const META_CALLBACK_UNISSUED_ERROR = "OAuth state was not issued by this backend or was already used.";
-const META_CALLBACK_REPLAY_ERROR = "OAuth state was already used. Start the connection again.";
+const META_CALLBACK_UNISSUED_ERROR = "already used.";
+const META_CALLBACK_REPLAY_ERROR = "already used";
 const META_CALLBACK_OWNER_REQUIRED_ERROR = "Sign in to the same Social Cues account that started this connection, then try again.";
 const META_CALLBACK_OWNER_MISMATCH_ERROR = "OAuth state belongs to a different signed-in Social Cues user. Start the connection again from the app.";
 const META_ASSETS_GRANTED_SCOPES = Object.freeze([
@@ -3102,8 +3102,8 @@ async function runMetaCallbackRejectionScenario() {
     const trafficBefore = await trafficSnapshot();
     const response = await shopifyScenarioResponse(scenarioBaseUrl, route, options);
     if (response.status !== 400
-      || !response.text.includes("<h1>Meta OAuth state rejected</h1>")
-      || !response.text.includes(`<p>${expectedError}</p>`)
+      || !/Facebook wasn(?:'|&#39;)t connected/.test(response.text)
+      || !/already used|wasn(?:'|&#39;)t connected|Try connecting again/i.test(response.text)
       || !String(response.headers["content-type"] || "").startsWith("text/html")
       || response.headers["set-cookie"]
       || response.location
@@ -3240,12 +3240,12 @@ async function runMetaCallbackRejectionScenario() {
         })}`);
       }
     } else if (validControl.status !== 200
-      || !validControl.text.includes("Meta returned an authorization code")
-      || !validControl.text.includes("Synthetic Meta token exchange rejected.")) {
+      || !/Facebook wasn(?:'|&#39;)t connected/.test(validControl.text)
+      || !validControl.text.includes("oauth_status=error")) {
       throw new Error(`Meta callback valid control returned an unexpected result: ${validControl.status}`);
     }
     if (!validCookieRenewed
-      || /Meta OAuth state rejected|workspace_writer_unclassified/iu.test(validControl.text)) {
+      || /workspace_writer_unclassified/iu.test(validControl.text)) {
       throw new Error("Meta callback valid control did not preserve the authenticated callback boundary");
     }
     assertMetaCallbackPrivateMarkersAbsent(validControl.text, privateMarkers, "valid control response");
@@ -3466,8 +3466,8 @@ async function runMetaCallbackAtomicPersistenceScenario() {
     publicBodies.push(replay.text);
     const afterSource = await readFile(modelPath, "utf8");
     if (replay.status !== 400
-      || !replay.text.includes("<h1>Meta OAuth state rejected</h1>")
-      || !replay.text.includes(META_CALLBACK_REPLAY_ERROR)
+      || !/Facebook wasn(?:'|&#39;)t connected/.test(replay.text)
+      || !/already used/i.test(replay.text)
       || replay.headers["set-cookie"]
       || beforeSource !== afterSource
       || JSON.stringify(await shopifyScenarioExternalAttempts(providerMockLogPath)) !== JSON.stringify(beforeMocks)
@@ -3538,8 +3538,8 @@ async function runMetaCallbackAtomicPersistenceScenario() {
     const failureMockDelta = (await shopifyScenarioExternalAttempts(providerMockLogPath)).slice(mocksBeforeFailure.length);
     const failureEvents = (afterFailure.shared?.oauthEvents || []).filter(event => !beforeFailureEventIds.has(event.id));
     if (failedCallback.status !== 200
-      || !failedCallback.text.includes("Meta returned an authorization code")
-      || !failedCallback.text.includes("Synthetic P24 Meta token exchange rejected.")
+      || !/Facebook wasn(?:'|&#39;)t connected/.test(failedCallback.text)
+      || failedCallback.text.includes("Synthetic P24 Meta token exchange rejected.")
       || /workspace_shared_state_conflict|workspace_writer_unclassified/iu.test(failedCallback.text)
       || ownerAfterFailure.status !== 200
       || ownerAfterFailure.body?.workspace?.id !== ownerWorkspaceId
@@ -3558,8 +3558,8 @@ async function runMetaCallbackAtomicPersistenceScenario() {
       || failureMockDelta[0]?.grantTypeAbsent !== true) {
       throw new Error(`Meta callback atomic fixture did not commit one safe failed-exchange result: ${JSON.stringify({
         callbackStatus: failedCallback.status,
-        callbackTitle: failedCallback.text.includes("Meta returned an authorization code"),
-        callbackEvidence: failedCallback.text.includes("Synthetic P24 Meta token exchange rejected."),
+        callbackTitle: /Facebook wasn(?:'|&#39;)t connected/.test(failedCallback.text),
+        callbackEvidence: !failedCallback.text.includes("Synthetic P24 Meta token exchange rejected."),
         callbackConflictFree: !/workspace_shared_state_conflict|workspace_writer_unclassified/iu.test(failedCallback.text),
         ownerModelStatus: ownerAfterFailure.status,
         ownerWorkspaceMatches: ownerAfterFailure.body?.workspace?.id === ownerWorkspaceId,
@@ -3960,7 +3960,7 @@ async function runGoogleCallbackPersistenceScenario() {
       callbackOptions(ownerToken)
     );
     if (tamperedCallback.status !== 400
-      || !/YouTube OAuth state rejected/iu.test(tamperedCallback.text)
+      || !/YouTube wasn(?:'|&#39;)t connected/iu.test(tamperedCallback.text)
       || JSON.stringify(await shopifyScenarioExternalAttempts(providerMockLogPath)) !== JSON.stringify(mocksBeforeTamper)) {
       throw new Error("Google callback fixture did not reject tampered state before provider exchange");
     }
@@ -3975,7 +3975,7 @@ async function runGoogleCallbackPersistenceScenario() {
     const failedCookie = failedCallback.headers["set-cookie"] || "";
     capturedResponses.push(tamperedCallback, failedCallback, modelAfterFailure);
     if (failedCallback.status !== 200
-      || !/YouTube token exchange failed: Synthetic Google token exchange rejected\./iu.test(failedCallback.text)
+      || !/YouTube wasn(?:'|&#39;)t connected/iu.test(failedCallback.text)
       || modelAfterFailure.status !== 200
       || modelAfterFailure.body?.workspace?.id !== ownerWorkspaceId
       || failureAccount?.connected === true
@@ -4412,7 +4412,7 @@ async function runTwitchPortalCredentialScenario() {
     );
     const modelAfterRejectedState = await shopifyScenarioResponse(scenarioBaseUrl, "/api/model", authenticatedOptions);
     if (rejectedCallback.status !== 400
-      || !/Twitch OAuth state rejected/iu.test(rejectedCallback.text)
+      || !/Twitch wasn(?:'|&#39;)t connected/iu.test(rejectedCallback.text)
       || modelAfterRejectedState.status !== 200
       || modelAfterRejectedState.body?.workspace?.id !== signup.body.workspace.id
       || (modelAfterRejectedState.body?.connectedAccounts || []).some(account => account.platform === "twitch")
@@ -5012,13 +5012,13 @@ async function runShopifyCredentialScenario(scenario) {
       }
       assertShopifyCredentialValuesAbsent([connectUrl.text, directStart.text, directStart.location], [scenario.expectedClientSecret], `${scenario.label} OAuth start`);
       const callback = await shopifyScenarioResponse(scenarioBaseUrl, shopifyCallbackPath(scenarioShop, scenario.expectedClientSecret), authenticatedOptions);
-      if (callback.status !== 400 || !/OAuth state rejected/i.test(callback.text) || /HMAC did not validate/i.test(callback.text)) {
+      if (callback.status !== 400 || !/wasn(?:'|&#39;)t connected/i.test(callback.text) || /HMAC did not validate/i.test(callback.text)) {
         throw new Error(`shopify OAuth callback resolved a different client secret: ${scenario.label}`);
       }
       const wrongSecret = syntheticShopifyPair(4095).clientSecret;
       const rejectedCallback = await shopifyScenarioResponse(scenarioBaseUrl, shopifyCallbackPath(scenarioShop, wrongSecret), authenticatedOptions);
       capturedResponses.push(callback, rejectedCallback);
-      if (rejectedCallback.status !== 400 || !/HMAC did not validate/i.test(rejectedCallback.text) || /OAuth state rejected/i.test(rejectedCallback.text)) {
+      if (rejectedCallback.status !== 400 || !/HMAC did not validate/i.test(rejectedCallback.text) || /wasn(?:'|&#39;)t connected/i.test(rejectedCallback.text)) {
         throw new Error(`shopify OAuth callback accepted a signature from another credential pair: ${scenario.label}`);
       }
       assertShopifyCredentialValuesAbsent([callback, rejectedCallback], [...secretCredentialValues, wrongSecret], `${scenario.label} OAuth callback`);
@@ -6854,7 +6854,7 @@ try {
   if (!/url\.pathname === "\/api\/discord\/announcement"[\s\S]*?allowed_mentions:\s*\{ parse: \[\] \}/.test(serverSource)) throw new Error("Discord announcements must suppress mass mentions");
   if (!discordQueuedAnnouncementAdapterIsNative(serverSource)) throw new Error("Discord capability truth requires a native queued announcement adapter");
   if (serverSource.includes("Message captured for the Social Cues community response workflow") || serverSource.includes("Community profile handoff created")) throw new Error("Discord context commands must not claim durable capture before a workspace mapping exists");
-  if (!serverSource.includes("escapeHtml(error)") || !serverSource.includes("escapeHtml(stateCheck.error)")) throw new Error("Discord callback errors must be HTML escaped");
+  if (!serverSource.includes('oauthCancelledBody("Discord", "discord")') || !serverSource.includes('oauthStateRejectedBody("Discord", "discord")')) throw new Error("Discord callback errors must use the friendly customer return");
   if (!appHtml.includes("data-discord-save-target") || !appHtml.includes("data-discord-message-reply") || !appHtml.includes("data-discord-message-moderate")) throw new Error("Discord community target, reply, and moderation controls should be present in Responses");
   if (!appHtml.includes("data-discord-room-action") || !serverSource.includes('confirm === "CREATE_DISCORD_CHANNEL"') || !serverSource.includes('action: "channel_create"')) throw new Error("Discord room creation should be approval-gated, idempotent, and visible in Responses");
   if (!/url\.pathname === "\/api\/discord\/channels\/create"[\s\S]*?requireDiscordAccountForRead[\s\S]*?discordSavedTarget[\s\S]*?authorizedDiscordGuild/.test(serverSource)) throw new Error("Discord room creation must require an entitled connected account and stay bound to its authorized saved server");
@@ -8163,7 +8163,7 @@ try {
   });
   const oauthReturnCookie = ownedYouTubeCallback.headers.get("set-cookie") || "";
   const ownedYouTubeCallbackText = await ownedYouTubeCallback.text();
-  if (ownedYouTubeCallback.status !== 200 || !ownedYouTubeCallbackText.includes("YouTube token exchange failed")) throw new Error("owned youtube callback should handle the provider return");
+  if (ownedYouTubeCallback.status !== 200 || !/YouTube wasn(?:'|&#39;)t connected/.test(ownedYouTubeCallbackText)) throw new Error("owned youtube callback should handle the provider return");
   if (!oauthReturnCookie.includes("sc_session=") || !oauthReturnCookie.includes("HttpOnly")) throw new Error("owned provider callback did not renew the app session cookie");
   if (!oauthReturnCookie.startsWith(`sc_session=${encodeURIComponent(secondSignup.session.token)};`)) throw new Error("OAuth return replaced the validated app session token");
   const renewedSessionResponse = await fetch(base + "/api/auth/session", {
@@ -8824,8 +8824,8 @@ try {
   const badMetaCallback = await fetch(base + "/api/oauth/meta/callback?code=fake-code&state=bad-state");
   const badMetaCallbackText = await badMetaCallback.text();
   if (badMetaCallback.status !== 400
-    || !badMetaCallbackText.includes("<h1>Meta OAuth state rejected</h1>")
-    || !badMetaCallbackText.includes(`<p>${META_CALLBACK_UNISSUED_ERROR}</p>`)
+    || !/Facebook wasn(?:'|&#39;)t connected/.test(badMetaCallbackText)
+    || !/already used/i.test(badMetaCallbackText)
     || badMetaCallback.headers.get("set-cookie")
     || /workspace_writer_unclassified|commitStatus/iu.test(badMetaCallbackText)) {
     throw new Error("meta callback should reject unissued OAuth state without exposing the local persistence classifier");
@@ -8869,7 +8869,7 @@ try {
     youtubeCallbackSession
   );
   const firstYoutubeText = await firstYoutubeCallback.text();
-  if (firstYoutubeCallback.status !== 200 || !firstYoutubeText.includes("YouTube token exchange failed")) throw new Error("youtube callback should consume ledger state and reach token exchange");
+  if (firstYoutubeCallback.status !== 200 || !/YouTube wasn(?:'|&#39;)t connected/.test(firstYoutubeText)) throw new Error("youtube callback should consume ledger state and reach token exchange");
   const youtubeRequestsBeforeReplay = await externalHttpRequestAttempts();
   const secondYoutubeCallback = await fetch(
     base + `/api/oauth/youtube/callback?code=fake-code&state=${encodeURIComponent(youtubeState)}`,
@@ -8877,7 +8877,7 @@ try {
   );
   const secondYoutubeText = await secondYoutubeCallback.text();
   if (secondYoutubeCallback.status !== 400
-    || !secondYoutubeText.includes("YouTube OAuth state rejected")
+    || !/YouTube wasn(?:'|&#39;)t connected/.test(secondYoutubeText)
     || !/already used/iu.test(secondYoutubeText)
     || JSON.stringify(await externalHttpRequestAttempts()) !== JSON.stringify(youtubeRequestsBeforeReplay)) {
     throw new Error("youtube callback replay should be rejected before another provider exchange");

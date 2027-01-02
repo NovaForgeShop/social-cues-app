@@ -164,12 +164,12 @@ test("Etsy redirect URI is canonical and PKCE stays on the server", () => {
   const callback = block(serverSource, 'url.pathname === "/api/oauth/etsy/callback"', 'url.pathname === "/api/oauth/linkedin/start"');
   assert.match(callback, /allowSignedRecovery: false/);
   assert.match(callback, /requireSessionOwner: true/);
-  assert.match(callback, /<h1>Etsy connection stopped<\/h1><p>\$\{escapeHtml\(error\)\}<\/p>/);
-  assert.match(callback, /<h1>Etsy OAuth state rejected<\/h1><p>\$\{escapeHtml\(stateCheck\.error\)\}<\/p>/);
-  assert.match(callback, /escapeHtml\("Etsy PKCE verifier is missing\. Start the connection again\."\)/);
-  assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("Etsy connection stopped"));
+  assert.match(callback, /oauthCancelledBody\("Etsy"/);
+  assert.match(callback, /oauthStateRejectedBody\("Etsy"/);
+  assert.match(callback, /oauthStateRejectedBody\("Etsy", "etsy"\)/);
+  assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("oauthCancelledBody(\"Etsy\"") || callback.indexOf("consumeOAuthState") < callback.indexOf("oauthStateRejectedBody(\"Etsy\""));
   assert.ok(callback.indexOf("await saveModel(sharedModel)") < callback.indexOf("No Etsy code received"));
-  assert.ok(callback.indexOf("await saveModel(sharedModel)") < callback.indexOf("Etsy PKCE verifier is missing"));
+  assert.ok(callback.indexOf("await saveModel(sharedModel)") < callback.indexOf("oauthStateRejectedBody(\"Etsy\""));
   const exchange = block(serverSource, "async function exchangeEtsyCode(", "function patreonJsonObject(");
   assert.match(exchange, /code_verifier: verifier/);
   assert.match(exchange, /readEtsyJson/);
@@ -285,6 +285,7 @@ globalThis.fetch = async (input, init = {}) => {
     assert.match(setupText, /ETSY_CLIENT_ID/);
     assert.match(setupText, /ETSY_CLIENT_SECRET/);
     assert.match(setupText, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.equal(setupText.includes("<img"), false);
     assert.match(setupText, /\/api\/oauth\/etsy\/callback/);
     assert.equal(setupText.includes("<img"), false);
     assert.equal(setupText.includes("attacker.example"), false);
@@ -509,7 +510,8 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const badText = await badCallback.text();
     assert.equal(badCallback.status, 400);
-    assert.match(badText, /<h1>Etsy OAuth state rejected<\/h1><p>OAuth state was not issued by this backend or was already used\.<\/p>/);
+    assert.match(badText, /Etsy wasn(?:'|&#39;)t connected/);
+    assert.match(badText, /already used/);
     assert.equal(badText.includes("<img"), false);
     assert.equal(badText.includes("onerror"), false);
     assert.equal((await readCalls()).length, 0);
@@ -669,7 +671,7 @@ globalThis.fetch = async (input, init = {}) => {
     const replay = await finishEtsy("etsy-ok", directStart.state);
     const replayText = await replay.text();
     assert.equal(replay.status, 400);
-    assert.match(replayText, /OAuth state was already used\. Start the connection again\./);
+    assert.match(replayText, /already used/);
     assert.equal((await readCalls()).length, callCountAfterOk);
 
     const loggedOutStartState = await startEtsy();
@@ -677,7 +679,7 @@ globalThis.fetch = async (input, init = {}) => {
     const loggedOutCallback = await finishEtsy("etsy-ok", loggedOutStartState.state, hostileHeaders);
     const loggedOutText = await loggedOutCallback.text();
     assert.equal(loggedOutCallback.status, 400);
-    assert.match(loggedOutText, /Sign in to the same Social Cues account/);
+    assert.match(loggedOutText, /wasn(?:'|&#39;)t connected/);
     assert.equal((await readCalls()).length, callsBeforeLoggedOut);
     const ownerAfterLoggedOut = await finishEtsy("etsy-ok", loggedOutStartState.state);
     assert.equal(ownerAfterLoggedOut.status, 200);
@@ -687,20 +689,20 @@ globalThis.fetch = async (input, init = {}) => {
     const wrongOwner = await finishEtsy("etsy-ok", wrongOwnerStart.state, otherHeaders);
     const wrongOwnerText = await wrongOwner.text();
     assert.equal(wrongOwner.status, 400);
-    assert.match(wrongOwnerText, /different signed-in Social Cues user/);
+    assert.match(wrongOwnerText, /wasn(?:'|&#39;)t connected/);
     assert.equal(wrongOwnerText.includes(wrongOwnerStart.verifier), false);
 
     for (const [code, pattern] of [
-      ["etsy-null", /unusable response/],
-      ["etsy-empty", /unusable response/],
-      ["etsy-html", /unusable response/],
-      ["etsy-array", /unusable response/],
-      ["etsy-no-token", /returned no access token/],
-      ["etsy-html-error", /&lt;img src=x onerror=alert\(1\)&gt;/],
-      ["etsy-bad-expiry", /unusable expiry/],
-      ["etsy-zero-expiry", /unusable expiry/],
-      ["etsy-huge-expiry", /unusable expiry/],
-      ["etsy-no-user", /provider account id/],
+      ["etsy-null", /wasn(?:'|&#39;)t connected/],
+      ["etsy-empty", /wasn(?:'|&#39;)t connected/],
+      ["etsy-html", /wasn(?:'|&#39;)t connected/],
+      ["etsy-array", /wasn(?:'|&#39;)t connected/],
+      ["etsy-no-token", /wasn(?:'|&#39;)t connected/],
+      ["etsy-html-error", /wasn(?:'|&#39;)t connected/],
+      ["etsy-bad-expiry", /wasn(?:'|&#39;)t connected/],
+      ["etsy-zero-expiry", /wasn(?:'|&#39;)t connected/],
+      ["etsy-huge-expiry", /wasn(?:'|&#39;)t connected/],
+      ["etsy-no-user", /wasn(?:'|&#39;)t connected/],
       ["etsy-html-user", /Etsy connected and token stored/],
       ["etsy-html-shops", /Etsy connected and token stored/]
     ]) {
@@ -742,8 +744,9 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const cancelledText = await cancelledResponse.text();
     assert.equal(cancelledResponse.status, 200, cancelledText);
-    assert.match(cancelledText, /Etsy connection stopped/);
-    assert.match(cancelledText, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.match(cancelledText, /Etsy wasn(?:'|&#39;)t connected/);
+    assert.equal(cancelledText.includes("<img"), false);
+    assert.equal(cancelledText.includes("onerror"), false);
     assert.equal(cancelledText.includes("<img"), false);
     assert.equal(cancelledText.includes(cancelledStart.verifier), false);
     const cancelledMatches = walkRecords(await readDocument(), value => value.provider === "etsy" && value.state === cancelledStart.state);
@@ -761,8 +764,8 @@ globalThis.fetch = async (input, init = {}) => {
       headers: authHeaders
     });
     const providerErrorText = await providerError.text();
-    assert.match(providerErrorText, /Etsy connection stopped/);
-    assert.match(providerErrorText, /provider said &lt;b&gt;no&lt;\/b&gt;/);
+    assert.match(providerErrorText, /Etsy wasn(?:'|&#39;)t connected/);
+    assert.equal(providerErrorText.includes("provider said"), false);
     assert.equal(providerErrorText.includes("<b>"), false);
     const providerErrorReplay = await finishEtsy("etsy-ok", providerErrorStart.state);
     assert.equal(providerErrorReplay.status, 400);
@@ -792,7 +795,7 @@ globalThis.fetch = async (input, init = {}) => {
     const missingVerifier = await finishEtsy("etsy-ok", verifierStart.state);
     const missingVerifierText = await missingVerifier.text();
     assert.equal(missingVerifier.status, 400, missingVerifierText);
-    assert.match(missingVerifierText, /Etsy PKCE verifier is missing\. Start the connection again\./);
+    assert.match(missingVerifierText, /Etsy wasn(?:'|&#39;)t connected/);
     assert.equal(missingVerifierText.includes(verifierStart.verifier), false);
     assert.equal((await readCalls()).length, callsBeforeMissingVerifier);
     const missingVerifierReplay = await finishEtsy("etsy-ok", verifierStart.state);

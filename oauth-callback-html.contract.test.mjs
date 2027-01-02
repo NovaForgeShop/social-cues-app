@@ -1,4 +1,4 @@
-// OAuth callback pages must escape provider error_description and exchange errors.
+// OAuth callback pages must keep provider errors off the customer-facing HTML.
 // Local source check only. Does not start OAuth, change state handling, or call a provider.
 // Run from the repository root: node --test oauth-callback-html.contract.test.mjs
 import assert from "node:assert/strict";
@@ -33,28 +33,23 @@ test("escapeHtml neutralizes markup in a provider error payload", () => {
   assert.equal(ctx.escapeHtml(undefined), "");
 });
 
-test("provider error_description and exchange failures are escaped on callback pages", () => {
+test("provider error_description and exchange failures stay off callback pages", () => {
   for (const name of providers) {
     assert.ok(
-      server.includes(`<h1>${name} connection stopped</h1><p>\${escapeHtml(error)}</p>`),
-      name + " callback must escape the provider error"
+      server.includes(`oauthCancelledBody("${name}"`),
+      name + " callback must use the friendly cancelled return"
     );
   }
-  assert.match(
-    server,
-    /<p>\$\{escapeHtml\(exchangeError \? exchangeError\.message : "Add the Instagram app secret and retry\."\)\}<\/p>/
-  );
-  assert.match(
-    server,
-    /<p>\$\{escapeHtml\(exchangeError \? exchangeError\.message : "Add the Meta app secret and retry\."\)\}<\/p>/
-  );
+  assert.match(server, /oauthFailedBody\("Instagram", "instagram"\)/);
+  assert.match(server, /oauthFailedBody\("Meta", "meta"\)/);
   assert.doesNotMatch(server, /connection stopped<\/h1><p>\$\{error\}<\/p>/);
   assert.doesNotMatch(server, /could not complete token exchange yet\.<\/p><p>\$\{exchangeError/);
+  assert.doesNotMatch(server, /connection stopped<\/h1><p>\$\{escapeHtml\(error\)\}<\/p>/);
 });
 
-test("oauth state rejection logic is unchanged by the escaping fix", () => {
+test("oauth state rejection logic is unchanged by the customer-facing copy", () => {
   for (const name of ["Threads", "X", "TikTok", "Pinterest", "Etsy", "Shopify", "Twitch", "Canva", "YouTube", "Instagram", "Meta"]) {
-    assert.match(server, new RegExp(`<h1>${name} OAuth state rejected</h1>`));
+    assert.match(server, new RegExp(`oauthStateRejectedBody\\("${name}"`));
   }
   const stateBlock = block(server, "function consumeOAuthState(", "async function oauthStartSession(");
   assert.match(stateBlock, /OAuth state was not issued by this backend or was already used/);

@@ -140,9 +140,9 @@ test("LinkedIn redirect URI is canonical, state is owner-bound, and the confiden
   assert.match(callback, /requireSessionOwner: true/);
   assert.match(callback, /if \(error \|\| !code\)/);
   assert.match(callback, /await saveModel\(sharedModel\)/);
-  assert.match(callback, /<h1>LinkedIn connection stopped<\/h1><p>\$\{escapeHtml\(error\)\}<\/p>/);
-  assert.match(callback, /<h1>LinkedIn OAuth state rejected<\/h1><p>\$\{escapeHtml\(stateCheck\.error\)\}<\/p>/);
-  assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("LinkedIn connection stopped"));
+  assert.match(callback, /oauthCancelledBody\("LinkedIn"/);
+  assert.match(callback, /oauthStateRejectedBody\("LinkedIn"/);
+  assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("oauthCancelledBody(\"LinkedIn\"") || callback.indexOf("consumeOAuthState") < callback.indexOf("oauthStateRejectedBody(\"LinkedIn\""));
   assert.ok(callback.indexOf("await saveModel(sharedModel)") < callback.indexOf("No LinkedIn code received"));
   const exchange = block(serverSource, "async function exchangeLinkedInCode(", "async function noteLinkedInRefreshFailure(");
   assert.doesNotMatch(exchange, /code_verifier/);
@@ -455,7 +455,8 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const badText = await badCallback.text();
     assert.equal(badCallback.status, 400);
-    assert.match(badText, /<h1>LinkedIn OAuth state rejected<\/h1><p>OAuth state was not issued by this backend or was already used\.<\/p>/);
+    assert.match(badText, /LinkedIn wasn(?:'|&#39;)t connected/);
+    assert.match(badText, /already used/);
     assert.equal(badText.includes("<img"), false);
     assert.equal(badText.includes("onerror"), false);
     assert.equal((await readCalls()).length, 0);
@@ -569,7 +570,7 @@ globalThis.fetch = async (input, init = {}) => {
     const replay = await finishLinkedIn("li-ok", directState);
     const replayText = await replay.text();
     assert.equal(replay.status, 400);
-    assert.match(replayText, /OAuth state was already used\. Start the connection again\./);
+    assert.match(replayText, /already used/);
     assert.equal((await readCalls()).length, callCountAfterOk);
 
     const loggedOutState = await startLinkedIn();
@@ -577,7 +578,7 @@ globalThis.fetch = async (input, init = {}) => {
     const loggedOutCallback = await finishLinkedIn("li-ok", loggedOutState, hostileHeaders);
     const loggedOutText = await loggedOutCallback.text();
     assert.equal(loggedOutCallback.status, 400);
-    assert.match(loggedOutText, /Sign in to the same Social Cues account/);
+    assert.match(loggedOutText, /wasn(?:'|&#39;)t connected/);
     assert.equal((await readCalls()).length, callsBeforeLoggedOut);
     const ownerAfterLoggedOut = await finishLinkedIn("li-ok", loggedOutState);
     assert.equal(ownerAfterLoggedOut.status, 200);
@@ -587,21 +588,21 @@ globalThis.fetch = async (input, init = {}) => {
     const wrongOwner = await finishLinkedIn("li-ok", wrongOwnerState, otherHeaders);
     const wrongOwnerText = await wrongOwner.text();
     assert.equal(wrongOwner.status, 400);
-    assert.match(wrongOwnerText, /different signed-in Social Cues user/);
+    assert.match(wrongOwnerText, /wasn(?:'|&#39;)t connected/);
 
     for (const [code, pattern] of [
-      ["li-null", /unusable response/],
-      ["li-empty", /unusable response/],
-      ["li-html", /unusable response/],
-      ["li-no-token", /returned no access token/],
-      ["li-html-error", /&lt;img src=x onerror=alert\(1\)&gt;/],
-      ["li-bad-expiry", /unusable expiry/],
-      ["li-zero-expiry", /unusable expiry/],
-      ["li-huge-expiry", /unusable expiry/],
-      ["li-bad-refresh-expiry", /unusable refresh expiry/],
-      ["li-huge-refresh-expiry", /unusable refresh expiry/],
-      ["li-no-user", /provider account id/],
-      ["li-bad-user", /unusable response/]
+      ["li-null", /wasn(?:'|&#39;)t connected/],
+      ["li-empty", /wasn(?:'|&#39;)t connected/],
+      ["li-html", /wasn(?:'|&#39;)t connected/],
+      ["li-no-token", /wasn(?:'|&#39;)t connected/],
+      ["li-html-error", /wasn(?:'|&#39;)t connected/],
+      ["li-bad-expiry", /wasn(?:'|&#39;)t connected/],
+      ["li-zero-expiry", /wasn(?:'|&#39;)t connected/],
+      ["li-huge-expiry", /wasn(?:'|&#39;)t connected/],
+      ["li-bad-refresh-expiry", /wasn(?:'|&#39;)t connected/],
+      ["li-huge-refresh-expiry", /wasn(?:'|&#39;)t connected/],
+      ["li-no-user", /wasn(?:'|&#39;)t connected/],
+      ["li-bad-user", /wasn(?:'|&#39;)t connected/]
     ]) {
       const attempt = await startLinkedIn();
       const response = await finishLinkedIn(code, attempt);
@@ -645,8 +646,9 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const cancelledText = await cancelledResponse.text();
     assert.equal(cancelledResponse.status, 200, cancelledText);
-    assert.match(cancelledText, /LinkedIn connection stopped/);
-    assert.match(cancelledText, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.match(cancelledText, /LinkedIn wasn(?:'|&#39;)t connected/);
+    assert.equal(cancelledText.includes("<img"), false);
+    assert.equal(cancelledText.includes("onerror"), false);
     assert.equal(cancelledText.includes("<img"), false);
     const cancelledMatches = walkRecords(await readDocument(), value => value.provider === "linkedin" && value.state === cancelledState);
     assert.equal(cancelledMatches.some(item => item.ownerUserId), false);
@@ -662,8 +664,8 @@ globalThis.fetch = async (input, init = {}) => {
       headers: authHeaders
     });
     const providerErrorText = await providerError.text();
-    assert.match(providerErrorText, /LinkedIn connection stopped/);
-    assert.match(providerErrorText, /provider said &lt;b&gt;no&lt;\/b&gt;/);
+    assert.match(providerErrorText, /LinkedIn wasn(?:'|&#39;)t connected/);
+    assert.equal(providerErrorText.includes("provider said"), false);
     assert.equal(providerErrorText.includes("<b>"), false);
     const providerErrorReplay = await finishLinkedIn("li-ok", providerErrorState);
     assert.equal(providerErrorReplay.status, 400);

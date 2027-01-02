@@ -408,6 +408,22 @@
     }
     .approval-attention p { margin: 3px 0 0; }
     .approval-attention button { flex: 0 0 auto; }
+    .connection-attention {
+      display: grid;
+      gap: 12px;
+      margin: 0 0 16px;
+      padding: 14px 16px;
+      border: 1px solid rgba(255,45,120,.42);
+      border-left: 4px solid var(--pink);
+      border-radius: 8px;
+      background: color-mix(in srgb, var(--pink) 10%, var(--panel-bg));
+    }
+    .connection-attention p { margin: 3px 0 0; }
+    .connection-attention .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    .account-card[data-reconnect-focus="true"] {
+      outline: 2px solid var(--cyan);
+      box-shadow: 0 0 0 5px rgba(40,215,238,.12);
+    }
     .approval-progress { margin-bottom: 14px; }
     .approval-step { margin: 10px 0 0; }
     [data-approval-focus="true"] {
@@ -893,6 +909,7 @@
     .app-result strong, .app-result span { display: block; }
     .app-result span { margin-top: 3px; color: var(--muted); overflow-wrap: anywhere; }
     .app-result button { min-width: 44px; min-height: 44px; padding: 8px; }
+    .app-result-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     details.notice summary {
       cursor: pointer;
       font-weight: 850;
@@ -1128,7 +1145,7 @@
       .mobile-view-menu select { width: 100%; min-height: 44px; }
       .mobile-tab-bar {
         display: grid;
-        grid-template-columns: repeat(5, minmax(0, 1fr));
+        grid-template-columns: repeat(6, minmax(0, 1fr));
         position: sticky;
         bottom: 0;
         z-index: 20;
@@ -1182,6 +1199,10 @@
       .response-item-head > .pill { justify-self: start; }
       .provider-state-chips { display: grid; grid-template-columns: 1fr 1fr; }
       .provider-state-chips .pill { text-align: center; }
+      .account-card .tag, .account-card .pill { white-space: normal; }
+      select { text-overflow: ellipsis; }
+      #commentToDmTargetAccountSelect, #stepUpInput { max-width: 100%; }
+      .check-row span { white-space: nowrap; }
     }
     #losingCampaignDialog{width:min(960px,calc(100% - 24px));height:min(800px,calc(100dvh - 24px));max-height:calc(100dvh - 24px);box-sizing:border-box;padding:0;border:1px solid #777;border-radius:8px;color:#172024;background:#fff}
     #losingCampaignDialog[open]{display:grid;grid-template-rows:auto minmax(0,1fr) auto}
@@ -1320,6 +1341,7 @@
         <button type="button" data-view="calendar">Plan</button>
         <button type="button" data-view="growth">Audience</button>
         <button type="button" data-view="responses">Responses</button>
+        <button type="button" data-view="accounts" id="mobileAccountsTab">Accounts</button>
       </nav>
 
       <div class="campaigns-small">
@@ -1334,9 +1356,13 @@
     <main>
       <div class="app-result hidden" id="appResult" role="status" aria-live="polite" aria-atomic="true" data-tone="info">
         <div><strong id="appResultTitle">Status</strong><span id="appResultDetail"></span></div>
-        <button type="button" id="dismissAppResult" aria-label="Dismiss status message" title="Dismiss">&times;</button>
+        <div class="app-result-actions">
+          <button type="button" class="primary hidden" id="appResultAction"></button>
+          <button type="button" id="dismissAppResult" aria-label="Dismiss status message" title="Dismiss">&times;</button>
+        </div>
       </div>
       <section id="dashboard" class="section active">
+        <div class="connection-attention hidden" id="connectionAttention" role="status"></div>
         <div class="hero">
           <div>
             <div class="kicker">Today</div>
@@ -1346,7 +1372,7 @@
               <span class="tag" id="persistenceTag">Cloud persistence</span>
               <span class="tag">Approval-first</span>
               <span class="tag">Profile-aware</span>
-              <span class="tag">Exportable model</span>
+              <span class="tag">Your data, exportable</span>
             </div>
           </div>
           <div class="panel">
@@ -2440,7 +2466,7 @@
               <button class="secondary" id="loadCommentToDmRules">Load rules</button>
             </div>
             <div style="height:14px"></div>
-            <div class="stack" id="commentToDmRuleList"><div class="empty">Connect Facebook or Instagram in Accounts, then add a keyword rule.</div></div>
+            <div class="stack" id="commentToDmRuleList"><div class="empty">Connect Facebook or Instagram in Accounts, then add a keyword rule.</div><div class="actions"><button class="primary" type="button" data-empty-connect="comment-to-dm">Go to Accounts</button></div></div>
           </div>
           <div class="panel">
             <h2>Keyword rule</h2>
@@ -4975,6 +5001,104 @@
         : String(account.status || "").toLowerCase() !== "connected" ? "stored-not-connected"
         : "connected";
       return { connected: reason === "connected", tokenStored, refreshStored, identityVerified: identity.verified, identityReason: identity.reason, expired, needsReconnect, reason, tokenExpiresAt: account.tokenExpiresAt || null, storedStatus: account.storedStatus || account.status || "not connected" };
+    }
+
+    function accountPreviouslyConnected(account = {}) {
+      const status = String(account.status || account.storedStatus || "").toLowerCase();
+      return Boolean(
+        account.connectedAt
+        || account.needsReconnect
+        || account.refreshError
+        || account.lastTokenError
+        || account.tokenValid === false
+        || status === "deauthorized"
+      );
+    }
+
+    function accountNeedsReconnectAction(account = {}, connection = accountConnectionState(account || {})) {
+      if (["needs-reconnect", "needs-refresh", "expired"].includes(connection.reason)) return true;
+      const status = String(account.status || account.storedStatus || connection.storedStatus || "").toLowerCase();
+      if (status === "deauthorized") return true;
+      if (account.connectedAt && !connection.tokenStored) return true;
+      if (status === "not connected" && account.connectedAt) return true;
+      return false;
+    }
+
+    function plainConnectionLabel(reason = "") {
+      const value = String(reason || "").toLowerCase();
+      if (!value || value === "connected") return "Connected";
+      if (["needs-reconnect", "needs-refresh", "expired", "needs reconnect"].includes(value)) return "Needs reconnect";
+      if (["missing-token", "needs oauth", "not connected", "stored-not-connected"].includes(value)) return "Not connected";
+      if (["needs config", "needs-config", "credential missing", "needs secret"].includes(value)) return "Not available yet";
+      if (value.includes("reconnect")) return "Needs reconnect";
+      return "Not connected";
+    }
+
+    function customerSafeChipText(value = "") {
+      const text = String(value || "");
+      if (/missing-token|needs-reconnect|invalid_grant|Missing env|_SECRET|_APP_ID|_CLIENT_|needs OAuth|needs config|review: required/i.test(text)) {
+        return plainConnectionLabel(text);
+      }
+      return text;
+    }
+
+    function customerSafeDetail(value = "", fallback = "This account is available to connect.") {
+      const text = String(value || "");
+      if (!text) return fallback;
+      if (/missing-token|needs-reconnect|invalid_grant|Missing env|_SECRET|_APP_ID|_CLIENT_|needs OAuth|needs config/i.test(text)) {
+        return fallback;
+      }
+      return text;
+    }
+
+    function friendlyProviderError(status, payload = {}, platformName = "This platform") {
+      const data = payload && typeof payload === "object" ? payload : {};
+      const code = Number(status || data.status || data.statusCode || 0);
+      const label = platformName || data.platformName || data.platform || "This platform";
+      if (data.quotaExceeded) {
+        return {
+          title: `${label} quota reached`,
+          detail: data.error || data.message || "YouTube API quota is exhausted. The connected Google token is still valid; retry after the quota resets.",
+          tone: "error"
+        };
+      }
+      if (data.needsReconnect || data.connectRoute) {
+        return {
+          title: `${label} needs to be reconnected`,
+          detail: `${label} needs a quick reconnect before Social Cues can keep syncing. Your other accounts are unaffected.`,
+          tone: "error",
+          action: { label: `Reconnect ${label}`, view: "accounts", platform: String(data.platform || "").toLowerCase() }
+        };
+      }
+      if (code === 429 || /\b429\b|rate limit|limiting requests/i.test(String(data.error || data.message || ""))) {
+        return {
+          title: `${label} is limiting requests right now`,
+          detail: "Social Cues will retry automatically. Try again in a few minutes.",
+          tone: "error"
+        };
+      }
+      if (code >= 500 || data.networkError || /failed to fetch|networkerror|isn't responding/i.test(String(data.error || data.message || ""))) {
+        return {
+          title: `${label} isn't responding right now`,
+          detail: "Your post is saved. We'll retry.",
+          tone: "error"
+        };
+      }
+      const raw = String(data.error || data.message || payload || "");
+      const cleaned = raw
+        .replace(/\b(?:instagram_business_[a-z_]+|pages_[a-z_]+|tweet\.[a-z]+)\b/gi, "publishing permission")
+        .replace(/\b429\b/g, "")
+        .replace(/\bAPI 5\d\d\b/g, "a temporary error");
+      return {
+        title: `${label} needs attention`,
+        detail: cleaned || "The last request didn't finish. Try again in a few minutes.",
+        tone: "error"
+      };
+    }
+
+    function showFriendlyProviderResult(title, status, payload = {}, platformName = "") {
+      const friendly = friendlyProviderError(status, payload, platformName || title);
+      showAppResult(friendly.title || title, friendly.detail, friendly.tone || "error", friendly.action || null);
     }
 
     function metaTokenHealthy(source = metaState) {
@@ -8774,7 +8898,7 @@
       const selectedPlatform = $("#quickPostPlatformInput")?.value || selectedPlatformBeforeSync;
       const targets = mode === "everywhere" ? allTargets : allTargets.filter(row => row.platformId === selectedPlatform).slice(0, 1);
       if (!targets.length) {
-        showAppResult("No compatible posting account", kind === "text" ? "Connect Bluesky, Mastodon, X, Threads, Facebook, or LinkedIn to prepare a text post." : "Connect and select an account that can publish this media type.", "error");
+        showAppResult("No compatible posting account", kind === "text" ? "Connect Bluesky, Mastodon, X, Threads, Facebook, or LinkedIn to prepare a text post." : "Connect and select an account that can publish this media type.", "info", { label: "Connect an account", view: "accounts" });
         return;
       }
       if (targets.some(row => row.platformId === "tiktok") && !clean($("#quickPostTikTokPrivacySelect")?.value || "")) {
@@ -10276,7 +10400,10 @@
         workspaceStorageCopy.textContent = "Your private workspace is shaped by selected services, public posting assets, and the outcomes saved during setup.";
       }
       const selectedNeedsConnection = providerSnapshot.selectedRows.filter(row => !row.connected);
-      $("#storageNotice").innerHTML = `<strong>${providerSummary.selectedConnected}/${providerSummary.selected || 0} selected services connected.</strong> ${providerSummary.canReadAnalytics} connected lane(s) currently carry analytics capability and ${providerSummary.canPublish} carry publishing capability.${selectedNeedsConnection.length ? ` Next: connect ${escapeHtml(selectedNeedsConnection.slice(0, 2).map(row => row.name).join(" and "))}.` : " Your selected provider setup is current."}`;
+      $("#storageNotice").innerHTML = providerSummary.selected
+        ? `<strong>${providerSummary.selectedConnected}/${providerSummary.selected} selected services connected.</strong> ${providerSummary.canReadAnalytics} connected lane(s) currently carry analytics capability and ${providerSummary.canPublish} carry publishing capability.${selectedNeedsConnection.length ? ` Next: connect ${escapeHtml(selectedNeedsConnection.slice(0, 2).map(row => row.name).join(" and "))}.` : " Your selected provider setup is current."}`
+        : `<strong>No accounts connected yet.</strong> Connect a platform to start seeing live audience and delivery signals.`;
+      renderConnectionAttention();
       const deliveryNeeds = customerDeliveryLedgerRows().filter(item => {
         if (["blocked", "failed", "retrying"].includes(item.status)) return true;
         return ["queued", "scheduled", "queued-review-only"].includes(item.status)
@@ -10873,11 +11000,23 @@
       });
     }
 
+    function deliveryHistoryPlainStatus(item = {}) {
+      const status = String(item.status || "").toLowerCase();
+      const error = String(item.lastAttempt?.error || item.publishError || "");
+      if (item.lastAttempt?.quotaExceeded || /quota/i.test(error)) return "This platform hit a quota limit. Social Cues will retry after the quota resets.";
+      if (status === "retrying" || item.lastAttempt?.retryable || /\b429\b|rate limit/i.test(error)) return "This platform is limiting requests or had a temporary outage. Social Cues will retry automatically.";
+      if (item.lastAttempt?.needsReconnect || /reconnect/i.test(error)) return "This account needs to be reconnected before Social Cues can deliver the post.";
+      if (["blocked", "failed"].includes(status)) return "Delivery is blocked and needs a quick check before it can be tried again.";
+      return item.copyPreview || item.copy || item.campaignTitle || "Delivery record";
+    }
+
     function deliveryHistoryCard(item = {}) {
       const platform = platformById(item.platform) || { name: item.platform || "Provider", accent: "#28d7ee" };
       const status = String(item.status || "queued").toLowerCase();
       const displayStatus = status === "dry-run-ready" ? "dry-run ready" : status === "queued-review-only" ? "review queued" : status;
-      const detail = item.lastAttempt?.error || item.publishError || item.copyPreview || item.copy || item.campaignTitle || "Delivery record";
+      const rawError = String(item.lastAttempt?.error || item.publishError || "");
+      const detail = deliveryHistoryPlainStatus(item);
+      const nextAction = String(item.lastAttempt?.nextAction || "").trim();
       const receipt = String(item.providerPostId || "").trim();
       const needsAttention = ["blocked", "failed", "retrying"].includes(status);
       const statusTone = needsAttention ? "revision" : status === "published" ? "published" : statusClass(status);
@@ -10886,6 +11025,8 @@
           <div>
             <h3>${escapeHtml(platform.name)}${item.campaignTitle ? ` - ${escapeHtml(item.campaignTitle)}` : ""}</h3>
             <p>${escapeHtml(detail).slice(0, 260)}${String(detail).length > 260 ? "..." : ""}</p>
+            ${nextAction ? `<p>${escapeHtml(nextAction)}</p>` : ""}
+            ${rawError ? `<details><summary>Technical details</summary><p>${escapeHtml(rawError).slice(0, 260)}${rawError.length > 260 ? "..." : ""}</p></details>` : ""}
           </div>
           <span class="pill ${escapeHtml(statusTone)}">${escapeHtml(displayStatus)}</span>
         </div>
@@ -10904,7 +11045,64 @@
       requestAnimationFrame(() => {
         const card = [...document.querySelectorAll("#socialAccountList [data-account-lane]")]
           .find(element => element.dataset.accountLane === providerId);
-        card?.scrollIntoView({ behavior: "smooth", block: "center" });
+        document.querySelectorAll("#socialAccountList [data-account-lane]").forEach(element => {
+          element.removeAttribute("data-reconnect-focus");
+        });
+        if (card) {
+          card.setAttribute("data-reconnect-focus", "true");
+          card.scrollIntoView({ behavior: "smooth", block: "center" });
+          const reconnectButton = [...card.querySelectorAll("button")].find(button => /reconnect/i.test(button.textContent || ""));
+          reconnectButton?.focus();
+        }
+      });
+    }
+
+    function accountsNeedingReconnect() {
+      return mergedConnectedAccounts()
+        .filter(account => account && account.disabled !== true)
+        .map(account => {
+          const platformId = canonicalProviderAssetPlatform(account.platform || account.provider || account.oauthProvider || "");
+          const connection = accountConnectionState(account);
+          return { account, platformId, connection, platform: platformById(platformId) };
+        })
+        .filter(row => row.platformId && accountNeedsReconnectAction(row.account, row.connection));
+    }
+
+    function renderConnectionAttention() {
+      const banner = $("#connectionAttention");
+      if (!banner) return;
+      const rows = accountsNeedingReconnect();
+      const unique = [];
+      const seen = new Set();
+      rows.forEach(row => {
+        if (seen.has(row.platformId)) return;
+        seen.add(row.platformId);
+        unique.push(row);
+      });
+      const mobileOption = $("#mobileViewSelect option[value='accounts']");
+      const mobileTab = $("#mobileAccountsTab");
+      if (mobileOption) mobileOption.textContent = unique.length ? "Accounts · Needs reconnect" : "Accounts";
+      if (mobileTab) mobileTab.textContent = unique.length ? "Accounts*" : "Accounts";
+      if (!unique.length) {
+        banner.classList.add("hidden");
+        banner.innerHTML = "";
+        return;
+      }
+      const copy = unique.length === 1
+        ? `${unique[0].platform?.name || unique[0].platformId} needs to be reconnected to keep syncing.`
+        : `${unique.length} accounts need to be reconnected.`;
+      banner.classList.remove("hidden");
+      banner.innerHTML = `
+        <div>
+          <strong>Reconnect needed</strong>
+          <p>${escapeHtml(copy)}</p>
+        </div>
+        <div class="actions">
+          ${unique.map(row => `<button type="button" class="primary" data-reconnect-platform="${escapeHtml(row.platformId)}">Reconnect ${escapeHtml(row.platform?.name || row.platformId)}</button>`).join("")}
+        </div>
+      `;
+      banner.querySelectorAll("[data-reconnect-platform]").forEach(button => {
+        button.addEventListener("click", () => focusAccountLane(button.dataset.reconnectPlatform || ""));
       });
     }
 
@@ -11494,7 +11692,8 @@
       const products = Array.isArray(digest?.topProducts) ? digest.topProducts : [];
       const memberships = digest?.memberships || {};
       if (!stores.length && !products.length) {
-        target.innerHTML = `<div class="empty">Connect WooCommerce, Etsy, Patreon, or Shopify to see what sold this week.</div>`;
+        target.innerHTML = `<div class="empty">Connect WooCommerce, Etsy, Patreon, or Shopify to see what sold this week.</div><div class="actions"><button class="primary" type="button" data-empty-connect="store">Connect a store</button></div>`;
+        target.querySelector("[data-empty-connect='store']")?.addEventListener("click", () => navigateTo("accounts"));
         return;
       }
       target.innerHTML = `
@@ -11535,7 +11734,8 @@
       const replyNeeded = Number(digest.replyNeeded || 0);
       const eventCount = Number(digest.eventCount || 0);
       if (!questions.length && !terms.length && !eventCount) {
-        target.innerHTML = `<div class="empty">Audience questions appear here after connected accounts send real comments, mentions, or messages.</div>`;
+        target.innerHTML = `<div class="empty">Audience questions appear here after connected accounts send real comments, mentions, or messages.</div><div class="actions"><button class="primary" type="button" data-empty-connect="account">Connect an account</button></div>`;
+        target.querySelector("[data-empty-connect='account']")?.addEventListener("click", () => navigateTo("accounts"));
         return;
       }
       target.innerHTML = `
@@ -11750,7 +11950,7 @@
       const previous = select.value || fallback?.value || "";
       select.innerHTML = accounts.length
         ? `<option value="">Choose a connected account</option>${accounts.map(account => `<option value="${escapeHtml(account.providerAccountId || account.id || "")}">${escapeHtml(account.displayName || account.name || account.handle || account.providerAccountId || "Connected account")}</option>`).join("")}`
-        : `<option value="">No connected ${platform === "facebook" ? "Facebook Page" : "Instagram account"} yet</option>`;
+        : `<option value="">No ${platform === "facebook" ? "Facebook Page" : "Instagram account"} connected</option>`;
       if (previous && [...select.options].some(option => option.value === previous)) select.value = previous;
       if (fallback) fallback.hidden = accounts.length > 0;
     }
@@ -11809,7 +12009,7 @@
       syncCommentToDmEditControls();
       const rules = customerSurfaceState.commentToDmRules || [];
       if (!rules.length) {
-        element.innerHTML = `<div class="empty">Connect Facebook or Instagram in Accounts, then add a keyword rule.</div>`;
+        element.innerHTML = `<div class="empty">Connect Facebook or Instagram in Accounts, then add a keyword rule.</div><div class="actions"><button class="primary" type="button" data-empty-connect="comment-to-dm">Go to Accounts</button></div>`;
         return;
       }
       element.innerHTML = rules.map(rule => `<article class="variant"><div class="variant-head"><h3>${escapeHtml(rule.name || "Comment to DM")}</h3><span class="pill ${rule.status === "paused" ? "revision" : "approved"}">${escapeHtml(rule.status || "active")}</span></div><p>${escapeHtml((rule.keywords || []).join(", "))} · ${escapeHtml(rule.matchMode || "contains")} · ${escapeHtml(rule.targetPlatform || "instagram")}</p><p>${escapeHtml(rule.dmTemplate || "")}</p><div class="variant-tools"><button type="button" data-comment-to-dm-edit="${escapeHtml(rule.id)}">Edit</button><button type="button" data-comment-to-dm-toggle="${escapeHtml(rule.id)}">${rule.status === "paused" ? "Resume" : "Pause"}</button><button type="button" class="danger" data-comment-to-dm-delete="${escapeHtml(rule.id)}">Delete</button></div></article>`).join("");
@@ -13013,9 +13213,30 @@
         [...document.querySelectorAll("#responseInbox [data-response-provider-group][open]")]
           .map(element => element.dataset.responseProviderGroup)
       );
-      $("#responseInbox").innerHTML = responseProviderGroups
+      const responsePlatforms = new Set(["facebook", "instagram", "youtube", "bluesky", "threads", "x", "linkedin", "discord", "reddit", "mastodon"]);
+      const anyConnectedResponseAccount = mergedConnectedAccounts().some(account => responsePlatforms.has(canonicalProviderAssetPlatform(account.platform || account.provider || "")) && accountConnectionState(account).connected);
+      const hasSyncedResponses = inboxItems.length > 0;
+      const groupsHtml = responseProviderGroups
         .map(group => renderResponseProviderGroup(group, groupedItems.get(group.key) || [], openResponseGroups.has(group.key)))
         .join("");
+      $("#responseInbox").innerHTML = anyConnectedResponseAccount || hasSyncedResponses
+        ? groupsHtml
+        : `<article class="variant" id="responsesEmptyState">
+            <div class="variant-head">
+              <div>
+                <h3>Connect an account to see responses</h3>
+                <p>Connect Instagram, Facebook, YouTube, or Bluesky to see comments and replies here.</p>
+              </div>
+            </div>
+            <div class="variant-tools">
+              <button class="primary" type="button" data-empty-connect="responses">Connect an account</button>
+            </div>
+          </article>
+          <details class="notice" id="responsesMoreSources">
+            <summary>More sources</summary>
+            <div class="stack">${groupsHtml}</div>
+          </details>`;
+      $("#responseInbox [data-empty-connect='responses']")?.addEventListener("click", () => navigateTo("accounts"));
     }
 
     async function updateDurableResponse(button) {
@@ -13033,10 +13254,15 @@
           body: JSON.stringify({ responseEventId, actionType, text })
         });
         const data = await response.json().catch(() => ({}));
-        if (!response.ok || data.ok === false) throw new Error(data.error || "Social Cues could not update this response.");
+        if (!response.ok || data.ok === false) {
+          const failure = new Error(data.error || "Social Cues could not update this response.");
+          failure.status = response.status;
+          failure.payload = data;
+          throw failure;
+        }
         await refreshMetaState();
       } catch (error) {
-        alert(error.message);
+        showFriendlyProviderResult("Response update failed", error.status, error.payload || { error: error.message }, "This platform");
       } finally {
         button.disabled = false;
       }
@@ -13056,12 +13282,17 @@
           body: JSON.stringify({ parentId: commentId, text, live: true, approved: true })
         });
         const data = await response.json().catch(() => ({}));
-        if (!response.ok || data.ok === false) throw new Error(data.error || "YouTube did not accept the reply.");
+        if (!response.ok || data.ok === false) {
+          const failure = new Error(data.error || "YouTube did not accept the reply.");
+          failure.status = response.status;
+          failure.payload = data;
+          throw failure;
+        }
         if (input) input.value = "";
         await refreshMetaState();
         alert("YouTube reply sent.");
       } catch (error) {
-        alert(error.message);
+        showFriendlyProviderResult("YouTube reply failed", error.status, error.payload || { error: error.message }, "YouTube");
       } finally {
         button.disabled = false;
       }
@@ -13079,10 +13310,15 @@
           body: JSON.stringify({ id: commentId, moderationStatus, live: true, approved: true })
         });
         const data = await response.json().catch(() => ({}));
-        if (!response.ok || data.ok === false) throw new Error(data.error || "YouTube did not accept the moderation action.");
+        if (!response.ok || data.ok === false) {
+          const failure = new Error(data.error || "YouTube did not accept the moderation action.");
+          failure.status = response.status;
+          failure.payload = data;
+          throw failure;
+        }
         await refreshMetaState();
       } catch (error) {
-        alert(error.message);
+        showFriendlyProviderResult("YouTube moderation failed", error.status, error.payload || { error: error.message }, "YouTube");
       } finally {
         button.disabled = false;
       }
@@ -13102,12 +13338,17 @@
           body: JSON.stringify({ replyToId, text, live: true, approved: true })
         });
         const data = await response.json().catch(() => ({}));
-        if (!response.ok || data.ok === false) throw new Error(data.error || "Threads did not accept the reply.");
+        if (!response.ok || data.ok === false) {
+          const failure = new Error(data.error || "Threads did not accept the reply.");
+          failure.status = response.status;
+          failure.payload = data;
+          throw failure;
+        }
         if (input) input.value = "";
         await refreshMetaState();
         alert("Threads reply sent.");
       } catch (error) {
-        alert(error.message);
+        showFriendlyProviderResult("Threads reply failed", error.status, error.payload || { error: error.message }, "Threads");
       } finally {
         button.disabled = false;
       }
@@ -13125,10 +13366,15 @@
           body: JSON.stringify({ replyId, action, live: true, approved: true })
         });
         const data = await response.json().catch(() => ({}));
-        if (!response.ok || data.ok === false) throw new Error(data.error || "Threads did not accept the moderation action.");
+        if (!response.ok || data.ok === false) {
+          const failure = new Error(data.error || "Threads did not accept the moderation action.");
+          failure.status = response.status;
+          failure.payload = data;
+          throw failure;
+        }
         await refreshMetaState();
       } catch (error) {
-        alert(error.message);
+        showFriendlyProviderResult("Threads moderation failed", error.status, error.payload || { error: error.message }, "Threads");
       } finally {
         button.disabled = false;
       }
@@ -13148,12 +13394,17 @@
           body: JSON.stringify({ tweetId, text, live: true, approved: true })
         });
         const data = await response.json().catch(() => ({}));
-        if (!response.ok || data.ok === false) throw new Error(data.error || "X did not accept the reply.");
+        if (!response.ok || data.ok === false) {
+          const failure = new Error(data.error || "X did not accept the reply.");
+          failure.status = response.status;
+          failure.payload = data;
+          throw failure;
+        }
         if (input) input.value = "";
         await refreshMetaState();
         alert("X reply sent.");
       } catch (error) {
-        alert(error.message);
+        showFriendlyProviderResult("X reply failed", error.status, error.payload || { error: error.message }, "X");
       } finally {
         button.disabled = false;
       }
@@ -13181,7 +13432,7 @@
         return true;
       } catch (error) {
         channelSelect.innerHTML = `<option value="">Channels unavailable</option>`;
-        showAppResult("Discord channels unavailable", error.message, "error");
+        showFriendlyProviderResult("Discord channels unavailable", error.status, error.payload || { error: error.message }, "Discord");
         return false;
       }
     }
@@ -13204,10 +13455,15 @@
           body: JSON.stringify({ guildId, channelId })
         });
         const data = await response.json().catch(() => ({}));
-        if (!response.ok || data.ok === false) throw new Error(data.error || "Discord community target could not be saved.");
+        if (!response.ok || data.ok === false) {
+          const failure = new Error(data.error || "Discord community target could not be saved.");
+          failure.status = response.status;
+          failure.payload = data;
+          throw failure;
+        }
         await refreshMetaState();
       } catch (error) {
-        alert(error.message);
+        showFriendlyProviderResult("Discord community target failed", error.status, error.payload || { error: error.message }, "Discord");
       } finally {
         button.disabled = false;
       }
@@ -13259,7 +13515,12 @@
           body: JSON.stringify({ content, channelId: channelId || undefined, live, approved: live })
         });
         const data = await response.json().catch(() => ({}));
-        if (!response.ok || data.ok === false) throw new Error(data.error || "Discord did not accept the announcement request.");
+        if (!response.ok || data.ok === false) {
+          const failure = new Error(data.error || "Discord did not accept the announcement request.");
+          failure.status = response.status;
+          failure.payload = data;
+          throw failure;
+        }
         if (result) result.textContent = live
           ? "Announcement sent after explicit approval."
           : `Preview ready. ${Number(data.announcement?.characterCount || content.length)} characters; nothing was sent.`;
@@ -13270,8 +13531,9 @@
           await refreshMetaState();
         }
       } catch (error) {
-        if (result) result.textContent = error.message;
-        alert(error.message);
+        const friendly = friendlyProviderError(error.status, error.payload || { error: error.message }, "Discord");
+        if (result) result.textContent = friendly.detail;
+        showFriendlyProviderResult("Discord announcement failed", error.status, error.payload || { error: error.message }, "Discord");
       } finally {
         button.disabled = live ? !approval?.checked : false;
       }
@@ -13303,7 +13565,12 @@
           body: JSON.stringify({ guildId: guildId || undefined, name, topic, live, approved: live })
         });
         const data = await response.json().catch(() => ({}));
-        if (!response.ok || data.ok === false) throw new Error(data.error || "Discord did not accept the room request.");
+        if (!response.ok || data.ok === false) {
+          const failure = new Error(data.error || "Discord did not accept the room request.");
+          failure.status = response.status;
+          failure.payload = data;
+          throw failure;
+        }
         if (result) result.textContent = live
           ? `#${data.channel?.name || name} created.`
           : `Preview ready for #${data.channel?.name || name}; nothing was created.`;
@@ -13315,8 +13582,9 @@
           await refreshMetaState();
         }
       } catch (error) {
-        if (result) result.textContent = error.message;
-        alert(error.message);
+        const friendly = friendlyProviderError(error.status, error.payload || { error: error.message }, "Discord");
+        if (result) result.textContent = friendly.detail;
+        showFriendlyProviderResult("Discord room request failed", error.status, error.payload || { error: error.message }, "Discord");
       } finally {
         button.disabled = live ? !approval?.checked : false;
       }
@@ -13338,12 +13606,17 @@
           body: JSON.stringify({ channelId, messageId, content, live: true, approved: true })
         });
         const data = await response.json().catch(() => ({}));
-        if (!response.ok || data.ok === false) throw new Error(data.error || "Discord did not accept the reply.");
+        if (!response.ok || data.ok === false) {
+          const failure = new Error(data.error || "Discord did not accept the reply.");
+          failure.status = response.status;
+          failure.payload = data;
+          throw failure;
+        }
         clearDiscordClientActionKey(button);
         if (input) input.value = "";
         await refreshMetaState();
       } catch (error) {
-        alert(error.message);
+        showFriendlyProviderResult("Discord reply failed", error.status, error.payload || { error: error.message }, "Discord");
       } finally {
         button.disabled = false;
       }
@@ -13362,11 +13635,16 @@
           body: JSON.stringify({ channelId, messageId, live: true, approved: true })
         });
         const data = await response.json().catch(() => ({}));
-        if (!response.ok || data.ok === false) throw new Error(data.error || "Discord did not accept the moderation action.");
+        if (!response.ok || data.ok === false) {
+          const failure = new Error(data.error || "Discord did not accept the moderation action.");
+          failure.status = response.status;
+          failure.payload = data;
+          throw failure;
+        }
         clearDiscordClientActionKey(button);
         await refreshMetaState();
       } catch (error) {
-        alert(error.message);
+        showFriendlyProviderResult("Discord moderation failed", error.status, error.payload || { error: error.message }, "Discord");
       } finally {
         button.disabled = false;
       }
@@ -15446,7 +15724,7 @@
       const state = sameTruthAsset
         ? (truthAccount?.connectionState || truth?.connectionState || accountConnectionState(account))
         : accountConnectionState(account);
-      return `${name}${handle} - ${source}${state.connected ? "" : ` - ${state.reason || "reconnect"}`}`;
+      return `${name}${handle} - ${source}${state.connected ? "" : ` - ${plainConnectionLabel(state.reason || "reconnect")}`}`;
     }
 
     function authoritativeProviderAccount(platform, fallbackAccounts = mergedConnectedAccounts()) {
@@ -15496,7 +15774,7 @@
       if (platform?.accountOnly) {
         const status = providerStatusObject(providerId) || {};
         const chips = [
-          ["connection", connection.connected ? "connected" : connection.reason || "not connected", connection.connected ? "published" : "revision"],
+          ["connection", connection.connected ? "Connected" : plainConnectionLabel(connection.reason || "not connected"), connection.connected ? "published" : "revision"],
           ["key", connection.tokenStored ? "encrypted" : "needed", connection.tokenStored ? "approved" : "draft"],
           ["metering", status.limits?.durable ? "durable" : "local", status.limits?.durable ? "approved" : "draft"]
         ];
@@ -15514,11 +15792,11 @@
         manychat: { write: "legacy", read: "legacy" }
       }[providerId] || { write: "publishing", read: "analytics" };
       const chips = [
-        ["connection", connection.connected ? "connected" : connection.reason || "not connected", connection.connected ? "published" : "revision"],
-        [capabilityLabels.write, truth.canPublish ? "ready" : "gated", truth.canPublish ? "approved" : "draft"],
-        [capabilityLabels.read, truth.canReadAnalytics ? "ready" : "gated", truth.canReadAnalytics ? "approved" : "draft"],
-        ["review", reviewNeeded ? "required" : truth.connected ? "clear" : "not started", reviewNeeded ? "revision" : truth.connected ? "approved" : "draft"]
+        ["Status", connection.connected ? "Connected" : plainConnectionLabel(connection.reason || "not connected"), connection.connected ? "published" : "revision"],
+        [capabilityLabels.write, truth.canPublish ? "Ready" : "Waiting", truth.canPublish ? "approved" : "draft"],
+        [capabilityLabels.read, truth.canReadAnalytics ? "Ready" : "Waiting", truth.canReadAnalytics ? "approved" : "draft"]
       ];
+      if (reviewNeeded) chips.push(["Approval", "Pending platform approval", "revision"]);
       return `<div class="tags provider-state-chips">${chips.map(([label, value, css]) => `<span class="pill ${css}" data-provider-state="${escapeHtml(label)}">${escapeHtml(label)}: ${escapeHtml(value)}</span>`).join("")}</div>`;
     }
 
@@ -15612,10 +15890,16 @@
           ? `${identity} is ready for campaign audio${limit ? ` with ${remaining.toLocaleString()} of ${limit.toLocaleString()} characters remaining` : ""}.`
           : `${platform.name || "This service"} is available to connect.`;
       }
-      if (["needs-refresh", "needs-reconnect", "expired"].includes(connection.reason)) {
+      if (["needs-refresh", "needs-reconnect", "expired"].includes(connection.reason) || accountNeedsReconnectAction(account || {}, connection)) {
         return `${identity} is saved and needs a quick reconnect.`;
       }
-      if (!connection.connected) return readiness.detail || `${platform.name || "This account"} is available to connect.`;
+      if (!connection.connected) {
+        const detail = String(readiness.detail || "");
+        if (/_SECRET|_APP_ID|_CLIENT_|environment|Missing env/i.test(detail)) {
+          return `${platform.name || "This account"} is available to connect.`;
+        }
+        return detail || `${platform.name || "This account"} is available to connect.`;
+      }
       if (readiness.detail) return readiness.detail;
       if (truth.canPublish && truth.canReadAnalytics) return `${identity} is ready for publishing and insights.`;
       if (truth.canPublish) return `${identity} can publish. Insights are waiting on provider access.`;
@@ -15779,7 +16063,7 @@
       const accountEvidence = platform => {
         const account = authoritativeProviderAccount(canonicalProviderAssetPlatform(platform.id), accounts);
         const connection = accountConnectionState(account || {});
-        const known = Boolean(account?.providerAccountId && hasStoredToken(account) && providerIdentityEvidence(account).verified);
+        const known = Boolean(account?.providerAccountId && ((hasStoredToken(account) && providerIdentityEvidence(account).verified) || accountNeedsReconnectAction(account, connection) || accountPreviouslyConnected(account)));
         return { account, connection, known };
       };
       const providerCard = platform => {
@@ -15808,17 +16092,21 @@
             <div class="variant-head">
               <div>
                 <h3>${escapeHtml(platform.name)}</h3>
-                <p>${escapeHtml(readiness.detail || "Google capability status has not loaded yet.")}</p>
+                <p>${escapeHtml(customerSafeDetail(readiness.detail, businessLane ? "Connect Google Business Profile to see locations, reviews, and local posts." : "Connect Google to authorize YouTube and related Google services."))}</p>
               </div>
               <span class="pill ${serviceReady ? "published" : googleConnection.connected || businessAuthorized ? "approved" : "revision"}">${serviceReady ? "ready" : googleConnection.connected ? "connected" : businessAuthorized ? "Google authorized" : readiness.label || "setup"}</span>
             </div>
             <div class="tags provider-state-chips">
               <span class="pill ${googleConnection.connected ? "approved" : "draft"}">${escapeHtml(identity)}</span>
-              ${(readiness.tags || []).slice(0, 7).map(tag => `<span class="tag">${escapeHtml(tag)}</span>`).join("")}
+              ${(readiness.tags || []).slice(0, 7).map(tag => customerSafeChipText(tag)).filter(Boolean).map(tag => `<span class="tag">${escapeHtml(tag)}</span>`).join("")}
             </div>
             ${businessLane ? renderProviderAccountPicker("google_business", accounts) : ""}
             <div class="variant-tools">
-              ${googleConfigured ? `<button class="connector-route" data-route="${escapeHtml(connectRoute)}">${escapeHtml(connectLabel)}</button>` : `<span class="tag">Google OAuth setup required</span>`}
+              ${accountNeedsReconnectAction(googleAccount || {}, googleConnection)
+                ? `<button class="connector-route" data-route="${escapeHtml(connectRoute)}">Reconnect ${escapeHtml(businessLane ? "Google Business Profile" : "Google")}</button>`
+                : googleConfigured
+                  ? `<button class="connector-route" data-route="${escapeHtml(connectRoute)}">${escapeHtml(connectLabel)}</button>`
+                  : `<span class="tag">Not available yet</span>`}
               <button class="connector-route" data-route="${escapeHtml(businessLane ? "/api/google/business/readiness?refresh=1" : readiness.statusRoute || "/api/google/growth-suite")}">Refresh status</button>
               ${businessLane && googleConnection.connected ? `<button class="toggle-button" aria-pressed="${googleAccount?.disabled !== true ? "true" : "false"}" data-account-action="toggle" data-platform="google_business" title="Turning this location off clears its cached data and stored token evidence from this workspace.">${googleAccount?.disabled !== true ? "Active" : "Off"}</button>` : ""}
             </div>
@@ -15855,17 +16143,27 @@
         if (platform.id === "opusclip") return renderOpusClipAccountCard(platform, laneAccount, connection, readiness);
         const connected = Boolean(connection.connected);
         const laneActive = laneAccount?.disabled !== true;
-        const primaryAction = readiness.manualConnect ? { label: "", route: "" } : providerPrimaryAction(readiness, connected);
+        const reconnectNeeded = accountNeedsReconnectAction(laneAccount || {}, connection);
+        const reconnectRoute = readiness.connectRoute || platform.connectRoute || (platform.id === "woocommerce" ? "/api/oauth/woocommerce/start" : `/api/oauth/${platform.id}/start`);
+        const neverConnected = !connected && !reconnectNeeded && !accountPreviouslyConnected(laneAccount || {});
+        const setupRequired = neverConnected && /needs config|needs secret|credential missing|needs connect credentials/i.test(String(readiness.label || ""));
+        const primaryAction = readiness.manualConnect
+          ? { label: "", route: "" }
+          : reconnectNeeded
+            ? { label: `Reconnect ${platform.name}`, route: reconnectRoute, gateLabel: "" }
+            : setupRequired
+              ? { label: "", route: "", gateLabel: "Setup required" }
+              : providerPrimaryAction(readiness, connected);
         const headingAccount = platform.id === "facebook"
           ? (facebookPageEvidence(laneAccount).account || laneAccount)
           : laneAccount;
         const heading = platformIdentityHeading(platform, headingAccount);
-        const needsRefresh = ["needs-refresh", "needs-reconnect", "expired"].includes(connection.reason);
+        const needsRefresh = reconnectNeeded || ["needs-refresh", "needs-reconnect", "expired"].includes(connection.reason);
         const userState = connected
-          ? { label: "connected", pill: "published" }
+          ? { label: "Connected", pill: "published" }
           : needsRefresh || known
-            ? { label: "reconnect", pill: "revision" }
-            : { label: readiness.label || "available", pill: readiness.pill || "draft" };
+            ? { label: "Needs reconnect", pill: "revision" }
+            : { label: plainConnectionLabel(readiness.label || "available") === "Not connected" && /needs oauth|needs page|needs meta|needs store/i.test(readiness.label || "") ? "Not connected" : (setupRequired ? "Not available yet" : (readiness.label || "Available")), pill: readiness.pill || "draft" };
         const detail = providerCustomerSummary(platform, laneAccount, truth, connection, readiness);
         const addLabel = platform.id === "youtube" ? "Add channel" : platform.id === "facebook" ? "Add Page" : "Add account";
         const manychatConnectForm = "";
@@ -15923,7 +16221,7 @@
           ${blueskyHandleField}
           ${mastodonServerField}
           <div class="variant-tools">
-            ${primaryAction.route && platform.id !== "woocommerce" ? `<button class="connector-route" data-route="${escapeHtml(primaryAction.route)}">${escapeHtml(primaryAction.label)}</button>` : ""}
+            ${primaryAction.route && (platform.id !== "woocommerce" || reconnectNeeded) ? `<button class="connector-route" data-route="${escapeHtml(primaryAction.route)}">${escapeHtml(primaryAction.label)}</button>` : ""}
             ${primaryAction.gateLabel ? `<span class="tag">${escapeHtml(primaryAction.gateLabel)}</span>` : ""}
             ${readiness.statusRoute && readiness.statusRoute !== primaryAction.route ? `<button class="connector-route" data-route="${escapeHtml(readiness.statusRoute)}">Refresh status</button>` : ""}
             ${connected && ["youtube", "facebook", "instagram", "x", "tiktok", "pinterest", "linkedin", "patreon", "twitch", "discord", "etsy", "shopify", "woocommerce", "canva", "bluesky", "mastodon"].includes(platform.id) ? `<button data-account-action="connect" data-platform="${escapeHtml(platform.id)}">${addLabel}</button>` : ""}
@@ -16490,7 +16788,7 @@
         const connected = Boolean(status.authenticatedAccount?.connected && account);
         const clippingReady = Boolean(status.clipping?.ready);
         return {
-          label: connected ? (clippingReady ? "connected / clipping ready" : "connected / tools pending") : "needs OAuth",
+          label: connected ? (clippingReady ? "connected / clipping ready" : "connected / tools pending") : "Not connected",
           pill: clippingReady ? "published" : connected ? "approved" : "draft",
           detail: connected
             ? "Use only the MCP clipping capabilities OpusClip advertised for this account."
@@ -16513,7 +16811,7 @@
         const generationState = status.generation?.state || "connect account";
         const label = connected
           ? generationState === "ready" ? "connected / generation ready" : generationState === "credits_depleted" ? "connected / credits depleted" : generationState === "credits_unverified" ? "connected / verify credits" : generationState === "durable_repository_pending" ? "connected / workflow held" : "connected / MCP gated"
-          : !domainApproved ? "approval pending" : !registrationConfigured ? "needs config" : "needs OAuth";
+          : !domainApproved ? "approval pending" : !registrationConfigured ? "needs config" : "Not connected";
         return {
           label,
           pill: generationState === "ready" ? "published" : connected ? "approved" : domainApproved && registrationConfigured ? "draft" : "revision",
@@ -16615,7 +16913,7 @@
             "business.manage",
             `${Number(discovery.locationCount || 0)} location${Number(discovery.locationCount || 0) === 1 ? "" : "s"}`,
             discovery.state ? `discovery: ${discovery.state}` : "discovery pending",
-            ...missingBusinessEnv.map(name => `missing ${name}`),
+            ...(missingBusinessEnv.length ? ["Google setup pending"] : []),
             ...missingScopes.map(scope => `approve ${String(scope).split("/").pop()}`)
           ],
           statusRoute: "/api/google/business/readiness",
@@ -16749,12 +17047,23 @@
           };
         }
         const hasMetaIdentity = metaTokenHealthy() || Boolean(metaState.metaConnection?.userName || connectedAccountForPlatform("meta"));
+        const facebookPreviouslyConnected = accountPreviouslyConnected(account || {}) || Boolean(metaState.metaConnection?.connectedAt);
+        if (!hasMetaIdentity && !facebookPreviouslyConnected) {
+          return {
+            label: "needs OAuth",
+            pill: "draft",
+            detail: "Connect your Facebook Page to see Page insights and publish approved posts.",
+            tags: ["Facebook Page", "Page insights"],
+            connectRoute: "/api/oauth/meta/start?platform=facebook",
+            statusRoute: "/api/meta/assets"
+          };
+        }
         return {
           label: hasMetaIdentity ? "needs Page" : "needs reconnect",
           pill: "revision",
           detail: hasMetaIdentity
             ? "Meta login is stored, but no managed Facebook Page asset is available to the app yet."
-            : "Reconnect Meta so Social Cues can refresh the user token before discovering managed assets.",
+            : "Reconnect Facebook so Social Cues can refresh access before discovering managed Pages.",
           tags: ["Meta Pages API", "Page asset required"],
           connectRoute: "/api/oauth/meta/start?platform=facebook",
           statusRoute: "/api/meta/assets"
@@ -16811,19 +17120,32 @@
         const missingScopes = [...new Set([...(connectGate?.missingScopes || []), ...(publishGate?.missingScopes || [])])];
         const needsPermission = missingScopes.length > 0;
         const productGated = [connectGate, publishGate].some(gate => gate?.statusCode === "product-review-gated" || /product\/use-case/i.test(gate?.status || ""));
+        const instagramPreviouslyConnected = accountPreviouslyConnected(account || {});
+        if (!instagramPreviouslyConnected && !facebook) {
+          return {
+            label: "needs OAuth",
+            pill: "draft",
+            detail: "Connect Instagram to see comments, insights, and publish approved posts.",
+            tags: ["Instagram professional account"],
+            connectRoute: "/api/oauth/instagram/start",
+            statusRoute: "/api/meta/instagram/accounts"
+          };
+        }
         return {
           label: productGated && facebook ? "needs IG asset/review" : productGated ? "needs IG product" : needsPermission ? "needs Meta permission" : facebook ? "needs IG asset" : "needs Meta",
           pill: "revision",
           detail: productGated
             ? (facebook
-              ? `Facebook Page ${connectedIdentityName(facebook)} is connected, but Meta has not returned a linked Instagram professional asset yet. Confirm the Page is linked to the IG professional account, then reconnect after Meta finishes propagating/reviewing the Instagram lane.`
-              : "Enable the Instagram product/use case in the Meta dashboard before Social Cues can publish or analyze Instagram.")
+              ? `Facebook Page ${connectedIdentityName(facebook)} is connected, but Meta has not returned a linked Instagram professional asset yet. Confirm the Page is linked to the IG professional account, then reconnect after Meta finishes reviewing the Instagram lane.`
+              : "Enable the Instagram product in the Meta dashboard before Social Cues can publish or analyze Instagram.")
             : needsPermission
-              ? `Reconnect Instagram so Meta can grant ${missingScopes.join(", ")}.`
+              ? (instagramPreviouslyConnected
+                ? "Reconnect Instagram so Meta can grant the permissions it needs."
+                : "Connect Instagram so Meta can grant the permissions it needs.")
             : facebook
-              ? `Link an Instagram professional account to ${connectedIdentityName(facebook)}, then reconnect Instagram from Social Cues.`
-            : "Meta must return a Page before Instagram business assets can be discovered.",
-          tags: productGated ? ["Instagram product review", "professional IG required"] : missingScopes.length ? missingScopes.map(scope => `missing ${scope}`) : ["Page-linked professional IG"],
+              ? `Link an Instagram professional account to ${connectedIdentityName(facebook)}, then connect Instagram from Social Cues.`
+            : "Connect Facebook first so Instagram business assets can be discovered.",
+          tags: productGated ? ["Instagram product review", "professional IG required"] : ["Page-linked professional Instagram"],
           connectRoute: "/api/oauth/instagram/start",
           statusRoute: "/api/meta/instagram/accounts"
         };
@@ -17436,7 +17758,7 @@
         elevenlabs: ["/api/elevenlabs/readiness"],
         reddit: ["/api/reddit/readiness"]
       };
-      return routes[key] || [`/api/oauth/${encodeURIComponent(key)}/status`];
+      return Object.hasOwn(routes, key) ? routes[key] : [`/api/oauth/${encodeURIComponent(key)}/status`];
     }
 
     function providerStatusStatePatch(provider, data) {
@@ -17545,12 +17867,40 @@
         .replaceAll("'", "&#39;");
     }
 
-    function showAppResult(title, detail = "", tone = "info") {
+    function sanitizeCustomerErrorDetail(detail = "") {
+      const text = String(detail || "");
+      if (/\b429\b|rate limit|limiting requests/i.test(text)) {
+        return "This platform is limiting requests right now. Social Cues will retry automatically. Try again in a few minutes.";
+      }
+      if (/\bAPI 5\d\d\b|returned an error \(5\d\d\)/i.test(text)) {
+        return "This platform isn't responding right now. Your post is saved. We'll retry.";
+      }
+      return text
+        .replace(/\b(?:instagram_business_[a-z_]+|pages_[a-z_]+|tweet\.[a-z]+)\b/gi, "publishing permission")
+        .replace(/\b429\b/g, "")
+        .replace(/\bAPI 5\d\d\b/g, "a temporary error");
+    }
+
+    function showAppResult(title, detail = "", tone = "info", action = null) {
       const region = $("#appResult");
       if (!region) return;
       $("#appResultTitle").textContent = String(title || "Status");
-      $("#appResultDetail").textContent = String(detail || "");
+      $("#appResultDetail").textContent = sanitizeCustomerErrorDetail(detail);
       region.dataset.tone = ["success", "error"].includes(tone) ? tone : "info";
+      const actionButton = $("#appResultAction");
+      if (actionButton) {
+        if (action?.label) {
+          actionButton.textContent = action.label;
+          actionButton.classList.remove("hidden");
+          actionButton.onclick = () => {
+            if (action.platform) focusAccountLane(action.platform);
+            else navigateTo(action.view || "accounts");
+          };
+        } else {
+          actionButton.classList.add("hidden");
+          actionButton.onclick = null;
+        }
+      }
       region.classList.remove("hidden");
     }
 
@@ -17888,6 +18238,10 @@
     $("#submitOpusClipStudio")?.addEventListener("click", submitOpusClipStudio);
     $("#refreshOpusClipStudio")?.addEventListener("click", () => refreshOpusClipState().then(renderOpusClipStudio).catch(error => showAppResult("OpusClip status unavailable", error.message, "error")));
     $$("[data-jump]").forEach(button => button.addEventListener("click", () => navigateTo(button.dataset.jump)));
+    document.body.addEventListener("click", event => {
+      const button = event.target.closest("[data-empty-connect]");
+      if (button) navigateTo("accounts");
+    });
     document.addEventListener("click", event => {
       const deliveryResolveButton = event.target.closest("[data-delivery-resolve]");
       if (deliveryResolveButton) {
@@ -18198,6 +18552,24 @@
     window.attachMedia = attachMedia;
     window.planMediaEdit = planMediaEdit;
 
+    function presentOAuthReturnResult(oauthReturn = {}) {
+      const status = String(oauthReturn.status || "").toLowerCase();
+      const platformId = oauthReturn.provider === "meta" ? "facebook" : oauthReturn.provider;
+      const label = platformName(platformId) || platformName(oauthReturn.provider) || "This platform";
+      if (status === "error" || status === "cancelled") {
+        showAppResult(
+          `${label} wasn't connected`,
+          "The connection didn't finish. Your other accounts are unaffected.",
+          "error",
+          { label: `Reconnect ${label}`, view: "accounts", platform: platformId }
+        );
+        return;
+      }
+      if (status === "connected") {
+        showAppResult(`${label} connected.`, `${label} is ready in Accounts.`, "success");
+      }
+    }
+
     async function bootApp() {
       const oauthReturn = currentOAuthReturn();
       stripConsumedAuthCredentials();
@@ -18214,10 +18586,16 @@
         await confirmOAuthReturn(oauthReturn);
         acknowledgeOAuthReturn(oauthReturn);
         jump("accounts");
+        presentOAuthReturnResult(oauthReturn);
       }
       await refreshMetaState();
-      if (oauthReturn.provider) jump("accounts");
+      if (oauthReturn.provider) {
+        jump("accounts");
+        presentOAuthReturnResult(oauthReturn);
+      }
       else if (model.currentUser?.id && model.onboarding?.complete) applyWorkspaceDeepLink(workspaceDeepLink);
+      const reconnectTarget = new URLSearchParams(location.search).get("reconnect") || "";
+      if (reconnectTarget && model.currentUser?.id) focusAccountLane(reconnectTarget);
       setInterval(() => heartbeatDevice(), 60_000);
     }
 

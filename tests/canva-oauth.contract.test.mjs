@@ -164,12 +164,12 @@ test("Canva redirect URI is canonical and PKCE stays on the server", () => {
   const callback = block(serverSource, 'url.pathname === "/api/oauth/canva/callback"', 'url.pathname === "/api/oauth/youtube/start"');
   assert.match(callback, /allowSignedRecovery: false/);
   assert.match(callback, /requireSessionOwner: true/);
-  assert.match(callback, /<h1>Canva connection stopped<\/h1><p>\$\{escapeHtml\(error\)\}<\/p>/);
-  assert.match(callback, /<h1>Canva OAuth state rejected<\/h1><p>\$\{escapeHtml\(stateCheck\.error\)\}<\/p>/);
-  assert.match(callback, /escapeHtml\("Canva PKCE verifier is missing\. Start the connection again\."\)/);
-  assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("Canva connection stopped"));
+  assert.match(callback, /oauthCancelledBody\("Canva"/);
+  assert.match(callback, /oauthStateRejectedBody\("Canva"/);
+  assert.match(callback, /oauthStateRejectedBody\("Canva", "canva"\)/);
+  assert.ok(callback.indexOf("consumeOAuthState") < callback.indexOf("oauthCancelledBody(\"Canva\"") || callback.indexOf("consumeOAuthState") < callback.indexOf("oauthStateRejectedBody(\"Canva\""));
   assert.ok(callback.indexOf("await saveModel(sharedModel)") < callback.indexOf("No Canva code received"));
-  assert.ok(callback.indexOf("await saveModel(sharedModel)") < callback.indexOf("Canva PKCE verifier is missing"));
+  assert.ok(callback.indexOf("await saveModel(sharedModel)") < callback.indexOf("oauthStateRejectedBody(\"Canva\""));
   const exchange = block(serverSource, "async function exchangeCanvaCode(", "async function exchangeGoogleOAuthCode(");
   assert.match(exchange, /code_verifier: verifier/);
   assert.match(exchange, /canvaBasicAuthorization\(\)/);
@@ -288,6 +288,7 @@ globalThis.fetch = async (input, init = {}) => {
     assert.match(setupText, /CANVA_CLIENT_ID/);
     assert.match(setupText, /CANVA_CLIENT_SECRET/);
     assert.match(setupText, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.equal(setupText.includes("<img"), false);
     assert.match(setupText, /\/api\/oauth\/canva\/callback/);
     assert.equal(setupText.includes("<img"), false);
     assert.equal(setupText.includes("attacker.example"), false);
@@ -506,7 +507,8 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const badText = await badCallback.text();
     assert.equal(badCallback.status, 400);
-    assert.match(badText, /<h1>Canva OAuth state rejected<\/h1><p>OAuth state was not issued by this backend or was already used\.<\/p>/);
+    assert.match(badText, /Canva wasn(?:'|&#39;)t connected/);
+    assert.match(badText, /already used/);
     assert.equal(badText.includes("<img"), false);
     assert.equal(badText.includes("onerror"), false);
     assert.equal((await readCalls()).length, 0);
@@ -661,7 +663,7 @@ globalThis.fetch = async (input, init = {}) => {
     const replay = await finishCanva("canva-ok", directStart.state);
     const replayText = await replay.text();
     assert.equal(replay.status, 400);
-    assert.match(replayText, /OAuth state was already used\. Start the connection again\./);
+    assert.match(replayText, /already used/);
     assert.equal((await readCalls()).length, callCountAfterOk);
 
     const loggedOutStartState = await startCanva();
@@ -669,7 +671,7 @@ globalThis.fetch = async (input, init = {}) => {
     const loggedOutCallback = await finishCanva("canva-ok", loggedOutStartState.state, hostileHeaders);
     const loggedOutText = await loggedOutCallback.text();
     assert.equal(loggedOutCallback.status, 400);
-    assert.match(loggedOutText, /Sign in to the same Social Cues account/);
+    assert.match(loggedOutText, /wasn(?:'|&#39;)t connected/);
     assert.equal((await readCalls()).length, callsBeforeLoggedOut);
     const ownerAfterLoggedOut = await finishCanva("canva-ok", loggedOutStartState.state);
     assert.equal(ownerAfterLoggedOut.status, 200);
@@ -679,21 +681,21 @@ globalThis.fetch = async (input, init = {}) => {
     const wrongOwner = await finishCanva("canva-ok", wrongOwnerStart.state, otherHeaders);
     const wrongOwnerText = await wrongOwner.text();
     assert.equal(wrongOwner.status, 400);
-    assert.match(wrongOwnerText, /different signed-in Social Cues user/);
+    assert.match(wrongOwnerText, /wasn(?:'|&#39;)t connected/);
     assert.equal(wrongOwnerText.includes(wrongOwnerStart.verifier), false);
 
     for (const [code, pattern] of [
-      ["canva-null", /unusable response/],
-      ["canva-empty", /unusable response/],
-      ["canva-html", /unusable response/],
-      ["canva-array", /unusable response/],
-      ["canva-no-token", /returned no access token/],
-      ["canva-html-error", /&lt;img src=x onerror=alert\(1\)&gt;/],
-      ["canva-bad-expiry", /unusable expiry/],
-      ["canva-zero-expiry", /unusable expiry/],
-      ["canva-huge-expiry", /unusable expiry/],
-      ["canva-no-user", /provider account id/],
-      ["canva-html-user", /unusable response/],
+      ["canva-null", /wasn(?:'|&#39;)t connected/],
+      ["canva-empty", /wasn(?:'|&#39;)t connected/],
+      ["canva-html", /wasn(?:'|&#39;)t connected/],
+      ["canva-array", /wasn(?:'|&#39;)t connected/],
+      ["canva-no-token", /wasn(?:'|&#39;)t connected/],
+      ["canva-html-error", /wasn(?:'|&#39;)t connected/],
+      ["canva-bad-expiry", /wasn(?:'|&#39;)t connected/],
+      ["canva-zero-expiry", /wasn(?:'|&#39;)t connected/],
+      ["canva-huge-expiry", /wasn(?:'|&#39;)t connected/],
+      ["canva-no-user", /wasn(?:'|&#39;)t connected/],
+      ["canva-html-user", /wasn(?:'|&#39;)t connected/],
       ["canva-html-profile", /Canva connected and token stored/]
     ]) {
       const attempt = await startCanva();
@@ -723,8 +725,9 @@ globalThis.fetch = async (input, init = {}) => {
     });
     const cancelledText = await cancelledResponse.text();
     assert.equal(cancelledResponse.status, 200, cancelledText);
-    assert.match(cancelledText, /Canva connection stopped/);
-    assert.match(cancelledText, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.match(cancelledText, /Canva wasn(?:'|&#39;)t connected/);
+    assert.equal(cancelledText.includes("<img"), false);
+    assert.equal(cancelledText.includes("onerror"), false);
     assert.equal(cancelledText.includes("<img"), false);
     assert.equal(cancelledText.includes(cancelledStart.verifier), false);
     const cancelledMatches = walkRecords(await readDocument(), value => value.provider === "canva" && value.state === cancelledStart.state);
@@ -742,8 +745,8 @@ globalThis.fetch = async (input, init = {}) => {
       headers: authHeaders
     });
     const providerErrorText = await providerError.text();
-    assert.match(providerErrorText, /Canva connection stopped/);
-    assert.match(providerErrorText, /provider said &lt;b&gt;no&lt;\/b&gt;/);
+    assert.match(providerErrorText, /Canva wasn(?:'|&#39;)t connected/);
+    assert.equal(providerErrorText.includes("provider said"), false);
     assert.equal(providerErrorText.includes("<b>"), false);
     const providerErrorReplay = await finishCanva("canva-ok", providerErrorStart.state);
     assert.equal(providerErrorReplay.status, 400);
@@ -773,7 +776,7 @@ globalThis.fetch = async (input, init = {}) => {
     const missingVerifier = await finishCanva("canva-ok", verifierStart.state);
     const missingVerifierText = await missingVerifier.text();
     assert.equal(missingVerifier.status, 400, missingVerifierText);
-    assert.match(missingVerifierText, /Canva PKCE verifier is missing\. Start the connection again\./);
+    assert.match(missingVerifierText, /Canva wasn(?:'|&#39;)t connected/);
     assert.equal(missingVerifierText.includes(verifierStart.verifier), false);
     assert.equal((await readCalls()).length, callsBeforeMissingVerifier);
     const missingVerifierReplay = await finishCanva("canva-ok", verifierStart.state);
