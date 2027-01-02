@@ -1732,7 +1732,8 @@ create table if not exists public.heygen_media_jobs (
   provider text not null default 'heygen' check (provider = 'heygen'),
   action text not null check (action in (
     'prompt_to_video', 'revise_video', 'create_variant', 'avatar_video',
-    'template_video', 'replace_audio', 'translate_video', 'remove_fillers'
+    'template_video', 'replace_audio', 'translate_video', 'remove_fillers',
+    'upload_asset', 'ai_clipping'
   )),
   operation_id text not null,
   request_fingerprint text not null,
@@ -1981,7 +1982,7 @@ begin
     return false;
   end if;
 
-  if p_value->>'resource' <> 'https://mcp.heygen.com/mcp/v1/'
+  if p_value->>'resource' <> 'https://api.heygen.com'
     or pg_catalog.jsonb_typeof(p_value->'issuer') <> 'string'
     or pg_catalog.jsonb_typeof(p_value->'authorizationEndpoint') <> 'string'
     or pg_catalog.jsonb_typeof(p_value->'tokenEndpoint') <> 'string'
@@ -2119,29 +2120,35 @@ begin
   if p_value is null
     or pg_catalog.jsonb_typeof(p_value) <> 'object'
     or pg_catalog.octet_length(p_value::text) > 16384
-    or (select pg_catalog.count(*) from pg_catalog.jsonb_object_keys(p_value)) > 11 then
+    or (select pg_catalog.count(*) from pg_catalog.jsonb_object_keys(p_value)) > 16 then
     return false;
   end if;
 
   v_allowed_keys := case pg_catalog.lower(pg_catalog.btrim(coalesce(p_action, '')))
-    when 'prompt_to_video' then array['prompt', 'title', 'brandKitId']
-    when 'revise_video' then array['prompt', 'sessionId', 'sourceAssetId', 'parentVersionId']
-    when 'create_variant' then array['prompt', 'sessionId', 'sourceAssetId', 'parentVersionId']
-    when 'avatar_video' then array['prompt', 'avatarId', 'imageAssetId', 'voiceId', 'title']
-    when 'template_video' then array['templateId', 'prompt', 'title', 'voiceId']
-    when 'replace_audio' then array['sourceAssetId', 'audioAssetId', 'voiceId', 'parentVersionId']
-    when 'translate_video' then array['sourceAssetId', 'locale', 'glossaryId', 'parentVersionId']
-    when 'remove_fillers' then array['sourceAssetId', 'parentVersionId']
+    when 'prompt_to_video' then array['prompt', 'title', 'brandKitId', 'glossaryId', 'avatarId', 'voiceId', 'files', 'orientation']
+    when 'revise_video' then array['prompt', 'sessionId', 'sourceAssetId', 'parentVersionId', 'editPlan']
+    when 'create_variant' then array['prompt', 'sessionId', 'sourceAssetId', 'parentVersionId', 'editPlan']
+    when 'avatar_video' then array['prompt', 'script', 'avatarId', 'imageAssetId', 'voiceId', 'title', 'audioAssetId', 'engine']
+    when 'template_video' then array['templateId', 'prompt', 'title', 'voiceId', 'variables']
+    when 'replace_audio' then array['sourceAssetId', 'audioAssetId', 'voiceId', 'parentVersionId', 'sourceUrl', 'audioUrl', 'video', 'audio', 'title']
+    when 'translate_video' then array['sourceAssetId', 'locale', 'glossaryId', 'parentVersionId', 'outputLanguages', 'sourceUrl', 'video', 'title']
+    when 'remove_fillers' then array['sourceAssetId', 'parentVersionId', 'sourceUrl', 'video', 'title']
+    when 'upload_asset' then array['sourceUrl', 'fileName', 'mediaType', 'contentBase64']
+    when 'ai_clipping' then array['sourceAssetId', 'parentVersionId', 'sourceUrl', 'heygenAssetId', 'video', 'title', 'prompt', 'aspectRatio', 'durationTypes', 'captions', 'captionStyle', 'inputLanguage', 'outputSettings']
     else null
   end;
   if v_allowed_keys is null then return false; end if;
 
   for v_entry in select key, value from pg_catalog.jsonb_each(p_value) loop
     if not (v_entry.key = any(v_allowed_keys))
-      or pg_catalog.jsonb_typeof(v_entry.value) not in ('string', 'number', 'boolean', 'null')
+      or pg_catalog.jsonb_typeof(v_entry.value) not in ('string', 'number', 'boolean', 'null', 'object', 'array')
       or (
         pg_catalog.jsonb_typeof(v_entry.value) = 'string'
         and pg_catalog.octet_length(v_entry.value #>> '{}') > 8192
+      )
+      or (
+        pg_catalog.jsonb_typeof(v_entry.value) in ('object', 'array')
+        and pg_catalog.octet_length(v_entry.value::text) > 8192
       ) then
       return false;
     end if;
@@ -3139,7 +3146,8 @@ begin
   perform social_cues_private.heygen_assert_access(p_actor_user_id, p_workspace_id);
   if v_action not in (
       'prompt_to_video', 'revise_video', 'create_variant', 'avatar_video',
-      'template_video', 'replace_audio', 'translate_video', 'remove_fillers'
+      'template_video', 'replace_audio', 'translate_video', 'remove_fillers',
+      'upload_asset', 'ai_clipping'
     )
     or pg_catalog.length(p_operation_id) > 500
     or p_operation_id !~ '^[A-Za-z0-9][A-Za-z0-9._:-]*$'
@@ -3254,9 +3262,10 @@ begin
     end if;
   end if;
 
-  if v_action in ('revise_video', 'create_variant', 'replace_audio', 'translate_video', 'remove_fillers')
+  if v_action in ('revise_video', 'create_variant', 'replace_audio', 'translate_video', 'remove_fillers', 'ai_clipping')
     and p_source_asset_id is null
-    and p_parent_asset_id is null then
+    and p_parent_asset_id is null
+    and not (p_request_arguments ? 'sourceUrl' or p_request_arguments ? 'heygenAssetId' or p_request_arguments ? 'video') then
     raise exception using errcode = '22023', message = 'HEYGEN_LINEAGE_REQUIRED';
   end if;
 
@@ -3551,6 +3560,8 @@ begin
       when 'replace_audio' then 'Replace audio result'
       when 'translate_video' then 'Translate video result'
       when 'remove_fillers' then 'Remove fillers result'
+      when 'upload_asset' then 'Uploaded HeyGen asset'
+      when 'ai_clipping' then 'AI Clipping result'
       else 'HeyGen video result'
     end
   );

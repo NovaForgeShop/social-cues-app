@@ -1,10 +1,14 @@
 import crypto from "node:crypto";
 import {
-  HEYGEN_MCP_ENDPOINT,
-  HEYGEN_OAUTH_CALLBACK
+  HEYGEN_OAUTH_AUTHORIZE_URL,
+  HEYGEN_OAUTH_CALLBACK,
+  HEYGEN_OAUTH_ISSUER,
+  HEYGEN_OAUTH_REFRESH_URL,
+  HEYGEN_OAUTH_REVOKE_URL,
+  HEYGEN_OAUTH_TOKEN_URL,
+  heyGenRestOAuthMetadata
 } from "./heygen-integration.mjs";
 
-const metadataMaxBytes = 64 * 1024;
 const tokenMaxBytes = 64 * 1024;
 const stateLifetimeMs = 10 * 60 * 1000;
 
@@ -25,43 +29,37 @@ function oauthError(code, message, status = 400) {
   return new HeyGenOAuthError(code, message, status);
 }
 
-function isAllowedHeyGenHost(hostname = "") {
-  const host = String(hostname).toLowerCase();
-  return host === "heygen.com" || host.endsWith(".heygen.com");
-}
-
-function strictHttpsUrl(value, { resource = false, issuerOrigin = "" } = {}) {
+function approvedHeyGenCallback(value = HEYGEN_OAUTH_CALLBACK) {
   let url;
   try {
-    url = new URL(value);
+    url = new URL(String(value || ""));
   } catch {
-    throw oauthError("oauth_metadata_invalid", "HeyGen OAuth metadata returned an invalid URL.", 502);
+    throw oauthError("oauth_callback_invalid", "The HeyGen OAuth callback must use the approved Social Cues URL.");
   }
-  if (url.protocol !== "https:" || url.username || url.password || url.hash || !isAllowedHeyGenHost(url.hostname)) {
-    throw oauthError("oauth_metadata_invalid", "HeyGen OAuth metadata returned an unapproved URL.", 502);
+  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || url.pathname !== "/api/oauth/heygen/callback") {
+    throw oauthError("oauth_callback_invalid", "The HeyGen OAuth callback must use the approved Social Cues URL.");
   }
-  if (resource && url.href.replace(/\/+$/, "/") !== HEYGEN_MCP_ENDPOINT) {
-    throw oauthError("oauth_resource_mismatch", "HeyGen OAuth metadata described a different MCP resource.", 502);
-  }
-  if (issuerOrigin && url.origin !== issuerOrigin) {
-    throw oauthError("oauth_endpoint_origin_mismatch", "HeyGen OAuth metadata crossed an unapproved issuer boundary.", 502);
-  }
-  return url;
+  return `${url.origin}${url.pathname}`;
 }
 
-function protectedResourceMetadataUrl(endpoint = HEYGEN_MCP_ENDPOINT) {
-  const resource = strictHttpsUrl(endpoint, { resource: true });
-  const suffix = resource.pathname === "/" ? "" : resource.pathname.replace(/^\//, "");
-  return new URL(`/.well-known/oauth-protected-resource/${suffix}`, resource.origin).href;
+function boundedHeyGenExpiresIn(value) {
+  const seconds = Number(value);
+  const maxSeconds = 30 * 24 * 60 * 60;
+  if (!Number.isFinite(seconds) || seconds < 60 || seconds > maxSeconds) return null;
+  return Math.round(seconds);
 }
 
-function authorizationServerMetadataUrl(issuer) {
-  const issuerUrl = strictHttpsUrl(issuer);
-  const suffix = issuerUrl.pathname === "/" ? "" : issuerUrl.pathname.replace(/^\//, "");
-  const path = suffix
-    ? `/.well-known/oauth-authorization-server/${suffix}`
-    : "/.well-known/oauth-authorization-server";
-  return new URL(path, issuerUrl.origin).href;
+function persistedMetadata(metadata = heyGenRestOAuthMetadata()) {
+  return {
+    resource: metadata.resource,
+    issuer: metadata.issuer,
+    authorizationEndpoint: metadata.authorizationEndpoint,
+    tokenEndpoint: metadata.tokenEndpoint,
+    registrationEndpoint: metadata.registrationEndpoint || null,
+    revocationEndpoint: metadata.revocationEndpoint || null,
+    scopesSupported: [...(metadata.scopesSupported || [])],
+    tokenEndpointAuthMethods: [...(metadata.tokenEndpointAuthMethods || [])]
+  };
 }
 
 async function boundedJson(response, maxBytes, code) {
@@ -78,126 +76,45 @@ async function boundedJson(response, maxBytes, code) {
   }
 }
 
-async function fetchMetadata(fetchImpl, url) {
-  const response = await fetchImpl(url, {
-    method: "GET",
-    headers: { Accept: "application/json" },
-    redirect: "error"
-  });
-  if (!response.ok) throw oauthError("oauth_discovery_failed", "HeyGen OAuth discovery is unavailable.", 503);
-  return boundedJson(response, metadataMaxBytes, "oauth_metadata_invalid");
-}
-
-function approvedHeyGenCallback(value = HEYGEN_OAUTH_CALLBACK) {
-  let url;
-  try {
-    url = new URL(String(value || ""));
-  } catch {
-    throw oauthError("oauth_callback_invalid", "The HeyGen OAuth callback must use the approved Social Cues URL.");
-  }
-  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || url.pathname !== "/api/oauth/heygen/callback") {
-    throw oauthError("oauth_callback_invalid", "The HeyGen OAuth callback must use the approved Social Cues URL.");
-  }
-  return `${url.origin}${url.pathname}`;
-}
-
-function boundedHeyGenExpiresIn(value) {
-  const seconds = Number(value);
-  // Access tokens are seconds. Reject missing, sub-minute, and values past 30 days
-  // so a millisecond field cannot be stored as a multi-year session.
-  const maxSeconds = 30 * 24 * 60 * 60;
-  if (!Number.isFinite(seconds) || seconds < 60 || seconds > maxSeconds) return null;
-  return Math.round(seconds);
-}
-
 export function createHeyGenOAuthClient({
   fetchImpl = globalThis.fetch,
-  endpoint = HEYGEN_MCP_ENDPOINT,
   callbackUrl = HEYGEN_OAUTH_CALLBACK
 } = {}) {
   if (typeof fetchImpl !== "function") throw new TypeError("fetchImpl is required");
-  strictHttpsUrl(endpoint, { resource: true });
   const canonicalCallback = approvedHeyGenCallback(callbackUrl);
 
   async function discover() {
-    const resourceDocument = await fetchMetadata(fetchImpl, protectedResourceMetadataUrl(endpoint));
-    const resource = strictHttpsUrl(resourceDocument.resource, { resource: true });
-    const issuers = Array.isArray(resourceDocument.authorization_servers)
-      ? resourceDocument.authorization_servers.map(value => strictHttpsUrl(value).href.replace(/\/$/, ""))
-      : [];
-    if (!issuers.length) throw oauthError("oauth_issuer_missing", "HeyGen OAuth discovery did not advertise an authorization server.", 502);
-    const issuer = issuers[0];
-    const authorizationDocument = await fetchMetadata(fetchImpl, authorizationServerMetadataUrl(issuer));
-    const issuerUrl = strictHttpsUrl(authorizationDocument.issuer);
-    if (issuerUrl.href.replace(/\/$/, "") !== issuer) {
-      throw oauthError("oauth_issuer_mismatch", "HeyGen OAuth issuer metadata did not match discovery.", 502);
-    }
-    const authorizationEndpoint = strictHttpsUrl(authorizationDocument.authorization_endpoint, { issuerOrigin: issuerUrl.origin }).href;
-    const tokenEndpoint = strictHttpsUrl(authorizationDocument.token_endpoint, { issuerOrigin: issuerUrl.origin }).href;
-    const registrationEndpoint = authorizationDocument.registration_endpoint
-      ? strictHttpsUrl(authorizationDocument.registration_endpoint, { issuerOrigin: issuerUrl.origin }).href
-      : null;
-    const revocationEndpoint = authorizationDocument.revocation_endpoint
-      ? strictHttpsUrl(authorizationDocument.revocation_endpoint, { issuerOrigin: issuerUrl.origin }).href
-      : null;
-    const challengeMethods = Array.isArray(authorizationDocument.code_challenge_methods_supported)
-      ? authorizationDocument.code_challenge_methods_supported.map(String)
-      : [];
-    if (!challengeMethods.includes("S256")) {
-      throw oauthError("oauth_pkce_unsupported", "HeyGen OAuth discovery did not advertise PKCE S256.", 503);
-    }
-    return Object.freeze({
-      resource: resource.href,
-      issuer: issuerUrl.href.replace(/\/$/, ""),
-      authorizationEndpoint,
-      tokenEndpoint,
-      registrationEndpoint,
-      revocationEndpoint,
-      scopesSupported: Array.isArray(authorizationDocument.scopes_supported)
-        ? authorizationDocument.scopes_supported.map(value => cleanText(value, 120)).filter(Boolean).slice(0, 50)
-        : [],
-      tokenEndpointAuthMethods: Array.isArray(authorizationDocument.token_endpoint_auth_methods_supported)
-        ? authorizationDocument.token_endpoint_auth_methods_supported.map(String).slice(0, 20)
-        : []
-    });
+    return heyGenRestOAuthMetadata();
   }
 
   function authorizationUrl(metadata, { clientId, state, codeChallenge, scopes = [], redirectUri = "" } = {}) {
-    const endpointUrl = strictHttpsUrl(metadata?.authorizationEndpoint, { issuerOrigin: strictHttpsUrl(metadata?.issuer).origin });
     if (!cleanText(clientId, 500) || !cleanText(state, 4000) || !/^[A-Za-z0-9_-]{43,128}$/.test(String(codeChallenge || ""))) {
       throw oauthError("oauth_start_invalid", "HeyGen OAuth could not start with incomplete PKCE state.");
     }
+    const endpointUrl = new URL(metadata?.authorizationEndpoint || HEYGEN_OAUTH_AUTHORIZE_URL);
+    if (endpointUrl.href !== HEYGEN_OAUTH_AUTHORIZE_URL && `${endpointUrl.origin}${endpointUrl.pathname}` !== HEYGEN_OAUTH_AUTHORIZE_URL) {
+      throw oauthError("oauth_endpoint_invalid", "HeyGen OAuth must use the approved authorize endpoint.", 502);
+    }
     const redirect = approvedHeyGenCallback(redirectUri || metadata?.redirectUri || canonicalCallback);
-    const supported = new Set(Array.isArray(metadata.scopesSupported) ? metadata.scopesSupported : []);
-    const requestedScopes = (Array.isArray(scopes) ? scopes : []).map(String).filter(scope => !supported.size || supported.has(scope));
+    endpointUrl.search = "";
     endpointUrl.searchParams.set("response_type", "code");
     endpointUrl.searchParams.set("client_id", cleanText(clientId, 500));
     endpointUrl.searchParams.set("redirect_uri", redirect);
     endpointUrl.searchParams.set("state", state);
     endpointUrl.searchParams.set("code_challenge", codeChallenge);
     endpointUrl.searchParams.set("code_challenge_method", "S256");
-    endpointUrl.searchParams.set("resource", HEYGEN_MCP_ENDPOINT);
+    const requestedScopes = (Array.isArray(scopes) ? scopes : []).map(value => cleanText(value, 120)).filter(Boolean);
     if (requestedScopes.length) endpointUrl.searchParams.set("scope", requestedScopes.join(" "));
     return endpointUrl.href;
   }
 
-  async function tokenRequest(metadata, form, { clientId, clientSecret = "" } = {}) {
-    const issuerOrigin = strictHttpsUrl(metadata?.issuer).origin;
-    const tokenEndpoint = strictHttpsUrl(metadata?.tokenEndpoint, { issuerOrigin }).href;
-    const headers = {
-      Accept: "application/json",
-      "Content-Type": "application/x-www-form-urlencoded"
-    };
-    const authMethods = new Set(metadata?.tokenEndpointAuthMethods || []);
-    if (clientSecret && authMethods.has("client_secret_basic")) {
-      headers.Authorization = `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString("base64")}`;
-    } else {
-      form.set("client_id", clientId);
-      if (clientSecret) form.set("client_secret", clientSecret);
-    }
-    const response = await fetchImpl(tokenEndpoint, {
+  async function tokenRequest(endpoint, form) {
+    const response = await fetchImpl(endpoint, {
       method: "POST",
-      headers,
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
       body: form.toString(),
       redirect: "error"
     });
@@ -216,7 +133,7 @@ export function createHeyGenOAuthClient({
     };
   }
 
-  async function exchangeCode(metadata, { code, verifier, clientId, clientSecret = "" } = {}) {
+  async function exchangeCode(metadata, { code, verifier, clientId } = {}) {
     if (!cleanText(code, 8192) || !/^[A-Za-z0-9._~-]{43,128}$/.test(String(verifier || ""))) {
       throw oauthError("oauth_callback_invalid", "HeyGen OAuth returned an incomplete authorization grant.");
     }
@@ -226,34 +143,37 @@ export function createHeyGenOAuthClient({
       code,
       code_verifier: verifier,
       redirect_uri: redirect,
-      resource: HEYGEN_MCP_ENDPOINT
+      client_id: cleanText(clientId, 500)
     });
-    return tokenRequest(metadata, form, { clientId, clientSecret });
+    return tokenRequest(HEYGEN_OAUTH_TOKEN_URL, form);
   }
 
-  async function refresh(metadata, { refreshToken, clientId, clientSecret = "" } = {}) {
+  async function refresh(_metadata, { refreshToken, clientId } = {}) {
     if (!cleanText(refreshToken, 8192)) throw oauthError("oauth_refresh_missing", "Reconnect HeyGen to renew access.", 409);
     const form = new URLSearchParams({
       grant_type: "refresh_token",
       refresh_token: refreshToken,
-      resource: HEYGEN_MCP_ENDPOINT
+      client_id: cleanText(clientId, 500)
     });
-    return tokenRequest(metadata, form, { clientId, clientSecret });
+    return tokenRequest(HEYGEN_OAUTH_REFRESH_URL, form);
   }
 
-  async function revoke(metadata, { token, clientId, clientSecret = "" } = {}) {
-    if (!metadata?.revocationEndpoint) return { attempted: false, state: "remote_revocation_unavailable" };
-    const issuerOrigin = strictHttpsUrl(metadata.issuer).origin;
-    const endpointUrl = strictHttpsUrl(metadata.revocationEndpoint, { issuerOrigin }).href;
-    const headers = { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" };
+  async function revoke(_metadata, { token, clientId } = {}) {
+    if (!cleanText(token, 8192) || !cleanText(clientId, 500)) {
+      return { attempted: false, state: "remote_revocation_unavailable" };
+    }
     const form = new URLSearchParams({ token, client_id: clientId });
-    if (clientSecret) form.set("client_secret", clientSecret);
-    const response = await fetchImpl(endpointUrl, { method: "POST", headers, body: form.toString(), redirect: "error" });
+    const response = await fetchImpl(HEYGEN_OAUTH_REVOKE_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+      body: form.toString(),
+      redirect: "error"
+    });
     if (!response.ok) return { attempted: true, state: "remote_revocation_failed" };
     return { attempted: true, state: "remote_revocation_confirmed" };
   }
 
-  return Object.freeze({ discover, authorizationUrl, exchangeCode, refresh, revoke });
+  return Object.freeze({ discover, authorizationUrl, exchangeCode, refresh, revoke, persistedMetadata });
 }
 
 export function createHeyGenPkce({ randomBytes = crypto.randomBytes } = {}) {
@@ -299,14 +219,7 @@ export function createHeyGenOAuthStateManager({
       expiresAt: now + stateLifetimeMs,
       protectedVerifier: protectVerifier(verifier),
       metadata: {
-        resource: metadata.resource,
-        issuer: metadata.issuer,
-        authorizationEndpoint: metadata.authorizationEndpoint,
-        tokenEndpoint: metadata.tokenEndpoint,
-        registrationEndpoint: metadata.registrationEndpoint || null,
-        revocationEndpoint: metadata.revocationEndpoint || null,
-        scopesSupported: [...(metadata.scopesSupported || [])],
-        tokenEndpointAuthMethods: [...(metadata.tokenEndpointAuthMethods || [])],
+        ...persistedMetadata(metadata),
         redirectUri: metadata.redirectUri || null
       }
     };
@@ -380,3 +293,5 @@ export function sanitizeHeyGenOAuthError(error) {
     status: known ? error.status : 503
   });
 }
+
+export { HEYGEN_OAUTH_ISSUER };

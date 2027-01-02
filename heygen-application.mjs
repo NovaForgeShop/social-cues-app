@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import {
-  classifyHeyGenTools,
-  heyGenReadiness
+  heyGenReadiness,
+  heyGenRestCapabilities
 } from "./heygen-integration.mjs";
 import { createHeyGenPkce } from "./heygen-oauth-client.mjs";
 
@@ -39,6 +39,7 @@ export function createHeyGenApplication({
   configuration,
   oauthClient,
   mcpClientFactory,
+  apiClientFactory,
   stateManager,
   protectToken,
   unprotectToken,
@@ -48,7 +49,8 @@ export function createHeyGenApplication({
   createId = prefix => prefix + "-" + crypto.randomBytes(12).toString("base64url")
 } = {}) {
   if (!configuration?.safeReadiness || !configuration?.internal) throw new TypeError("HeyGen configuration is required");
-  if (!oauthClient || typeof mcpClientFactory !== "function" || !stateManager) throw new TypeError("HeyGen OAuth and MCP clients are required");
+  const clientFactory = typeof apiClientFactory === "function" ? apiClientFactory : mcpClientFactory;
+  if (!oauthClient || typeof clientFactory !== "function" || !stateManager) throw new TypeError("HeyGen OAuth and REST API clients are required");
   if (typeof protectToken !== "function" || typeof unprotectToken !== "function") throw new TypeError("HeyGen token protection is required");
 
   function readiness({ account = null, durableRepositoryReady = true } = {}) {
@@ -56,8 +58,8 @@ export function createHeyGenApplication({
   }
 
   async function beginOAuth({ ledger, actorId, workspaceId, scopes = [], state: suppliedState = "", verifier = "", redirectUri = "" } = {}) {
-    if (configuration.safeReadiness.state !== "oauth_discovery_required") {
-      throw appError(configuration.safeReadiness.state, "HeyGen OAuth remains unavailable until domain approval and client registration are complete.", 503);
+    if (configuration.safeReadiness.state !== "oauth_ready" && configuration.safeReadiness.state !== "oauth_discovery_required") {
+      throw appError(configuration.safeReadiness.state, "HeyGen OAuth remains unavailable until partner approval and client registration are complete.", 503);
     }
     const metadata = await oauthClient.discover();
     const callback = String(redirectUri || configuration.safeReadiness.callbackUrl || "");
@@ -80,7 +82,7 @@ export function createHeyGenApplication({
         workspaceId,
         stateDigest: issued.record.stateHash,
         protectedVerifier: issued.record.protectedVerifier,
-        metadata: issued.record.metadata,
+        metadata: safeMetadata(issued.record.metadata),
         issuedAt: new Date(issued.record.issuedAt).toISOString(),
         expiresAt: new Date(issued.record.expiresAt).toISOString()
       });
@@ -132,11 +134,11 @@ export function createHeyGenApplication({
     if (String(token.tokenType || "Bearer").toLowerCase() !== "bearer") {
       throw appError("heygen_token_type_invalid", "HeyGen returned an unsupported access-token type.", 502);
     }
-    const mcp = mcpClientFactory(token.accessToken);
-    const { identity, tools: advertisedTools } = await mcp.getCurrentUser();
-    const capabilities = classifyHeyGenTools(advertisedTools);
-    if (!capabilities.some(item => item.id === "current_user")) {
-      throw appError("heygen_identity_capability_missing", "HeyGen did not advertise an account-identity capability.", 502);
+    const api = clientFactory(token.accessToken);
+    const { identity, tools: advertisedTools } = await api.getCurrentUser();
+    const capabilities = heyGenRestCapabilities();
+    if (!identity?.accountId) {
+      throw appError("heygen_identity_capability_missing", "HeyGen did not return an account identity.", 502);
     }
     const now = clock();
     const account = {
@@ -160,12 +162,12 @@ export function createHeyGenApplication({
         profile: {
           plan: identity.plan || "",
           credits: identity.credits,
-          advertisedTools: advertisedTools.slice(0, 250).map(tool => ({ name: clean(tool.name, 160) })),
+          advertisedTools: (advertisedTools || capabilities).slice(0, 250).map(tool => ({ name: clean(tool.name || tool.toolName, 160) })),
           capabilities: capabilities.map(item => ({ id: item.id, label: item.label, toolName: item.toolName })),
           oauthMetadata: safeMetadata(consumed.metadata),
           billingRelationship: "customer-owned-heygen-plan"
         },
-        connectionEvidence: "Authenticated HeyGen current-user identity and advertised MCP capabilities verified."
+        connectionEvidence: "Authenticated HeyGen current-user identity verified through the REST API."
       };
     if (repository) {
       const committed = await repository.commitConnection({
@@ -219,13 +221,13 @@ export function createHeyGenApplication({
         clientId: configuration.internal.clientId,
         clientSecret: configuration.internal.clientSecret
       });
-      const mcp = mcpClientFactory(token.accessToken);
-      const { identity, tools: advertisedTools } = await mcp.getCurrentUser();
+      const api = clientFactory(token.accessToken);
+      const { identity, tools: advertisedTools } = await api.getCurrentUser();
       if (String(identity.accountId) !== String(sourceAccount.providerAccountId)) {
         throw appError("heygen_account_changed", "HeyGen refreshed a different account. Reconnect explicitly.", 409);
       }
       const now = clock();
-      const capabilities = classifyHeyGenTools(advertisedTools);
+      const capabilities = heyGenRestCapabilities();
       const refreshed = {
         ...sourceAccount,
         status: "connected",
@@ -238,7 +240,7 @@ export function createHeyGenApplication({
           ...(sourceAccount.profile || {}),
           plan: identity.plan || "",
           credits: identity.credits,
-          advertisedTools: advertisedTools.slice(0, 250).map(tool => ({ name: clean(tool.name, 160) })),
+          advertisedTools: (advertisedTools || capabilities).slice(0, 250).map(tool => ({ name: clean(tool.name || tool.toolName, 160) })),
           capabilities: capabilities.map(item => ({ id: item.id, label: item.label, toolName: item.toolName }))
         },
         connectionEvidence: "HeyGen access refreshed and current-user identity reverified."
@@ -297,8 +299,8 @@ export function createHeyGenApplication({
     }
     const accessToken = unprotectToken(account.credential);
     if (!accessToken) throw appError("heygen_token_unavailable", "Reconnect HeyGen before using video tools.", 409);
-    const mcp = mcpClientFactory(accessToken);
-    const invocation = await mcp.callAction(action, { ...args, operationId });
+    const api = clientFactory(accessToken);
+    const invocation = await api.callAction(action, { ...args, operationId });
     return {
       outcome: invocation.outcome,
       capability: {

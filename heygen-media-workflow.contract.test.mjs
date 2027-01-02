@@ -159,6 +159,23 @@ test("authentication, entitlement authorization, ownership, lineage, and credits
   assert.equal(fixture.counts().invokes, 0);
 });
 
+test("nested REST arguments and AI Clipping source URLs are accepted", async () => {
+  const fixture = workflowFixture();
+  const nested = await fixture.workflow.createJob(fixture.contextA, {
+    action: "prompt_to_video",
+    args: { prompt: "Nested files", files: [{ type: "url", url: "https://cdn.example.com/deck.pdf" }] },
+    operationId: "operation-nested"
+  });
+  assert.equal(nested.job.status, "completed");
+  const clipped = await fixture.workflow.createJob(fixture.contextA, {
+    action: "ai_clipping",
+    args: { sourceUrl: "https://cdn.example.com/interview.mp4", aspectRatio: "square", durationTypes: ["30"], captions: true },
+    operationId: "operation-clip"
+  });
+  assert.equal(clipped.job.action, "ai_clipping");
+  assert.equal(clipped.job.status, "completed");
+});
+
 test("hosted writes remain held until a durable repository is enabled", async () => {
   const fixture = workflowFixture({ mutationEnabled: false });
   await assert.rejects(fixture.workflow.createJob(fixture.contextA, {

@@ -156,7 +156,7 @@ function publicAccount(row) {
     tokenExpiresAt: row.expires_at || null,
     scopes: Array.isArray(row.scopes) ? [...row.scopes] : [],
     profile: plainObject(row.public_profile) ? JSON.parse(JSON.stringify(row.public_profile)) : {},
-    connectionEvidence: "Durable HeyGen OAuth account and advertised MCP capabilities verified."
+    connectionEvidence: "Durable HeyGen OAuth account and REST API identity verified."
   });
 }
 

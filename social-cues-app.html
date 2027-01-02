@@ -3273,7 +3273,7 @@
       { id: "discord", name: "Discord", accent: "#5865f2", bestTime: "Always on", connector: "Discord OAuth/API", fit: "Community login, support server, campaign alerts, and private rooms", tags: ["community", "alerts", "support", "server"] },
       { id: "comment_to_dm", name: "Comment to DM", accent: "#00b894", bestTime: "Always on", connector: "Meta / Instagram OAuth", fit: "Native keyword-to-DM Private Replies on connected Facebook Pages and Instagram accounts", tags: ["DM automation", "comment replies", "Instagram", "Facebook"] },
       { id: "elevenlabs", name: "ElevenLabs", accent: "#f2c94c", bestTime: "Creative production", connector: "ElevenAPI", fit: "Voiceovers, transcription, audio cleanup, dubbing, and campaign-ready sound", tags: ["voiceover", "speech", "audio", "dubbing"], accountOnly: true },
-      { id: "heygen", name: "HeyGen", accent: "#15c7b6", bestTime: "Creative production", connector: "Remote MCP OAuth", fit: "Video Agent generation, revisions, avatars, voices, translation, and brand resources", tags: ["video agent", "avatars", "translation", "brand kits"], accountOnly: true },
+      { id: "heygen", name: "HeyGen", accent: "#15c7b6", bestTime: "Creative production", connector: "REST API OAuth 2.0", fit: "Video Agent generation, revisions, avatars, voices, translation, AI Clipping, and brand resources", tags: ["video agent", "avatars", "translation", "ai clipping"], accountOnly: true },
       { id: "opusclip", name: "OpusClip", accent: "#7c5cff", bestTime: "Creative production", connector: "Remote MCP OAuth", fit: "Long-to-short clipping, ranked viral clips, transcripts, captions, and aspect ratios", tags: ["clipping", "viral clips", "transcripts", "captions"], accountOnly: true },
       { id: "reddit", name: "Reddit", accent: "#ff4500", bestTime: "Community-led", connector: "Devvit / Reddit APIs", fit: "Installed-community moderation, app-attributed replies, and thread signals; Ads API remains separate", tags: ["Devvit", "moderation", "replies", "thread signals"] }
     ];
@@ -3301,7 +3301,7 @@
       { id: "canva", account: "Canva account that owns the brand designs and folders", prepare: "Authorize the account or team containing the intended brand assets, templates, folders, and exports. Select the correct Canva team when the user belongs to more than one.", actsAs: "The authorized Canva user or team asset library", linkage: "Canva Connect account access is separate from the Social Cues Canva developer application." },
       { id: "comment_to_dm", account: "Facebook Page or Instagram professional account already connected by Meta or Instagram Login", prepare: "Connect the Page or Instagram account that should send private replies.", actsAs: "The selected Facebook Page or Instagram professional account", linkage: "Comment-to-DM uses the existing Meta / Instagram connection stored for this workspace." },
       { id: "elevenlabs", account: "Platform-funded Social Cues voiceovers; no customer ElevenLabs key is required", prepare: "Open Campaign Studio and generate an approval-gated voiceover. Advanced: Use your own ElevenLabs API key only if this workspace wants a separate customer-owned restricted API key.", actsAs: "The Social Cues platform voice workspace, or the customer's ElevenLabs workspace when an optional own key is connected", linkage: "Monthly character metering stays server-owned. Social Cues never needs an ElevenLabs password." },
-      { id: "heygen", account: "Customer-owned HeyGen account connected by OAuth", prepare: "Use the HeyGen account and plan that should supply this workspace's video capabilities and credits, then authorize from Social Cues.", actsAs: "The authenticated HeyGen account returned by the MCP current-user capability", linkage: "HeyGen bills the customer for their own plan and credits; Social Cues stores OAuth tokens server-side and never asks the customer for a HeyGen key." },
+      { id: "heygen", account: "Customer-owned HeyGen account connected by OAuth", prepare: "Use the HeyGen account and plan that should supply this workspace's video capabilities and credits, then authorize from Social Cues.", actsAs: "The authenticated HeyGen account returned by GET /v3/users/me", linkage: "HeyGen bills the customer for their own plan and credits; Social Cues stores OAuth tokens server-side and never asks the customer for a HeyGen key." },
       { id: "opusclip", account: "Customer-owned OpusClip account connected by OAuth", prepare: "Use the OpusClip account and plan that should supply this workspace's clipping credits, then authorize from Social Cues.", actsAs: "The authenticated OpusClip organization returned by the MCP whoami capability", linkage: "OpusClip bills the customer for their own plan and credits; Social Cues stores OAuth tokens server-side and never asks the customer for an OpusClip key." }
     ];
 
@@ -3414,7 +3414,7 @@
         pinterest: "Developer app pending",
         canva: "MFA / developer integration pending",
         elevenlabs: "Platform voiceovers awaiting server key",
-        heygen: "Domain approval and MCP OAuth registration pending",
+        heygen: "Partner approval and REST API OAuth registration pending",
         opusclip: "Remote MCP OAuth discovery pending",
         mediaEditor: "Needed",
         publishingPath: "Social Cues Queue first"
@@ -3487,12 +3487,12 @@
       },
       {
         id: "heygen",
-        name: "HeyGen Remote MCP",
+        name: "HeyGen REST API OAuth",
         accent: "#15c7b6",
-        role: "Customer-owned video generation, revision, avatars, voices, translation, and immutable campaign-video versions.",
-        backend: "HEYGEN_DOMAIN_WHITELISTED, HEYGEN_OAUTH_CLIENT_ID, optional HEYGEN_OAUTH_CLIENT_SECRET, OAUTH_TOKEN_ENCRYPTION_KEY",
+        role: "Customer-owned video generation, revision, avatars, voices, translation, AI Clipping, and immutable campaign-video versions.",
+        backend: "HEYGEN_DOMAIN_WHITELISTED, HEYGEN_OAUTH_CLIENT_ID, OAUTH_TOKEN_ENCRYPTION_KEY",
         endpoint: "/api/heygen/readiness",
-        firstUse: "Connect an entitled workspace by OAuth, verify current-user identity and credits, then use only the MCP tools HeyGen advertises."
+        firstUse: "Connect an entitled workspace by REST API OAuth 2.0 PKCE, verify current-user identity and credits, then generate videos and AI Clipping jobs."
       },
       {
         id: "opusclip",
@@ -3989,7 +3989,7 @@
         id: "heygen",
         name: "HeyGen",
         accent: "#15c7b6",
-        description: "Customer-owned Remote MCP OAuth, advertised video capabilities, workspace jobs, and immutable result versions.",
+        description: "Customer-owned REST API OAuth 2.0, v3 video capabilities, AI Clipping, workspace jobs, and immutable result versions.",
         connectRoute: "/api/oauth/heygen/start",
         checks: [
           { label: "Readiness", route: "/api/heygen/readiness" },
@@ -4126,7 +4126,7 @@
         { id: "elevenlabs-catalog", name: "ElevenLabs voice catalog", provider: "ElevenLabs", route: "/api/elevenlabs/catalog", readinessRoute: "/api/elevenlabs/readiness", connectPlatform: "elevenlabs", detail: "Voices and models available for campaign voiceover planning." },
         { id: "elevenlabs-usage", name: "ElevenLabs usage meter", provider: "ElevenLabs", route: "/api/elevenlabs/usage", readinessRoute: "/api/elevenlabs/readiness", connectPlatform: "elevenlabs", detail: "The workspace monthly character meter without generating audio." },
         { id: "heygen-account", name: "HeyGen account", provider: "HeyGen", route: "/api/heygen/account", readinessRoute: "/api/heygen/readiness", connectPlatform: "heygen", detail: "OAuth-connected current-user identity and customer-owned credit state for this workspace." },
-        { id: "heygen-jobs", name: "HeyGen jobs", provider: "HeyGen", route: "/api/heygen/jobs", readinessRoute: "/api/heygen/readiness", connectPlatform: "heygen", detail: "Workspace-isolated MCP generation and revision jobs." },
+        { id: "heygen-jobs", name: "HeyGen jobs", provider: "HeyGen", route: "/api/heygen/jobs", readinessRoute: "/api/heygen/readiness", connectPlatform: "heygen", detail: "Workspace-isolated REST generation, revision, and AI Clipping jobs." },
         { id: "heygen-versions", name: "HeyGen video versions", provider: "HeyGen", route: "/api/heygen/versions", readinessRoute: "/api/heygen/readiness", connectPlatform: "heygen", detail: "Immutable generated-video versions and lineage for this workspace." },
         { id: "shopify-products", name: "Shopify products", provider: "Shopify", route: "/api/shopify/products", readinessRoute: "/api/shopify/readiness", connectPlatform: "shopify", detail: "Store products available as campaign sources." },
         { id: "etsy-listings", name: "Etsy listings", provider: "Etsy", route: "/api/etsy/listings", readinessRoute: "/api/etsy/readiness", connectPlatform: "etsy", detail: "Marketplace listings available as campaign sources." },
@@ -15766,7 +15766,8 @@
           ["OAuth", status.authenticatedAccount?.connected ? "connected" : "not connected", status.authenticatedAccount?.connected ? "published" : "draft"],
           ["domain", status.domainApproval?.approved ? "approved" : "pending", status.domainApproval?.approved ? "approved" : "revision"],
           ["credits", credits.state || "unverified", credits.available ? "approved" : credits.state === "depleted" ? "revision" : "draft"],
-          ["MCP", supportedTools.length ? `${supportedTools.length} tools` : "not discovered", supportedTools.length ? "approved" : "draft"],
+          ["API", supportedTools.length ? `${supportedTools.length} actions` : "gated", supportedTools.length ? "approved" : "draft"],
+          ["clipping", status.clipping?.ready ? "ready" : "connect account", status.clipping?.ready ? "approved" : "draft"],
           ["storage", status.durableRepository?.ready ? "durable" : "writes held", status.durableRepository?.ready ? "approved" : "revision"]
         ];
         return `<div class="tags provider-state-chips">${chips.map(([label, value, css]) => `<span class="pill ${css}" data-provider-state="${escapeHtml(label)}">${escapeHtml(label)}: ${escapeHtml(value)}</span>`).join("")}</div>`;
@@ -15877,9 +15878,9 @@
           const remaining = Number(status.credits?.remaining);
           const creditText = Number.isFinite(remaining) ? ` ${remaining.toLocaleString()} customer-owned credits remain.` : " Credit availability must be verified before generation.";
           const holdText = status.durableRepository?.ready ? "" : " Hosted generation remains held until durable job persistence is available.";
-          return `${identity} is connected through MCP OAuth.${creditText}${holdText}`;
+          return `${identity} is connected through REST API OAuth 2.0.${creditText}${holdText}`;
         }
-        if (!status.domainApproval?.approved) return "HeyGen connection remains closed until socialcuesapp.com is approved for Remote MCP OAuth.";
+        if (!status.domainApproval?.approved) return "HeyGen connection remains closed until Social Cues is approved for HeyGen REST API OAuth 2.0.";
         return readiness.detail || "Connect a customer-owned HeyGen account. Its plan and credits remain with HeyGen.";
       }
       if (platform.accountOnly) {
@@ -15949,9 +15950,11 @@
       create_variant: ["prompt", "sessionId", "sourceAssetId", "parentVersionId"],
       avatar_video: ["prompt", "avatarId", "imageAssetId", "voiceId", "title"],
       template_video: ["templateId", "prompt", "title", "voiceId"],
-      replace_audio: ["sourceAssetId", "audioAssetId", "voiceId", "parentVersionId"],
-      translate_video: ["sourceAssetId", "locale", "glossaryId", "parentVersionId"],
-      remove_fillers: ["sourceAssetId", "parentVersionId"]
+      replace_audio: ["sourceAssetId", "audioAssetId", "voiceId", "parentVersionId", "sourceUrl"],
+      translate_video: ["sourceAssetId", "locale", "glossaryId", "parentVersionId", "sourceUrl"],
+      remove_fillers: ["sourceAssetId", "parentVersionId", "sourceUrl"],
+      upload_asset: ["sourceUrl"],
+      ai_clipping: ["sourceAssetId", "sourceUrl", "title", "prompt", "aspectRatio", "durationTypes", "captions"]
     });
 
     const heygenRequiredFields = Object.freeze({
@@ -15961,8 +15964,10 @@
       avatar_video: ["prompt"],
       template_video: ["templateId"],
       replace_audio: ["sourceAssetId"],
-      translate_video: ["sourceAssetId", "locale"],
-      remove_fillers: ["sourceAssetId"]
+      translate_video: ["locale"],
+      remove_fillers: [],
+      upload_asset: ["sourceUrl"],
+      ai_clipping: ["aspectRatio"]
     });
 
     const heygenFieldDefinitions = Object.freeze({
@@ -15978,7 +15983,11 @@
       audioAssetId: { label: "Audio asset ID", kind: "input", max: 240 },
       locale: { label: "Target locale", kind: "input", max: 40 },
       glossaryId: { label: "Glossary ID", kind: "input", max: 240 },
-      brandKitId: { label: "Brand kit ID", kind: "input", max: 240 }
+      brandKitId: { label: "Brand kit ID", kind: "input", max: 240 },
+      sourceUrl: { label: "Source video HTTPS URL", kind: "input", max: 2000 },
+      aspectRatio: { label: "Aspect ratio (portrait 9:16, square 1:1, landscape 16:9)", kind: "input", max: 40 },
+      durationTypes: { label: "Clip length bands (30, 60, 180, long)", kind: "input", max: 40 },
+      captions: { label: "Burn captions (true or false)", kind: "input", max: 8 }
     });
 
     function renderHeygenField(name) {
@@ -16001,8 +16010,8 @@
         </div>`;
       }).join("");
       const versionRows = versions.map(version => `<div class="heygen-history-row">
-        <div><strong>${escapeHtml(version.title || `Version ${version.versionNumber || ""}`)}</strong><span>${escapeHtml(`immutable version ${version.versionNumber || "?"}${version.parentVersionId ? ` - parent ${version.parentVersionId}` : ""}`)}</span></div>
-        <span class="pill approved">saved</span>
+        <div><strong>${escapeHtml(version.title || `Version ${version.versionNumber || ""}`)}</strong><span>${escapeHtml(`immutable version ${version.versionNumber || "?"}${version.parentVersionId ? ` - parent ${version.parentVersionId}` : ""}${version.viralityScore != null ? ` - virality ${version.viralityScore}` : ""}`)}</span></div>
+        ${version.previewUrl ? `<a href="${escapeHtml(version.previewUrl)}" target="_blank" rel="noopener noreferrer">Preview</a>` : `<span class="pill approved">saved</span>`}
       </div>`).join("");
       return `<details class="notice" data-heygen-history>
         <summary>Jobs and immutable video versions</summary>
@@ -16030,7 +16039,7 @@
           <span class="pill ${escapeHtml(readiness.pill || "draft")}">${escapeHtml(readiness.label || "setup")}</span>
         </div>
         ${providerStateChips("heygen", account)}
-        <p class="provider-evidence-line">Customer-owned HeyGen account, plan, and credits. Social Cues uses the fixed Remote MCP OAuth connection only.</p>
+        <p class="provider-evidence-line">Customer-owned HeyGen account, plan, and credits. Social Cues uses HeyGen REST API OAuth 2.0 with PKCE only.</p>
         <div class="variant-tools">
           ${readiness.connectRoute ? `<button class="connector-route" data-route="${escapeHtml(readiness.connectRoute)}">${connected ? "Reconnect" : "Connect"}</button>` : ""}
           <button class="connector-route" data-route="/api/heygen/readiness">Refresh status</button>
@@ -16428,7 +16437,10 @@
       const args = {};
       for (const name of allowedFields) {
         const value = String(form.elements[name]?.value || "").trim();
-        if (value) args[name] = value;
+        if (!value) continue;
+        if (name === "durationTypes") args[name] = value.split(/[,\s]+/).filter(Boolean);
+        else if (name === "captions") args[name] = !["false", "0", "no"].includes(value.toLowerCase());
+        else args[name] = value;
       }
       const missing = (heygenRequiredFields[action] || []).filter(name => !args[name]);
       if (missing.length) return showAppResult("HeyGen input incomplete", `Complete ${missing.map(name => heygenFieldDefinitions[name]?.label || name).join(", ")}.`, "error");
@@ -16470,7 +16482,7 @@
         button.dataset.heygenOperationId = "";
         if (data.account) model.connectedAccounts = mergeConnectedAccountLists(model.connectedAccounts || [], [data.account]);
         await refreshHeygenState();
-        showAppResult("HeyGen account refreshed", "Identity, credits, and advertised MCP capabilities were reverified.", "success");
+        showAppResult("HeyGen account refreshed", "Identity, credits, and REST API capabilities were reverified.", "success");
       } catch (error) {
         showAppResult("HeyGen refresh failed", error.message, "error");
       } finally {
@@ -16810,22 +16822,22 @@
         const durable = Boolean(status.durableRepository?.ready);
         const generationState = status.generation?.state || "connect account";
         const label = connected
-          ? generationState === "ready" ? "connected / generation ready" : generationState === "credits_depleted" ? "connected / credits depleted" : generationState === "credits_unverified" ? "connected / verify credits" : generationState === "durable_repository_pending" ? "connected / workflow held" : "connected / MCP gated"
+          ? generationState === "ready" ? "connected / generation ready" : generationState === "credits_depleted" ? "connected / credits depleted" : generationState === "credits_unverified" ? "connected / verify credits" : generationState === "durable_repository_pending" ? "connected / workflow held" : "connected / REST gated"
           : !domainApproved ? "approval pending" : !registrationConfigured ? "needs config" : "Not connected";
         return {
           label,
           pill: generationState === "ready" ? "published" : connected ? "approved" : domainApproved && registrationConfigured ? "draft" : "revision",
           detail: connected
-            ? (durable ? "Use only the MCP capabilities HeyGen advertised for this account. Generated video outputs are recorded as immutable versions." : "The HeyGen account is connected, but hosted generation is held until durable job persistence is available.")
+            ? (durable ? "Use HeyGen v3 REST actions, including AI Clipping. Generated video outputs are recorded as immutable versions." : "The HeyGen account is connected, but hosted generation is held until durable job persistence is available.")
             : !domainApproved
-              ? "Social Cues will not start HeyGen OAuth until socialcuesapp.com is approved for Remote MCP access."
+              ? "Social Cues will not start HeyGen OAuth until partner approval is recorded for socialcuesapp.com."
               : registrationConfigured
-                ? "Connect a customer-owned HeyGen account through Remote MCP OAuth. Social Cues does not collect HeyGen API keys or resell credits."
-                : "Complete HeyGen Remote MCP OAuth registration for socialcuesapp.com before connecting accounts.",
+                ? "Connect a customer-owned HeyGen account through REST API OAuth 2.0. Social Cues does not collect HeyGen API keys or resell credits."
+                : "Complete HeyGen REST API OAuth registration for socialcuesapp.com before connecting accounts.",
           tags: [
-            "Remote MCP OAuth",
-            status.endpoint || "fixed HeyGen MCP endpoint",
-            status.oauthDiscovery?.verified ? "issuer verified" : "runtime discovery required",
+            "REST API OAuth 2.0",
+            status.endpoint || "https://api.heygen.com",
+            status.oauthDiscovery?.verified ? "issuer verified" : "PKCE ready",
             status.credits?.state ? `credits: ${status.credits.state}` : "credits: unverified",
             durable ? "durable jobs ready" : "hosted writes held"
           ],

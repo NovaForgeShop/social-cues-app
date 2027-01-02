@@ -221,13 +221,13 @@ function envelope(seed) {
 }
 
 const metadata = Object.freeze({
-  resource: "https://mcp.heygen.com/mcp/v1/",
-  issuer: "https://auth.heygen.com/",
-  authorizationEndpoint: "https://auth.heygen.com/oauth/authorize",
-  tokenEndpoint: "https://auth.heygen.com/oauth/token",
+  resource: "https://api.heygen.com",
+  issuer: "https://app.heygen.com",
+  authorizationEndpoint: "https://app.heygen.com/oauth/authorize",
+  tokenEndpoint: "https://api2.heygen.com/v1/oauth/token",
   registrationEndpoint: null,
-  revocationEndpoint: "https://auth.heygen.com/oauth/revoke",
-  scopesSupported: ["mcp:tools"],
+  revocationEndpoint: "https://api2.heygen.com/v1/oauth/revoke",
+  scopesSupported: ["openid"],
   tokenEndpointAuthMethods: ["client_secret_post"]
 });
 
@@ -517,7 +517,7 @@ try {
       p_connected_account_id: connectedAccountId,
       p_provider_account_id: "provider-account-a",
       p_display_name: "Fixture Creator",
-      p_scopes: ["mcp:tools"],
+      p_scopes: ["openid"],
       p_public_profile: publicProfile,
       p_encrypted_access_token: accessEnvelope,
       p_encrypted_refresh_token: refreshEnvelope,
@@ -601,7 +601,7 @@ try {
       p_request_fingerprint: requestFingerprint,
       p_provider_account_id: "provider-account-a",
       p_display_name: "Fixture Creator",
-      p_scopes: ["mcp:tools"],
+      p_scopes: ["openid"],
       p_public_profile: publicProfile,
       p_encrypted_access_token: rotatedEnvelope,
       p_encrypted_refresh_token: null,

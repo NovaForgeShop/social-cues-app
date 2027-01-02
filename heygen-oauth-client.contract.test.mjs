@@ -8,19 +8,14 @@ import {
   createHeyGenPkce,
   sanitizeHeyGenOAuthError
 } from "./heygen-oauth-client.mjs";
-import { HEYGEN_MCP_ENDPOINT, HEYGEN_OAUTH_CALLBACK } from "./heygen-integration.mjs";
-
-const issuer = "https://auth.heygen.com";
-const authorizationMetadata = {
-  issuer,
-  authorization_endpoint: `${issuer}/oauth/authorize`,
-  token_endpoint: `${issuer}/oauth/token`,
-  revocation_endpoint: `${issuer}/oauth/revoke`,
-  registration_endpoint: `${issuer}/oauth/register`,
-  code_challenge_methods_supported: ["S256"],
-  scopes_supported: ["mcp:tools"],
-  token_endpoint_auth_methods_supported: ["client_secret_basic"]
-};
+import {
+  HEYGEN_OAUTH_AUTHORIZE_URL,
+  HEYGEN_OAUTH_CALLBACK,
+  HEYGEN_OAUTH_REFRESH_URL,
+  HEYGEN_OAUTH_REVOKE_URL,
+  HEYGEN_OAUTH_TOKEN_URL,
+  heyGenRestOAuthMetadata
+} from "./heygen-integration.mjs";
 
 function jsonResponse(value, status = 200, headers = {}) {
   return new Response(JSON.stringify(value), {
@@ -29,31 +24,26 @@ function jsonResponse(value, status = 200, headers = {}) {
   });
 }
 
-function oauthFixture({ resource = HEYGEN_MCP_ENDPOINT, metadata = authorizationMetadata } = {}) {
+function oauthFixture() {
   const calls = [];
   const fetchImpl = async (url, init = {}) => {
     calls.push({ url: String(url), method: init.method || "GET", headers: { ...(init.headers || {}) }, body: String(init.body || "") });
-    if (String(url).includes("oauth-protected-resource")) {
-      return jsonResponse({ resource, authorization_servers: [issuer] });
+    if (String(url) === HEYGEN_OAUTH_TOKEN_URL || String(url) === HEYGEN_OAUTH_REFRESH_URL) {
+      return jsonResponse({ access_token: "access-fixture-token", refresh_token: "refresh-fixture-token", token_type: "Bearer", expires_in: 3600, scope: "openid profile email" });
     }
-    if (String(url).includes("oauth-authorization-server")) return jsonResponse(metadata);
-    if (String(url).endsWith("/oauth/token")) {
-      return jsonResponse({ access_token: "access-fixture-token", refresh_token: "refresh-fixture-token", token_type: "Bearer", expires_in: 3600, scope: "mcp:tools" });
-    }
-    if (String(url).endsWith("/oauth/revoke")) return new Response(null, { status: 204 });
+    if (String(url) === HEYGEN_OAUTH_REVOKE_URL) return new Response(null, { status: 204 });
     throw new Error(`Unexpected fixture URL: ${url}`);
   };
   return { calls, client: createHeyGenOAuthClient({ fetchImpl }) };
 }
 
-test("runtime discovery enforces the fixed resource, HTTPS issuer, and PKCE S256", async () => {
+test("REST OAuth uses fixed PKCE endpoints and never requires a client secret", async () => {
   const fixture = oauthFixture();
   const metadata = await fixture.client.discover();
-  assert.equal(metadata.resource, HEYGEN_MCP_ENDPOINT);
-  assert.equal(metadata.issuer, issuer);
-  assert.equal(metadata.authorizationEndpoint, `${issuer}/oauth/authorize`);
-  assert.equal(fixture.calls.length, 2);
-  assert.equal(fixture.calls.every(call => new URL(call.url).hostname.endsWith("heygen.com")), true);
+  assert.equal(metadata.resource, "https://api.heygen.com");
+  assert.equal(metadata.authorizationEndpoint, HEYGEN_OAUTH_AUTHORIZE_URL);
+  assert.equal(metadata.tokenEndpoint, HEYGEN_OAUTH_TOKEN_URL);
+  assert.equal(fixture.calls.length, 0);
 
   const pkce = createHeyGenPkce({ randomBytes: size => Buffer.alloc(size, 7) });
   assert.equal(pkce.method, "S256");
@@ -62,60 +52,42 @@ test("runtime discovery enforces the fixed resource, HTTPS issuer, and PKCE S256
   const authorizationUrl = new URL(fixture.client.authorizationUrl(metadata, {
     clientId: "client-r48",
     state: "signed-state",
-    codeChallenge: pkce.challenge,
-    scopes: ["mcp:tools", "unadvertised"]
+    codeChallenge: pkce.challenge
   }));
-  assert.equal(authorizationUrl.origin, issuer);
+  assert.equal(authorizationUrl.origin, "https://app.heygen.com");
+  assert.equal(authorizationUrl.pathname, "/oauth/authorize");
   assert.equal(authorizationUrl.searchParams.get("redirect_uri"), HEYGEN_OAUTH_CALLBACK);
-  assert.equal(authorizationUrl.searchParams.get("resource"), HEYGEN_MCP_ENDPOINT);
   assert.equal(authorizationUrl.searchParams.get("code_challenge_method"), "S256");
-  assert.equal(authorizationUrl.searchParams.get("scope"), "mcp:tools");
+  assert.equal(authorizationUrl.searchParams.get("response_type"), "code");
+  assert.equal(authorizationUrl.searchParams.get("resource"), null);
 });
 
-test("OAuth exchange, refresh, and advertised revocation use only injected transport", async () => {
+test("OAuth exchange, refresh, and revocation use only injected transport", async () => {
   const fixture = oauthFixture();
   const metadata = await fixture.client.discover();
   const verifier = createHeyGenPkce().verifier;
   const token = await fixture.client.exchangeCode(metadata, {
     code: "fixture-code",
     verifier,
-    clientId: "client-r48",
-    clientSecret: "client-secret-fixture"
+    clientId: "client-r48"
   });
   assert.equal(token.accessToken, "access-fixture-token");
-  const exchange = fixture.calls.find(call => call.url.endsWith("/oauth/token"));
+  const exchange = fixture.calls.find(call => call.url === HEYGEN_OAUTH_TOKEN_URL);
   assert.match(exchange.body, /grant_type=authorization_code/);
   assert.match(exchange.body, /code_verifier=/);
-  assert.equal(exchange.headers.Authorization.startsWith("Basic "), true);
+  assert.match(exchange.body, /client_id=client-r48/);
+  assert.equal(exchange.headers.Authorization, undefined);
 
   await fixture.client.refresh(metadata, {
     refreshToken: token.refreshToken,
-    clientId: "client-r48",
-    clientSecret: "client-secret-fixture"
+    clientId: "client-r48"
   });
-  const tokenCalls = fixture.calls.filter(call => call.url.endsWith("/oauth/token"));
-  assert.equal(tokenCalls.length, 2);
-  assert.match(tokenCalls[1].body, /grant_type=refresh_token/);
+  const refresh = fixture.calls.find(call => call.url === HEYGEN_OAUTH_REFRESH_URL);
+  assert.match(refresh.body, /grant_type=refresh_token/);
+  assert.match(refresh.body, /client_id=client-r48/);
 
   const revoked = await fixture.client.revoke(metadata, { token: token.accessToken, clientId: "client-r48" });
   assert.deepEqual(revoked, { attempted: true, state: "remote_revocation_confirmed" });
-  const unavailable = await fixture.client.revoke({ ...metadata, revocationEndpoint: null }, { token: token.accessToken, clientId: "client-r48" });
-  assert.deepEqual(unavailable, { attempted: false, state: "remote_revocation_unavailable" });
-});
-
-test("OAuth discovery rejects origin confusion and unsupported metadata", async () => {
-  const confusedResource = oauthFixture({ resource: "https://mcp.heygen.com.evil.example/mcp/v1/" });
-  await assert.rejects(confusedResource.client.discover(), error => error.code === "oauth_metadata_invalid");
-
-  const mixedOrigin = oauthFixture({
-    metadata: { ...authorizationMetadata, token_endpoint: "https://tokens.heygen.com/oauth/token" }
-  });
-  await assert.rejects(mixedOrigin.client.discover(), error => error.code === "oauth_endpoint_origin_mismatch");
-
-  const noPkce = oauthFixture({
-    metadata: { ...authorizationMetadata, code_challenge_methods_supported: ["plain"] }
-  });
-  await assert.rejects(noPkce.client.discover(), error => error.code === "oauth_pkce_unsupported");
 });
 
 test("opaque OAuth state is single-use, expiring, and bound to user plus workspace", () => {
@@ -128,16 +100,7 @@ test("opaque OAuth state is single-use, expiring, and bound to user plus workspa
     protectVerifier: value => ({ sealed: Buffer.from(String(value)).toString("base64url") }),
     unprotectVerifier: value => Buffer.from(value.sealed, "base64url").toString("utf8")
   });
-  const metadata = {
-    resource: HEYGEN_MCP_ENDPOINT,
-    issuer,
-    authorizationEndpoint: `${issuer}/oauth/authorize`,
-    tokenEndpoint: `${issuer}/oauth/token`,
-    registrationEndpoint: null,
-    revocationEndpoint: null,
-    scopesSupported: [],
-    tokenEndpointAuthMethods: []
-  };
+  const metadata = heyGenRestOAuthMetadata();
   const state = manager.issue(ledger, { actorId: "user-a", workspaceId: "workspace-a", verifier: "v".repeat(64), metadata });
   assert.match(state, /^state-[A-Za-z0-9_-]+$/);
   assert.equal(state.includes("user-a"), false);
@@ -161,11 +124,7 @@ test("token responses reject empty, HTML, and unbounded expiry without leaking t
   async function exchange(body, status = 200) {
     const fetchImpl = async () => new Response(body, { status, headers: { "content-type": typeof body === "string" && body.startsWith("<") ? "text/html" : "application/json" } });
     const client = createHeyGenOAuthClient({ fetchImpl });
-    return client.exchangeCode({
-      issuer,
-      tokenEndpoint: `${issuer}/oauth/token`,
-      tokenEndpointAuthMethods: []
-    }, { code: "fixture-code", verifier: "v".repeat(64), clientId: "client-r48" });
+    return client.exchangeCode(heyGenRestOAuthMetadata(), { code: "fixture-code", verifier: "v".repeat(64), clientId: "client-r48" });
   }
   await assert.rejects(exchange(""), error => error.code === "oauth_token_response_invalid");
   await assert.rejects(exchange("<html><script>alert(1)</script></html>"), error => error.code === "oauth_token_response_invalid" && !error.message.includes("<script"));
