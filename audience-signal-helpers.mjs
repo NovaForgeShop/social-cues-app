@@ -61,6 +61,57 @@ export function tiktokPrivacyChoice(value = "", { required = false } = {}) {
   return { ok: true, privacyLevel: level };
 }
 
+export function tiktokBooleanFlag(value) {
+  return value === true || value === "true" || value === 1 || value === "1";
+}
+
+export function tiktokDirectPostChoices(input = {}, { privacyLevel = "", mode = "direct" } = {}) {
+  const brandOrganicToggle = tiktokBooleanFlag(input.brandOrganicToggle ?? input.brand_organic_toggle);
+  const brandContentToggle = tiktokBooleanFlag(input.brandContentToggle ?? input.brand_content_toggle);
+  if (brandContentToggle && privacyLevel === "SELF_ONLY") {
+    return {
+      ok: false,
+      status: 409,
+      error: "Branded Content cannot be posted with Only me visibility. Choose a public or friends privacy level."
+    };
+  }
+  const duration = Number(input.videoDurationSec ?? input.video_duration_sec ?? input.durationSec);
+  const maxDuration = Number(input.maxVideoPostDurationSec ?? input.max_video_post_duration_sec);
+  if (Number.isFinite(duration) && duration > 0 && Number.isFinite(maxDuration) && maxDuration > 0 && duration > maxDuration) {
+    return {
+      ok: false,
+      status: 409,
+      error: `This TikTok video is longer than the creator's ${maxDuration}-second posting limit.`
+    };
+  }
+  const musicUsageConfirmed = tiktokBooleanFlag(input.musicUsageConfirmed ?? input.music_usage_confirmed);
+  if (mode === "direct" && input.live === true && !musicUsageConfirmed) {
+    return {
+      ok: false,
+      status: 409,
+      error: "Confirm TikTok's Music Usage Confirmation before posting."
+    };
+  }
+  const disableFromAllow = (allowKey, snakeAllow, disableKey, snakeDisable) => {
+    if (Object.hasOwn(input, allowKey) || Object.hasOwn(input, snakeAllow)) {
+      return !tiktokBooleanFlag(input[allowKey] ?? input[snakeAllow]);
+    }
+    if (Object.hasOwn(input, disableKey) || Object.hasOwn(input, snakeDisable)) {
+      return tiktokBooleanFlag(input[disableKey] ?? input[snakeDisable]);
+    }
+    return true;
+  };
+  return {
+    ok: true,
+    brandOrganicToggle,
+    brandContentToggle,
+    disableComment: disableFromAllow("allowComment", "allow_comment", "disableComment", "disable_comment"),
+    disableDuet: disableFromAllow("allowDuet", "allow_duet", "disableDuet", "disable_duet"),
+    disableStitch: disableFromAllow("allowStitch", "allow_stitch", "disableStitch", "disable_stitch"),
+    musicUsageConfirmed
+  };
+}
+
 export function mapBlueskyNotifications(payload = {}, { ownerDid = "" } = {}) {
   const notifications = Array.isArray(payload?.notifications) ? payload.notifications : [];
   const events = [];
