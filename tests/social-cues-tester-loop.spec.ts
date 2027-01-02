@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { fillOptionalOnboardingWebsite } from '../scripts/browser-onboarding-helpers.mjs';
+import { fillOptionalOnboardingWebsite, waitForCompletedOnboarding } from '../scripts/browser-onboarding-helpers.mjs';
 
 const activePlatforms = ['facebook'];
 
@@ -15,6 +15,14 @@ async function sameOriginJson(page: Page, path: string) {
     }
     return { ok: response.ok, status: response.status, body };
   }, path);
+}
+
+function listedAccountLane(page: Page, lane: string) {
+  return page.locator([
+    `#socialAccountList > .account-card-grid [data-account-lane="${lane}"]`,
+    `#socialAccountList .account-available [data-account-lane="${lane}"]`,
+    `#socialAccountList .account-available-open [data-account-lane="${lane}"]`
+  ].join(', '));
 }
 
 async function visibleAccessState(page: Page) {
@@ -83,9 +91,10 @@ test('25-step Social Cues tester loop reaches the workstation and checks safe fu
     await fillOptionalOnboardingWebsite(page, 'https://socialcuesapp.com');
     await page.locator('[data-onboarding-platform][value="facebook"]').check();
     await page.locator('#completeOnboarding').click();
+    await waitForCompletedOnboarding(page);
     await expect(page.locator('body')).not.toHaveClass(/onboarding-scene/);
     await expect(page.locator('#nav')).toBeVisible();
-    await page.locator('[data-view="dashboard"]').click();
+    await page.locator('#nav [data-view="dashboard"]').click();
     await expect(page.locator('#metricCampaigns')).toBeVisible();
     await expect(page.locator('#storageNotice')).toContainText(/selected|connected|services/i);
     await expect(page.locator('#persistenceTag')).toBeVisible();
@@ -105,12 +114,12 @@ test('25-step Social Cues tester loop reaches the workstation and checks safe fu
 
   await test.step('09 - completed onboarding moves to Settings and Help', async () => {
     await expect(page.locator('#nav [data-onboarding-nav]')).toBeHidden();
-    await page.locator('[data-view="help"]').click();
+    await page.locator('#nav [data-view="help"]').click();
     await expect(page.locator('#helpSelectedProviders')).toContainText(/Facebook/i);
   });
 
   await test.step('10 - language and locale settings are available', async () => {
-    await page.locator('[data-view="settings"]').click();
+    await page.locator('#nav [data-view="settings"]').click();
     await expect(page.locator('#languageInput')).toBeVisible();
     await expect(page.locator('#contentLanguageInput')).toBeVisible();
     await expect(page.locator('#languagePreviewInput')).toBeVisible();
@@ -157,9 +166,9 @@ test('25-step Social Cues tester loop reaches the workstation and checks safe fu
       page.reload()
     ]);
     await expect(page.locator('#dashboard')).toBeVisible();
-    await page.locator('[data-view="accounts"]').click();
-    await expect(page.locator('#socialAccountList [data-account-lane="facebook"]')).toContainText('Tester Loop Page');
-    await page.locator('[data-view="studio"]').click();
+    await page.locator('#nav [data-view="accounts"]').click();
+    await expect(page.locator('#socialAccountList > .account-card-grid [data-account-lane="facebook"]')).toContainText('Tester Loop Page');
+    await page.locator('#nav [data-view="studio"]').click();
     await page.locator('[data-studio-mode="campaign"]').click();
     const [variantResponse] = await Promise.all([
       page.waitForResponse(response => response.url().endsWith('/api/generate/platform-variants') && response.request().method() === 'POST'),
@@ -194,21 +203,26 @@ test('25-step Social Cues tester loop reaches the workstation and checks safe fu
   });
 
   await test.step('15 - accounts page exposes real provider connection controls', async () => {
-    await page.locator('[data-view="accounts"]').click();
+    await page.locator('#nav [data-view="accounts"]').click();
     await expect(page.locator('#socialAccountList')).toContainText(/Accounts and posting identities/i);
     const availableAccounts = page.locator('#socialAccountList .account-available');
     if (await availableAccounts.count()) {
-      await availableAccounts.first().locator('summary').click();
+      await availableAccounts.first().locator(':scope > summary').click();
     }
     await expect(page.locator('#socialAccountList .connector-route').first()).toBeVisible();
-    await expect(page.locator('#socialAccountList [data-account-lane="reddit"]')).toContainText(/installed-community|Devvit/i);
-    await expect(page.locator('#socialAccountList [data-account-lane="reddit"]')).not.toContainText(/^Connect$/i);
-    await expect(page.locator('#socialAccountList [data-account-lane="google_growth"]')).toBeVisible();
-    await expect(page.locator('#socialAccountList [data-account-lane="google_business"]')).toBeVisible();
-    await expect(page.locator('#socialAccountList [data-account-lane="google_growth"]')).toContainText(/Google/i);
-    const customerAccountLanes = ['facebook', 'instagram', 'threads', 'youtube', 'x', 'tiktok', 'google_growth', 'google_business', 'pinterest', 'canva', 'shopify', 'etsy', 'linkedin', 'twitch', 'discord', 'manychat', 'elevenlabs', 'reddit'];
+    await expect(listedAccountLane(page, 'reddit')).toContainText(/installed-community|Devvit/i);
+    await expect(listedAccountLane(page, 'reddit')).not.toContainText(/^Connect$/i);
+    await expect(listedAccountLane(page, 'google_growth')).toBeVisible();
+    await expect(listedAccountLane(page, 'google_business')).toBeVisible();
+    await expect(listedAccountLane(page, 'google_growth')).toContainText(/Google/i);
+    const customerAccountLanes = ['facebook', 'instagram', 'threads', 'youtube', 'x', 'tiktok', 'google_growth', 'google_business', 'pinterest', 'canva', 'shopify', 'etsy', 'linkedin', 'twitch', 'discord', 'comment_to_dm', 'elevenlabs', 'reddit'];
     for (const lane of customerAccountLanes) {
-      await expect(page.locator(`#socialAccountList [data-account-lane="${lane}"]`)).toHaveCount(1);
+      const listed = listedAccountLane(page, lane);
+      if (await listed.count()) {
+        await expect(listed).toHaveCount(1);
+      } else {
+        await expect(page.locator(`#quickConnectRow [data-account-lane="${lane}"]`)).toHaveCount(1);
+      }
     }
     await expect(page.locator('#socialAccountList')).toContainText(/setup gated|No hidden provider setup/i);
     const connectedAccounts = page.locator('#socialAccountList [data-account-action="toggle"]');
@@ -312,7 +326,9 @@ test('25-step Social Cues tester loop reaches the workstation and checks safe fu
     await page.setViewportSize({ width: 390, height: 844 });
     await page.locator('#mobileViewSelect').selectOption('accounts');
     await expect(page.locator('.provider-state-chips').first()).toBeVisible();
-    await expect(page.locator('.provider-evidence-line')).toHaveCount(0);
+    await expect(page.locator('#socialAccountList .provider-evidence-line')).toHaveCount(2);
+    await expect(page.locator('#socialAccountList')).toContainText(/Customer-owned OpusClip account/);
+    await expect(page.locator('#socialAccountList')).toContainText(/Customer-owned HeyGen account/);
     await expect(page.locator('#accountHealthSummary')).toBeVisible();
     await expect(page.locator('#socialAccountList .provider-diagnostics')).toHaveCount(0);
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
