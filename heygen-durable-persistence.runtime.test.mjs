@@ -116,13 +116,13 @@ function envelope(seed) {
 }
 
 const metadata = Object.freeze({
-  resource: "https://mcp.heygen.com/mcp/v1/",
-  issuer: "https://auth.heygen.com/",
-  authorizationEndpoint: "https://auth.heygen.com/oauth/authorize",
-  tokenEndpoint: "https://auth.heygen.com/oauth/token",
+  resource: "https://api.heygen.com",
+  issuer: "https://app.heygen.com",
+  authorizationEndpoint: "https://app.heygen.com/oauth/authorize",
+  tokenEndpoint: "https://api2.heygen.com/v1/oauth/token",
   registrationEndpoint: null,
-  revocationEndpoint: "https://auth.heygen.com/oauth/revoke",
-  scopesSupported: ["mcp:tools"],
+  revocationEndpoint: "https://api2.heygen.com/v1/oauth/revoke",
+  scopesSupported: ["openid"],
   tokenEndpointAuthMethods: ["client_secret_post"]
 });
 
@@ -373,7 +373,7 @@ async function runImage(image) {
       await expectFailure(state, `select public.social_cues_heygen_connection_commit(
         ${quoteLiteral(actorA)}::uuid, ${quoteLiteral(workspaceA)}::uuid, ${quoteLiteral(stateDigest)},
         ${quoteLiteral(connectedAccountId)}::uuid, 'provider-account-a', 'Fixture Creator',
-        array['mcp:tools']::text[], ${jsonLiteral(publicProfile)}, ${jsonLiteral(access)},
+        array['openid']::text[], ${jsonLiteral(publicProfile)}, ${jsonLiteral(access)},
         ${jsonLiteral(refresh)}, 'Bearer', pg_catalog.now() + interval '1 hour', pg_catalog.now()
       );`, "HEYGEN_TEST_FAULT_TOKEN_INSERT");
       assert.equal(await queryScalar(state, `select count(*) from public.connected_accounts where workspace_id = ${quoteLiteral(workspaceA)}::uuid and provider = 'heygen';`), "0");
@@ -389,7 +389,7 @@ async function runImage(image) {
         ${quoteLiteral(connectedAccountId)}::uuid,
         'provider-account-a',
         'Fixture Creator',
-        array['mcp:tools']::text[],
+        array['openid']::text[],
         ${jsonLiteral(publicProfile)},
         ${jsonLiteral(access)},
         ${jsonLiteral(refresh)},
@@ -404,7 +404,7 @@ async function runImage(image) {
       const replayed = await serviceJson(state, `select public.social_cues_heygen_connection_commit(
         ${quoteLiteral(actorA)}::uuid, ${quoteLiteral(workspaceA)}::uuid, ${quoteLiteral(stateDigest)},
         ${quoteLiteral(connectedAccountId)}::uuid, 'provider-account-a', 'Fixture Creator',
-        array['mcp:tools']::text[], ${jsonLiteral(publicProfile)}, ${jsonLiteral(access)},
+        array['openid']::text[], ${jsonLiteral(publicProfile)}, ${jsonLiteral(access)},
         ${jsonLiteral(refresh)}, 'Bearer', pg_catalog.now() + interval '1 hour', pg_catalog.now()
       );`);
       assert.equal(replayed.replayed, true);
@@ -436,7 +436,7 @@ async function runImage(image) {
       await expectFailure(state, `select public.social_cues_heygen_refresh_complete(
         ${quoteLiteral(actorA)}::uuid, ${quoteLiteral(workspaceA)}::uuid,
         ${quoteLiteral(operationId)}, ${quoteLiteral(fingerprint)}, 'provider-account-a',
-        'Fixture Creator', array['mcp:tools']::text[], ${jsonLiteral(publicProfile)},
+        'Fixture Creator', array['openid']::text[], ${jsonLiteral(publicProfile)},
         ${jsonLiteral(rotatedAccess)}, null, 'Bearer', pg_catalog.now() + interval '2 hours', pg_catalog.now()
       );`, "HEYGEN_TEST_FAULT_TOKEN_REFRESH");
       assert.equal(await queryScalar(state, `select encrypted_token = ${jsonLiteral(access)} from public.provider_tokens where connected_account_id = ${quoteLiteral(connectedAccountId)}::uuid;`), "t");
@@ -448,7 +448,7 @@ async function runImage(image) {
       const completed = await serviceJson(state, `select public.social_cues_heygen_refresh_complete(
         ${quoteLiteral(actorA)}::uuid, ${quoteLiteral(workspaceA)}::uuid,
         ${quoteLiteral(operationId)}, ${quoteLiteral(fingerprint)}, 'provider-account-a',
-        'Fixture Creator', array['mcp:tools']::text[], ${jsonLiteral(publicProfile)},
+        'Fixture Creator', array['openid']::text[], ${jsonLiteral(publicProfile)},
         ${jsonLiteral(rotatedAccess)}, null, 'Bearer', pg_catalog.now() + interval '2 hours', pg_catalog.now()
       );`);
       assert.equal(completed.replayed, false);
@@ -456,7 +456,7 @@ async function runImage(image) {
       const replay = await serviceJson(state, `select public.social_cues_heygen_refresh_complete(
         ${quoteLiteral(actorA)}::uuid, ${quoteLiteral(workspaceA)}::uuid,
         ${quoteLiteral(operationId)}, ${quoteLiteral(fingerprint)}, 'provider-account-a',
-        'Fixture Creator', array['mcp:tools']::text[], ${jsonLiteral(publicProfile)},
+        'Fixture Creator', array['openid']::text[], ${jsonLiteral(publicProfile)},
         ${jsonLiteral(rotatedAccess)}, null, 'Bearer', pg_catalog.now() + interval '2 hours', pg_catalog.now()
       );`);
       assert.equal(replay.replayed, true);

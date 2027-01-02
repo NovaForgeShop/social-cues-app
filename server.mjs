@@ -168,9 +168,9 @@ import {
   sanitizeHeyGenOAuthError
 } from "./heygen-oauth-client.mjs";
 import {
-  createHeyGenMcpClient,
-  sanitizeHeyGenMcpError
-} from "./heygen-mcp-client.mjs";
+  createHeyGenApiClient,
+  sanitizeHeyGenApiError
+} from "./heygen-api-client.mjs";
 import {
   createHeyGenMediaWorkflow,
   sanitizeHeyGenWorkflowError
@@ -1132,7 +1132,7 @@ const platforms = [
   { id: "discord", name: "Discord", fit: "Community server, launch announcements, support rooms, and member feedback loops", bestTime: "Always on", tags: ["community", "server", "launch-room", "member-feedback"] },
   { id: "comment_to_dm", name: "Comment to DM", fit: "Native Meta and Instagram keyword-to-DM Private Replies using existing OAuth connections", bestTime: "Always on", tags: ["DM automation", "comment replies", "Instagram", "Facebook"] },
   { id: "elevenlabs", name: "ElevenLabs", fit: "Voiceovers, transcription, audio cleanup, dubbing, and campaign-ready sound", bestTime: "Creative production", tags: ["voiceover", "speech", "audio", "dubbing"], accountOnly: true },
-  { id: "heygen", name: "HeyGen", fit: "OAuth-connected video generation, revisions, avatars, voices, translation, and brand resources", bestTime: "Creative production", tags: ["video agent", "avatars", "translation", "brand kits"], accountOnly: true },
+  { id: "heygen", name: "HeyGen", fit: "OAuth-connected video generation, revisions, avatars, voices, translation, AI Clipping, and brand resources", bestTime: "Creative production", tags: ["video agent", "avatars", "translation", "ai clipping"], accountOnly: true },
   { id: "opusclip", name: "OpusClip", fit: "OAuth-connected long-to-short clipping, ranked viral clips, transcripts, and captions", bestTime: "Creative production", tags: ["clipping", "viral clips", "transcripts", "captions"], accountOnly: true },
   { id: "reddit", name: "Reddit", fit: "Community-native apps, post/comment signal, mod tools, and paid Reddit Ads when approved", bestTime: "Community-led", tags: ["Devvit", "subreddit", "comments", "Reddit Ads"] }
 ];
@@ -1340,9 +1340,9 @@ const providerServiceStack = [
   {
     id: "heygen",
     name: "HeyGen",
-    purpose: "Customer-owned video generation and revision through the fixed HeyGen Remote MCP OAuth connection.",
+    purpose: "Customer-owned video generation, revision, and AI Clipping through HeyGen REST API OAuth 2.0 with PKCE.",
     env: ["HEYGEN_DOMAIN_WHITELISTED", "HEYGEN_OAUTH_CLIENT_ID"],
-    optionalEnv: ["HEYGEN_OAUTH_CLIENT_SECRET", "HEYGEN_MCP_URL", "HEYGEN_INTEGRATION_MODE"],
+    optionalEnv: ["HEYGEN_API_BASE", "HEYGEN_INTEGRATION_MODE"],
     credentialState: {
       configured: heygenConfiguration.safeReadiness.readyToDiscover,
       missingEnv: heygenConfiguration.safeReadiness.missingEnv
@@ -1465,7 +1465,7 @@ function providerSetupScopes(providerId = "") {
     discord: discordScopes,
     comment_to_dm: ["instagram_business_manage_comments", "instagram_business_manage_messages", "pages_messaging", "pages_manage_metadata"],
     elevenlabs: ["Text to Speech: Access", "Voices: Read", "Optional audio capabilities only when implemented"],
-    heygen: ["Runtime-discovered MCP scopes", "current-user identity before persistence", "advertised generation tools only"],
+    heygen: ["REST API OAuth 2.0 PKCE", "current-user identity before persistence", "v3 video, translation, and AI Clipping"],
     opusclip: ["Runtime-discovered MCP scopes", "Dynamic Client Registration or optional pre-registered client", "advertised clipping tools only"],
     reddit: ["Devvit reddit permission", "community install/playtest", "Ads OAuth and advertiser account"]
   };
@@ -1530,8 +1530,8 @@ function providerSetupFields() {
       id === "canva" ? { label: "Canva product split", value: "Your apps / Apps SDK is separate from Your integrations / Connect API. Social Cues OAuth needs Connect credentials." } : null,
       id === "elevenlabs" ? { label: "Connection method", value: "Platform-funded voiceovers use the Social Cues server ElevenLabs key. Advanced workspaces may optionally connect their own restricted API key." } : null,
       id === "elevenlabs" ? { label: "Minimum key access", value: "Optional own-key fallback: Text to Speech: Access; Voices: Read. Set a credit quota before connecting." } : null,
-      id === "heygen" ? { label: "Remote MCP resource", value: heygenConfiguration.safeReadiness.endpoint || "https://mcp.heygen.com/mcp/v1/" } : null,
-      id === "heygen" ? { label: "Domain approval", value: "Register socialcuesapp.com for HeyGen Remote MCP OAuth before enabling account connection." } : null,
+      id === "heygen" ? { label: "REST API", value: heygenConfiguration.safeReadiness.endpoint || "https://api.heygen.com" } : null,
+      id === "heygen" ? { label: "Partner approval", value: "HeyGen must approve Social Cues as a REST API OAuth 2.0 partner and issue HEYGEN_OAUTH_CLIENT_ID before enabling account connection." } : null,
       id === "heygen" ? { label: "OAuth callback URL", value: heygenRedirectUri() } : null,
       id === "heygen" ? { label: "Customer billing boundary", value: "Each customer uses their own HeyGen account, plan, and credits. Social Cues does not collect HeyGen API keys or resell credits." } : null,
       id === "opusclip" ? { label: "Remote MCP resource", value: opusclipConfiguration.safeReadiness.endpoint || "https://mcp.opus.pro/mcp" } : null,
@@ -5348,19 +5348,19 @@ function developerPortalAudit() {
       status: heygenConfiguration.safeReadiness.state,
       ready: heygenConfiguration.safeReadiness.readyToDiscover,
       callback: heygenConfiguration.safeReadiness.callbackUrl,
-      evidence: "Social Cues uses the fixed HeyGen Remote MCP resource, runtime OAuth discovery, PKCE S256, and authenticated current-user verification before storing a workspace connection.",
+      evidence: "Social Cues uses HeyGen REST API OAuth 2.0 with PKCE, the fixed v3 API, and authenticated current-user verification before storing a workspace connection.",
       blocker: heygenConfiguration.safeReadiness.readyToDiscover
-        ? "No application-configuration blocker detected; each customer still needs their own eligible HeyGen account, plan, credits, and advertised MCP capabilities."
+        ? "No application-configuration blocker detected; each customer still needs their own eligible HeyGen account, plan, and credits."
         : heygenConfiguration.safeReadiness.state === "domain_approval_pending"
-          ? "HeyGen Remote MCP OAuth remains disabled until socialcuesapp.com is approved."
+          ? "HeyGen REST API OAuth remains disabled until partner approval is recorded for socialcuesapp.com."
           : heygenConfiguration.safeReadiness.state === "oauth_registration_pending"
             ? "HeyGen OAuth client registration is not configured for socialcuesapp.com."
             : heygenConfiguration.safeReadiness.state === "token_encryption_missing"
               ? "Hosted OAuth token encryption is not configured."
-              : "HeyGen Remote MCP configuration is invalid and remains fail-closed.",
+              : "HeyGen REST API OAuth configuration is invalid and remains fail-closed.",
       nextAction: heygenConfiguration.safeReadiness.readyToDiscover
-        ? "Connect an entitled workspace account and verify current-user, credits, and the runtime-advertised MCP tools."
-        : "Complete HeyGen domain approval and OAuth client registration, then rerun readiness without submitting customer credentials."
+        ? "Connect an entitled workspace account and verify current-user identity, credits, and AI Clipping readiness."
+        : "Complete HeyGen partner approval and OAuth client registration, then rerun readiness without submitting customer credentials."
     },
     {
       id: "opusclip",
@@ -7889,7 +7889,7 @@ function blankClientIntegrations() {
     bluesky: "AT Protocol OAuth ready",
     mastodon: "Dynamic instance OAuth ready",
     canva: "MFA / developer integration pending",
-    heygen: "Domain approval and MCP OAuth registration pending",
+    heygen: "Partner approval and REST API OAuth registration pending",
     opusclip: "Remote MCP OAuth discovery pending",
     elevenlabs: "Platform voiceovers awaiting server key",
     mediaEditor: "Needed",
@@ -12745,7 +12745,7 @@ function heygenApplicationFor({ repository = null, persistStateLedger = async ()
   return createHeyGenApplication({
     configuration: heygenConfiguration,
     oauthClient: heygenOAuthClient,
-    mcpClientFactory: accessToken => createHeyGenMcpClient({
+    apiClientFactory: accessToken => createHeyGenApiClient({
       accessToken,
       fetchImpl: (...args) => fetch(...args)
     }),
@@ -12763,7 +12763,7 @@ function publicHeygenFailure(error) {
   if (error?.name === "HeyGenWorkflowError") return sanitizeHeyGenWorkflowError(error);
   if (error?.name === "HeyGenApplicationError") return sanitizeHeyGenApplicationError(error);
   if (error?.name === "HeyGenOAuthError") return sanitizeHeyGenOAuthError(error);
-  if (error?.name === "HeyGenMcpError") return sanitizeHeyGenMcpError(error);
+  if (error?.name === "HeyGenApiError" || error?.name === "HeyGenMcpError") return sanitizeHeyGenApiError(error);
   return { ok: false, code: "heygen_unavailable", error: "HeyGen is temporarily unavailable.", status: 503 };
 }
 
@@ -20402,7 +20402,7 @@ async function heygenPersistenceForContext(context, { required = true } = {}) {
   if (required && !providerReady) {
     throw new HeyGenDurableRepositoryError(
       heygenConfiguration.safeReadiness.state,
-      "HeyGen OAuth remains unavailable until domain approval and client registration are complete.",
+      "HeyGen OAuth remains unavailable until partner approval and client registration are complete.",
       503,
       "configuration"
     );
@@ -23379,7 +23379,7 @@ function patreonSecurityWarning() {
 
 function heygenSecurityWarning() {
   if (secureHeyGenOAuthReady()) return null;
-  return "HeyGen OAuth requires an HTTPS redirect URI. Set HEYGEN_PUBLIC_APP_URL or PUBLIC_APP_URL to the hosted Social Cues URL, then register that exact callback for HeyGen Remote MCP. Social Cues does not trust the request Host header.";
+  return "HeyGen OAuth requires an HTTPS redirect URI. Set HEYGEN_PUBLIC_APP_URL or PUBLIC_APP_URL to the hosted Social Cues URL, then register that exact callback for HeyGen REST API OAuth 2.0. Social Cues does not trust the request Host header.";
 }
 
 function opusclipSecurityWarning() {
@@ -27489,7 +27489,7 @@ async function route(req, res) {
       return json(res, 409, {
         ok: false,
         code: heygenConfiguration.safeReadiness.state,
-        error: "HeyGen OAuth remains unavailable until domain approval and client registration are complete.",
+        error: "HeyGen OAuth remains unavailable until partner approval and client registration are complete.",
         missingEnv: [...heygenConfiguration.safeReadiness.missingEnv],
         redirectUri: heygenRedirectUri()
       });
@@ -27581,7 +27581,7 @@ async function route(req, res) {
           context.model.connectedAccounts.push(completed.account);
         }
         context.model.integrations = context.model.integrations || {};
-        context.model.integrations.heygen = "HeyGen MCP OAuth connected and current-user identity verified";
+        context.model.integrations.heygen = "HeyGen REST API OAuth connected and current-user identity verified";
       }
       renewOAuthReturnSession(res, context.sharedModel, context.model, context.session.user, {
         provider: "heygen",
@@ -27614,7 +27614,7 @@ async function route(req, res) {
       } else {
         await saveModel(context.sharedModel);
       }
-      return html(res, 200, oauthReturnBody("HeyGen", "Your HeyGen account is connected through MCP OAuth.", {
+      return html(res, 200, oauthReturnBody("HeyGen", "Your HeyGen account is connected through REST API OAuth 2.0.", {
         provider: "heygen",
         status: "connected",
         title: "HeyGen connected"
@@ -27803,6 +27803,45 @@ async function route(req, res) {
       const versions = await (await heygenMediaWorkflowFor(context)).listVersions(context);
       const version = versions.find(item => item.id === heygenVersionMatch[1]);
       return version ? json(res, 200, { ok: true, version }) : json(res, 404, { ok: false, error: "That HeyGen version is not available in this workspace." });
+    } catch (error) {
+      return heygenJsonFailure(res, error);
+    }
+  }
+
+  if (url.pathname === "/api/heygen/clipping" && req.method === "GET") {
+    const context = await heygenRequestContext(req);
+    if (!context.ok) return json(res, context.status, { ok: false, error: context.error });
+    try {
+      const persistence = await heygenPersistenceForContext(context);
+      const account = persistence.repository
+        ? await persistence.repository.getAccount(context)
+        : heygenAccountForUser(context.model, context.session.user);
+      if (!account) return json(res, 409, { ok: false, error: "Connect HeyGen before listing AI Clipping jobs." });
+      const listed = await heygenApplicationFor({ repository: persistence.repository }).invokeAccountAction(account, {
+        action: "list_clipping",
+        args: { limit: 10 }
+      });
+      return json(res, 200, { ok: true, clipping: listed.outcome });
+    } catch (error) {
+      return heygenJsonFailure(res, error);
+    }
+  }
+
+  const heygenClippingDeleteMatch = url.pathname.match(/^\/api\/heygen\/clipping\/([A-Za-z0-9._:-]+)$/);
+  if (heygenClippingDeleteMatch && req.method === "DELETE") {
+    const context = await heygenRequestContext(req);
+    if (!context.ok) return json(res, context.status, { ok: false, error: context.error });
+    try {
+      const persistence = await heygenPersistenceForContext(context);
+      const account = persistence.repository
+        ? await persistence.repository.getAccount(context)
+        : heygenAccountForUser(context.model, context.session.user);
+      if (!account) return json(res, 409, { ok: false, error: "Connect HeyGen before deleting an AI Clipping job." });
+      const deleted = await heygenApplicationFor({ repository: persistence.repository }).invokeAccountAction(account, {
+        action: "delete_clipping",
+        args: { providerJobId: heygenClippingDeleteMatch[1] }
+      });
+      return json(res, 200, { ok: true, clipping: deleted.outcome });
     } catch (error) {
       return heygenJsonFailure(res, error);
     }
@@ -28250,7 +28289,7 @@ async function route(req, res) {
       if (!heygenConfiguration.safeReadiness.readyToDiscover) {
         return json(res, 409, {
           ok: false,
-          error: "HeyGen OAuth remains unavailable until domain approval and client registration are complete.",
+          error: "HeyGen OAuth remains unavailable until partner approval and client registration are complete.",
           missingEnv: [...heygenConfiguration.safeReadiness.missingEnv],
           redirectUri: heygenRedirectUri()
         });

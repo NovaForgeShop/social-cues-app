@@ -87,5 +87,5 @@ test("browser retries reuse operation IDs and never request customer API keys", 
   const accountCard = bounded(html, "function renderHeygenAccountCard", "function renderAccounts");
   assert.doesNotMatch(accountCard, /api.?key|type="password"|credential/i);
   assert.match(accountCard, /readiness\.connectRoute[\s\S]*?connected \? "Reconnect" : "Connect"/u);
-  assert.match(accountCard, /fixed Remote MCP OAuth connection only/u);
+  assert.match(accountCard, /REST API OAuth 2\.0 with PKCE only/u);
 });

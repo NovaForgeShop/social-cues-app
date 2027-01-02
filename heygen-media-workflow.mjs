@@ -12,14 +12,16 @@ const versionCreatingActions = new Set([
   "template_video",
   "replace_audio",
   "translate_video",
-  "remove_fillers"
+  "remove_fillers",
+  "ai_clipping"
 ]);
 const lineageRequiredActions = new Set([
   "revise_video",
   "create_variant",
   "replace_audio",
   "translate_video",
-  "remove_fillers"
+  "remove_fillers",
+  "ai_clipping"
 ]);
 
 export class HeyGenWorkflowError extends Error {
@@ -86,6 +88,9 @@ function publicJob(job = {}) {
     sessionId: job.sessionId || null,
     capability: clone(job.capability || null),
     message: job.message || "",
+    progress: Number.isFinite(Number(job.progress)) ? Number(job.progress) : null,
+    clips: Array.isArray(job.clips) ? clone(job.clips) : [],
+    viralityScore: Number.isFinite(Number(job.viralityScore)) ? Number(job.viralityScore) : null,
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,
     completedAt: job.completedAt || null,
@@ -103,6 +108,8 @@ function publicVersion(asset = {}) {
     status: asset.status,
     contentType: asset.contentType,
     previewUrl: asset.previewUrl || null,
+    viralityScore: Number.isFinite(Number(asset.viralityScore)) ? Number(asset.viralityScore) : null,
+    clips: Array.isArray(asset.clips) ? clone(asset.clips) : [],
     providerResourceId: asset.providerResourceId || null,
     sourceAssetId: asset.sourceAssetId || null,
     parentVersionId: asset.parentVersionId || null,
@@ -190,7 +197,8 @@ export function createHeyGenMediaWorkflow({
       ? (model.mediaAssets || []).find(asset => asset.id === sourceAssetId && owns(asset, actorId, workspaceId))
       : null;
     if (sourceAssetId && !source) throw workflowError("heygen_source_not_found", "That source asset is not available in this workspace.", 404);
-    if (lineageRequiredActions.has(action) && !parent && !source) {
+    const remoteSource = Boolean(args.sourceUrl || args.heygenAssetId || args.video);
+    if (lineageRequiredActions.has(action) && !parent && !source && !(action === "ai_clipping" && remoteSource) && !remoteSource) {
       throw workflowError("heygen_lineage_required", "Choose a source asset or prior HeyGen version for this transformation.", 422);
     }
     return { sourceAssetId, parentVersionId, parent, source };
@@ -210,9 +218,13 @@ export function createHeyGenMediaWorkflow({
     const args = input?.args && typeof input.args === "object" && !Array.isArray(input.args) ? clone(input.args) : {};
     delete args.operationId;
     const allowedArguments = HEYGEN_CAPABILITY_DEFINITIONS[action].allowedArguments.filter(key => key !== "operationId");
-    if (Object.keys(args).length > 11
+    const nestedOk = value => value === null
+      || ["string", "number", "boolean"].includes(typeof value)
+      || (Array.isArray(value) && value.length <= 20)
+      || (value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length <= 20);
+    if (Object.keys(args).length > 16
       || Object.keys(args).some(key => !allowedArguments.includes(key))
-      || Object.values(args).some(value => value !== null && !["string", "number", "boolean"].includes(typeof value))) {
+      || Object.values(args).some(value => !nestedOk(value))) {
       throw workflowError("heygen_arguments_invalid", "HeyGen media arguments include an unsupported value.", 400);
     }
     const fingerprint = requestFingerprint({ action, args });
@@ -361,6 +373,9 @@ export function createHeyGenMediaWorkflow({
       job.sessionId = identifier(outcome.sessionId || "") || job.sessionId || null;
       job.capability = invocation?.capability ? { id: invocation.capability.id, toolName: invocation.capability.toolName } : job.capability || null;
       job.message = clean(outcome.message || "", 500);
+      job.progress = Number.isFinite(Number(outcome.progress)) ? Number(outcome.progress) : job.progress || null;
+      job.clips = Array.isArray(outcome.clips) ? clone(outcome.clips) : job.clips || [];
+      job.viralityScore = Number.isFinite(Number(outcome.viralityScore)) ? Number(outcome.viralityScore) : job.viralityScore || null;
       job.updatedAt = now;
       let version = null;
       if (job.status === "processing" && !job.providerJobId && !job.sessionId) {
@@ -383,6 +398,8 @@ export function createHeyGenMediaWorkflow({
           status: "generated",
           contentType: "video/mp4",
           previewUrl: previewUrl || null,
+          viralityScore: job.viralityScore,
+          clips: job.clips,
           providerResourceId: resourceId || null,
           sourceAssetId: job.sourceAssetId || parent?.sourceAssetId || null,
           parentVersionId: parent?.id || null,
@@ -442,6 +459,7 @@ export function createHeyGenMediaWorkflow({
           args: {
             providerJobId: snapshot.job.providerJobId || "",
             sessionId: snapshot.job.sessionId || "",
+            sourceAction: snapshot.job.action || "",
             operationId: snapshot.job.operationId
           },
           operationId: snapshot.job.operationId,
@@ -450,7 +468,7 @@ export function createHeyGenMediaWorkflow({
         });
         return { ok: true, ...(await applyOutcome(context, snapshot.job.id, invocation)) };
       } catch (error) {
-        if (error?.code !== "mcp_capability_unavailable") await markFailure(context, snapshot.job.id, error).catch(() => null);
+        if (error?.code !== "mcp_capability_unavailable" && error?.code !== "api_capability_unavailable") await markFailure(context, snapshot.job.id, error).catch(() => null);
         throw error;
       }
     }
@@ -467,14 +485,14 @@ export function createHeyGenMediaWorkflow({
       const invocation = await invoke({
         account: snapshot.account,
         action: "job_status",
-        args: { providerJobId: job.providerJobId || "", sessionId: job.sessionId || "", operationId: job.operationId },
+        args: { providerJobId: job.providerJobId || "", sessionId: job.sessionId || "", sourceAction: job.action || "", operationId: job.operationId },
         operationId: job.operationId,
         actorId,
         workspaceId
       });
       return { ok: true, ...(await applyOutcome(context, job.id, invocation)) };
     } catch (error) {
-      if (error?.code !== "mcp_capability_unavailable") await markFailure(context, job.id, error).catch(() => null);
+      if (error?.code !== "mcp_capability_unavailable" && error?.code !== "api_capability_unavailable") await markFailure(context, job.id, error).catch(() => null);
       throw error;
     }
   }

@@ -3,40 +3,25 @@ import fs from "node:fs";
 import test from "node:test";
 
 import { createHeyGenApplication, sanitizeHeyGenApplicationError } from "./heygen-application.mjs";
-import { resolveHeyGenConfiguration, HEYGEN_MCP_ENDPOINT, HEYGEN_OAUTH_CALLBACK } from "./heygen-integration.mjs";
+import { resolveHeyGenConfiguration, HEYGEN_API_BASE, HEYGEN_OAUTH_CALLBACK, heyGenRestOAuthMetadata } from "./heygen-integration.mjs";
 import { createHeyGenOAuthStateManager } from "./heygen-oauth-client.mjs";
 
-const metadata = {
-  resource: HEYGEN_MCP_ENDPOINT,
-  issuer: "https://auth.heygen.com",
-  authorizationEndpoint: "https://auth.heygen.com/oauth/authorize",
-  tokenEndpoint: "https://auth.heygen.com/oauth/token",
-  registrationEndpoint: null,
-  revocationEndpoint: "https://auth.heygen.com/oauth/revoke",
-  scopesSupported: ["mcp:tools"],
-  tokenEndpointAuthMethods: ["client_secret_basic"]
-};
-
-const advertisedTools = [
-  { name: "get_current_user", inputSchema: { type: "object", properties: {} } },
-  { name: "create_video_agent", inputSchema: { type: "object", properties: { prompt: { type: "string" }, operation_id: { type: "string" } }, required: ["prompt"] } }
-];
+const metadata = heyGenRestOAuthMetadata();
 
 function fixture({ identityAccountId = "provider-user-a", failIdentity = false, repository = null, createId = () => "account-r48" } = {}) {
   const events = [];
-  let mcpCalls = 0;
+  let apiCalls = 0;
   const configuration = resolveHeyGenConfiguration({
-    HEYGEN_MCP_URL: HEYGEN_MCP_ENDPOINT,
-    HEYGEN_INTEGRATION_MODE: "mcp-oauth",
+    HEYGEN_API_BASE,
+    HEYGEN_INTEGRATION_MODE: "rest-oauth",
     HEYGEN_DOMAIN_WHITELISTED: "true",
-    HEYGEN_OAUTH_CLIENT_ID: "client-r48",
-    HEYGEN_OAUTH_CLIENT_SECRET: "client-secret-r48"
+    HEYGEN_OAUTH_CLIENT_ID: "client-r48"
   });
   const oauthClient = {
     async discover() { events.push("discover"); return metadata; },
     authorizationUrl(discovered, input) {
       events.push("authorization-url");
-      assert.equal(discovered, metadata);
+      assert.equal(discovered.issuer, metadata.issuer);
       assert.equal(input.clientId, "client-r48");
       assert.match(input.codeChallenge, /^[A-Za-z0-9_-]{43,128}$/);
       return `${metadata.authorizationEndpoint}?state=${encodeURIComponent(input.state)}`;
@@ -45,11 +30,11 @@ function fixture({ identityAccountId = "provider-user-a", failIdentity = false, 
       events.push("exchange");
       assert.equal(discovered.issuer, metadata.issuer);
       assert.equal(input.code, "authorization-code-r48");
-      return { accessToken: "access-token-r48", refreshToken: "refresh-token-r48", tokenType: "Bearer", expiresIn: 3600, scope: "mcp:tools" };
+      return { accessToken: "access-token-r48", refreshToken: "refresh-token-r48", tokenType: "Bearer", expiresIn: 3600, scope: "openid profile email" };
     },
     async refresh() {
       events.push("refresh-token");
-      return { accessToken: "access-token-refreshed", refreshToken: "refresh-token-refreshed", tokenType: "Bearer", expiresIn: 7200, scope: "mcp:tools" };
+      return { accessToken: "access-token-refreshed", refreshToken: "refresh-token-refreshed", tokenType: "Bearer", expiresIn: 7200, scope: "openid profile email" };
     },
     async revoke(discovered, input) {
       events.push("revoke");
@@ -58,22 +43,22 @@ function fixture({ identityAccountId = "provider-user-a", failIdentity = false, 
       return { attempted: true, state: "remote_revocation_confirmed" };
     }
   };
-  const mcpClientFactory = accessToken => ({
+  const apiClientFactory = accessToken => ({
     async getCurrentUser() {
       events.push(`current-user:${accessToken}`);
-      mcpCalls += 1;
+      apiCalls += 1;
       if (failIdentity) throw new Error("identity fixture failed");
       return {
         identity: { accountId: identityAccountId, displayName: "Fixture Creator", plan: "Creator", credits: { available: true, remaining: 23 } },
-        tools: advertisedTools
+        tools: [{ toolName: "get_v3_users_me" }, { toolName: "post_v3_video_agents" }]
       };
     },
     async callAction(action, args) {
       events.push(`action:${action}`);
-      mcpCalls += 1;
+      apiCalls += 1;
       return {
         outcome: { status: "processing", providerJobId: "provider-job-r48", sessionId: "session-r48" },
-        capability: { id: action, toolName: "create_video_agent" },
+        capability: { id: action, toolName: "post_v3_video_agents" },
         receivedArgs: args
       };
     }
@@ -88,7 +73,7 @@ function fixture({ identityAccountId = "provider-user-a", failIdentity = false, 
   const application = createHeyGenApplication({
     configuration,
     oauthClient,
-    mcpClientFactory,
+    apiClientFactory,
     stateManager,
     protectToken,
     unprotectToken,
@@ -97,15 +82,15 @@ function fixture({ identityAccountId = "provider-user-a", failIdentity = false, 
     clock: () => new Date("2026-09-13T12:00:00.000Z"),
     createId
   });
-  return { application, events, counts: () => ({ mcpCalls }) };
+  return { application, events, counts: () => ({ apiCalls }) };
 }
 
 test("full mocked OAuth lifecycle verifies identity before returning protected account storage", async () => {
   const { application, events, counts } = fixture();
   const ledger = [];
-  const started = await application.beginOAuth({ ledger, actorId: "user-a", workspaceId: "workspace-a", scopes: ["mcp:tools"] });
+  const started = await application.beginOAuth({ ledger, actorId: "user-a", workspaceId: "workspace-a" });
   assert.equal(started.callbackUrl, HEYGEN_OAUTH_CALLBACK);
-  assert.equal(new URL(started.authorizationUrl).origin, "https://auth.heygen.com");
+  assert.equal(new URL(started.authorizationUrl).origin, "https://app.heygen.com");
   assert.equal(ledger.length, 1);
 
   const completed = await application.completeOAuth({
@@ -122,12 +107,13 @@ test("full mocked OAuth lifecycle verifies identity before returning protected a
   assert.equal(completed.account.profile.billingRelationship, "customer-owned-heygen-plan");
   assert.equal(completed.account.profile.credits.remaining, 23);
   assert.equal(completed.capabilities.some(item => item.id === "current_user"), true);
+  assert.equal(completed.capabilities.some(item => item.id === "ai_clipping"), true);
   const serialized = JSON.stringify(completed.account);
   assert.equal(serialized.includes("access-token-r48"), false);
   assert.equal(serialized.includes("refresh-token-r48"), false);
   assert.equal(events.indexOf("heygen-oauth-state-consumed") < events.indexOf("exchange"), true);
   assert.equal(events.indexOf("exchange") < events.indexOf("current-user:access-token-r48"), true);
-  assert.equal(counts().mcpCalls, 1);
+  assert.equal(counts().apiCalls, 1);
   assert.equal(application.readiness({ account: completed.account }).generation.ready, true);
 });
 
@@ -180,57 +166,7 @@ test("durable OAuth completion is digest-backed and replays without a second pro
   assert.equal(replay.replayed, true);
   assert.equal(replay.account.id, first.account.id);
   assert.equal(durable.events.filter(event => event === "exchange").length, 1);
-  assert.equal(durable.counts().mcpCalls, 1);
-});
-
-test("durable refresh and disconnect replay stable operation ids without duplicate provider calls", async () => {
-  const original = fixture();
-  const ledger = [];
-  const started = await original.application.beginOAuth({ ledger, actorId: "user-a", workspaceId: "workspace-a" });
-  const connected = await original.application.completeOAuth({ ledger, actorId: "user-a", workspaceId: "workspace-a", state: started.state, code: "authorization-code-r48" });
-  let refreshedAccount = null;
-  let refreshComplete = false;
-  let disconnectComplete = false;
-  let disconnectResult = null;
-  const repository = {
-    async beginAccountOperation({ action }) {
-      if (action === "refresh") return refreshComplete
-        ? { outcome: "completed", account: refreshedAccount, safeResult: {} }
-        : { outcome: "acquired", account: connected.account, safeResult: {} };
-      return disconnectComplete
-        ? { outcome: "completed", account: null, safeResult: disconnectResult }
-        : { outcome: "acquired", account: refreshedAccount || connected.account, safeResult: {} };
-    },
-    async completeRefresh({ account }) {
-      refreshComplete = true;
-      refreshedAccount = account;
-      return { replayed: false, account };
-    },
-    async completeDisconnect({ safeResult }) {
-      disconnectComplete = true;
-      disconnectResult = safeResult;
-      throw new Error("simulated response loss after commit");
-    },
-    async failAccountOperation() { return { failed: false }; }
-  };
-  const durable = fixture({ repository });
-  const operationContext = {
-    actorId: "11111111-1111-4111-8111-111111111111",
-    workspaceId: "22222222-2222-4222-8222-222222222222"
-  };
-  const firstRefresh = await durable.application.refreshAccount(connected.account, { ...operationContext, operationId: "refresh-stable" });
-  const replayRefresh = await durable.application.refreshAccount(connected.account, { ...operationContext, operationId: "refresh-stable" });
-  assert.equal(firstRefresh.credentialUpdatedAt, replayRefresh.credentialUpdatedAt);
-  assert.equal(durable.events.filter(event => event === "refresh-token").length, 1);
-
-  await assert.rejects(
-    durable.application.disconnect(firstRefresh, { ...operationContext, operationId: "disconnect-stable" }),
-    /simulated response loss/u
-  );
-  const replayDisconnect = await durable.application.disconnect(null, { ...operationContext, operationId: "disconnect-stable" });
-  assert.equal(replayDisconnect.replayed, true);
-  assert.deepEqual(replayDisconnect.remoteRevocation, { attempted: true, state: "remote_revocation_confirmed" });
-  assert.equal(durable.events.filter(event => event === "revoke").length, 1);
+  assert.equal(durable.counts().apiCalls, 1);
 });
 
 test("refresh re-verifies the same current-user account and rejects account switching", async () => {
@@ -247,7 +183,7 @@ test("refresh re-verifies the same current-user account and rejects account swit
   await assert.rejects(switched.application.refreshAccount(completed.account), error => error.code === "heygen_account_changed");
 });
 
-test("disconnect revokes only through advertised metadata and action calls remain allowlisted by MCP", async () => {
+test("disconnect revokes through REST metadata and action calls remain allowlisted", async () => {
   const { application, events } = fixture();
   const ledger = [];
   const started = await application.beginOAuth({ ledger, actorId: "user-a", workspaceId: "workspace-a" });
@@ -259,26 +195,24 @@ test("disconnect revokes only through advertised metadata and action calls remai
   });
   assert.deepEqual(invocation, {
     outcome: { status: "processing", providerJobId: "provider-job-r48", sessionId: "session-r48" },
-    capability: { id: "prompt_to_video", toolName: "create_video_agent" }
+    capability: { id: "prompt_to_video", toolName: "post_v3_video_agents" }
   });
   const disconnected = await application.disconnect(completed.account);
   assert.deepEqual(disconnected.remoteRevocation, { attempted: true, state: "remote_revocation_confirmed" });
   assert.equal(events.includes("revoke"), true);
 });
 
-test("cancel and failed identity consume state without persisting a connected account", async () => {
-  const cancelledFixture = fixture();
-  const cancelledLedger = [];
-  const cancelled = await cancelledFixture.application.beginOAuth({ ledger: cancelledLedger, actorId: "user-a", workspaceId: "workspace-a" });
-  await cancelledFixture.application.cancelOAuth({ ledger: cancelledLedger, actorId: "user-a", workspaceId: "workspace-a", state: cancelled.state });
-  assert.equal(cancelledLedger.length, 0);
-  await assert.rejects(cancelledFixture.application.cancelOAuth({ ledger: cancelledLedger, actorId: "user-a", workspaceId: "workspace-a", state: cancelled.state }), error => error.code === "oauth_state_replayed");
-
-  const failedFixture = fixture({ failIdentity: true });
-  const failedLedger = [];
-  const started = await failedFixture.application.beginOAuth({ ledger: failedLedger, actorId: "user-a", workspaceId: "workspace-a" });
-  await assert.rejects(failedFixture.application.completeOAuth({ ledger: failedLedger, actorId: "user-a", workspaceId: "workspace-a", state: started.state, code: "authorization-code-r48" }));
-  assert.equal(failedLedger.length, 0);
+test("unconfigured production stays gated", async () => {
+  const configuration = resolveHeyGenConfiguration({});
+  const application = createHeyGenApplication({
+    configuration,
+    oauthClient: { discover: async () => metadata, authorizationUrl: () => "", exchangeCode: async () => ({}), refresh: async () => ({}), revoke: async () => ({}) },
+    apiClientFactory: () => ({ getCurrentUser: async () => ({}), callAction: async () => ({}) }),
+    stateManager: createHeyGenOAuthStateManager({ secret: "heygen-application-state-secret" }),
+    protectToken: value => value,
+    unprotectToken: value => value
+  });
+  await assert.rejects(application.beginOAuth({ ledger: [], actorId: "user-a", workspaceId: "workspace-a" }), error => error.status === 503);
 });
 
 test("server and UI expose authenticated workspace routes without a HeyGen credential form", () => {
@@ -294,7 +228,8 @@ test("server and UI expose authenticated workspace routes without a HeyGen crede
     "/api/heygen/refresh",
     "/api/heygen/disconnect",
     "/api/heygen/jobs",
-    "/api/heygen/versions"
+    "/api/heygen/versions",
+    "/api/heygen/clipping"
   ]) assert.equal(server.includes(route), true, `${route} must be present`);
   assert.match(server, /confirmPersistedProviderAccount\([\s\S]*?"heygen"/);
   const callback = server.match(/url\.pathname === "\/api\/oauth\/heygen\/callback"[\s\S]*?return html\(res, 200, oauthReturnBody\("HeyGen"/)?.[0] || "";

@@ -1,4 +1,4 @@
-// HeyGen OAuth security checks. Runs the real Social Cues server with a fake HeyGen MCP OAuth API.
+// HeyGen OAuth security checks. Runs the real Social Cues server with a fake HeyGen REST API OAuth provider.
 // Does not call HeyGen or any other outside service.
 // Run from the repository root: node --test heygen-oauth.contract.test.mjs
 import assert from "node:assert/strict";
@@ -242,7 +242,7 @@ globalThis.fetch = async (input, init = {}) => {
     const setupText = await setup.text();
     assert.equal(setup.status, 409, setupText);
     assert.equal(setup.headers.get("location"), null);
-    assert.match(setupText, /domain approval and client registration/);
+    assert.match(setupText, /partner approval and client registration/);
     assert.equal(setupText.includes("attacker.example"), false);
     assert.equal(setupText.includes("heygen.com"), false);
     const connect = await fetch(`${base}/api/oauth/connect-url?provider=heygen`, { headers });
@@ -288,7 +288,7 @@ function jsonResponse(body, status = 200) {
 }
 
 function tokenBody(accessToken, refreshToken, expiresIn) {
-  const body = { access_token: accessToken, expires_in: expiresIn, token_type: "Bearer", scope: "mcp:tools" };
+  const body = { access_token: accessToken, expires_in: expiresIn, token_type: "Bearer", scope: "openid profile email" };
   if (refreshToken) body.refresh_token = refreshToken;
   return body;
 }
@@ -312,29 +312,11 @@ globalThis.fetch = async (input, init = {}) => {
     secretInUrl: target.href.includes(clientSecret),
     authorization: authorization.startsWith("Basic ") ? "Basic" : ""
   });
-  if (target.pathname.includes("oauth-protected-resource")) {
-    return jsonResponse({
-      resource: "https://mcp.heygen.com/mcp/v1/",
-      authorization_servers: ["https://auth.heygen.com"]
-    });
-  }
-  if (target.pathname.includes("oauth-authorization-server")) {
-    return jsonResponse({
-      issuer: "https://auth.heygen.com",
-      authorization_endpoint: "https://auth.heygen.com/oauth/authorize",
-      token_endpoint: "https://auth.heygen.com/oauth/token",
-      registration_endpoint: "https://auth.heygen.com/oauth/register",
-      revocation_endpoint: "https://auth.heygen.com/oauth/revoke",
-      code_challenge_methods_supported: ["S256"],
-      scopes_supported: ["mcp:tools"],
-      token_endpoint_auth_methods_supported: ["client_secret_basic"]
-    });
-  }
-  if (target.pathname === "/oauth/token") {
+  if (target.pathname === "/v1/oauth/token" || target.pathname === "/v1/oauth/refresh_token") {
     const mode = (await readFile(modePath, "utf8").catch(() => "rotate")).trim();
     const grant = params?.get("grant_type") || "";
     const code = params?.get("code") || "";
-    if (grant === "refresh_token") {
+    if (grant === "refresh_token" || target.pathname === "/v1/oauth/refresh_token") {
       if (mode === "fail") return jsonResponse({ error: "invalid_grant", error_description: "HeyGen refresh rejected by synthetic provider" }, 400);
       if (mode === "malformed") return jsonResponse("not-json");
       if (mode === "html") return new Response("<html><script>alert(1)</script></html>", { status: 200, headers: { "content-type": "text/html" } });
@@ -355,24 +337,10 @@ globalThis.fetch = async (input, init = {}) => {
     if (code === "heygen-soon") return jsonResponse(tokenBody(${JSON.stringify(SOON_TOKEN)}, ${JSON.stringify(SOON_REFRESH)}, ${SOON_SECONDS}));
     return jsonResponse(tokenBody(${JSON.stringify(ACCESS_TOKEN)}, ${JSON.stringify(REFRESH_TOKEN)}, ${HOUR_SECONDS}));
   }
-  if (target.pathname.startsWith("/mcp/")) {
-    const message = bodyText ? JSON.parse(bodyText) : {};
-    if (message.method === "notifications/initialized") return new Response(null, { status: 202 });
-    if (message.method === "initialize") {
-      return jsonResponse({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2025-06-18", capabilities: {} } });
-    }
-    if (message.method === "tools/list") {
-      return jsonResponse({ jsonrpc: "2.0", id: message.id, result: { tools: [{ name: "get_current_user" }, { name: "create_video_agent" }] } });
-    }
-    if (message.method === "tools/call") {
-      return jsonResponse({
-        jsonrpc: "2.0",
-        id: message.id,
-        result: { structuredContent: { id: accountId, display_name: "Social Cues", plan: "Creator", credits: { available: true, remaining: 12 } } }
-      });
-    }
-    return jsonResponse({ jsonrpc: "2.0", id: message.id, error: { message: "unexpected" } }, 400);
+  if (target.pathname === "/v3/users/me") {
+    return jsonResponse({ data: { username: accountId, email: "owner@example.com", first_name: "Social", last_name: "Cues", billing_type: "subscription", wallet: { remaining_balance: 12 } } });
   }
+  if (target.pathname === "/v1/oauth/revoke") return new Response(null, { status: 204 });
   throw new Error("Unexpected HeyGen URL " + target.href);
 };
 `);
@@ -456,12 +424,12 @@ globalThis.fetch = async (input, init = {}) => {
       const bodyText = await start.text();
       assert.equal(start.status, isConnect ? 200 : 302, bodyText);
       const location = new URL(isConnect ? JSON.parse(bodyText).url : start.headers.get("location"));
-      assert.equal(location.origin, "https://auth.heygen.com");
+      assert.equal(location.origin, "https://app.heygen.com");
       assert.equal(location.pathname, "/oauth/authorize");
       assert.equal(location.searchParams.get("redirect_uri"), CANONICAL_CALLBACK);
       assert.equal(location.searchParams.get("client_id"), CLIENT_ID);
       assert.equal(location.searchParams.get("code_challenge_method"), "S256");
-      assert.equal(location.searchParams.get("resource"), "https://mcp.heygen.com/mcp/v1/");
+      assert.equal(location.searchParams.get("resource"), null);
       assert.equal(location.href.includes(CLIENT_SECRET), false);
       assert.equal(location.href.includes("attacker.example"), false);
       assert.equal(location.href.includes("127.0.0.1"), false);
@@ -484,8 +452,8 @@ globalThis.fetch = async (input, init = {}) => {
       assert.equal(output.text.includes(record.codeVerifier), false);
       const discovery = (await readCalls()).slice(callsBefore);
       assert.equal(discovery.some(call => String(call.path).includes("/oauth/register")), false);
-      assert.ok(discovery.some(call => String(call.path).includes("oauth-protected-resource")));
-      assert.ok(discovery.some(call => String(call.path).includes("oauth-authorization-server")));
+      assert.equal(discovery.some(call => String(call.path).includes("oauth-protected-resource")), false);
+      assert.equal(discovery.some(call => String(call.path).includes("oauth-authorization-server")), false);
       return { state, verifier: record.codeVerifier };
     }
 
@@ -529,21 +497,21 @@ globalThis.fetch = async (input, init = {}) => {
     assert.equal(okText.includes(CLIENT_SECRET), false);
     assert.equal(okText.includes("<script>alert"), false);
     const okCalls = (await readCalls()).slice(callsBeforeOk);
-    const tokenCall = okCalls.find(call => call.path === "/oauth/token" && call.grantType === "authorization_code");
+    const tokenCall = okCalls.find(call => call.path === "/v1/oauth/token" && call.grantType === "authorization_code");
     assert.ok(tokenCall);
     assert.equal(tokenCall.redirectUri, CANONICAL_CALLBACK);
     assert.equal(tokenCall.code, "heygen-ok");
     assert.equal(tokenCall.codeVerifier, directStart.verifier);
     assert.equal(tokenCall.secretInBody, false);
     assert.equal(tokenCall.secretInUrl, false);
-    assert.equal(tokenCall.authorization, "Basic");
+    assert.equal(tokenCall.authorization, "");
     assert.equal(okCalls.some(call => String(call.path).includes("/oauth/register")), false);
     const stored = await storedAccount();
     assert.equal(stored.providerAccountId, ACCOUNT_ID);
     assert.equal(stored.status, "connected");
     assert.equal(decryptCredential(stored.credential), ACCESS_TOKEN);
     assert.equal(decryptCredential(stored.refreshCredential), REFRESH_TOKEN);
-    assert.equal(stored.profile?.oauthMetadata?.registrationEndpoint, "https://auth.heygen.com/oauth/register");
+    assert.equal(stored.profile?.oauthMetadata?.authorizationEndpoint, "https://app.heygen.com/oauth/authorize");
     assert.ok(secondsUntil(stored.tokenExpiresAt) > HOUR_SECONDS - 120 && secondsUntil(stored.tokenExpiresAt) < HOUR_SECONDS + 30, stored.tokenExpiresAt);
     assert.equal(JSON.stringify(await readDocument()).includes(ACCESS_TOKEN), false);
     assert.equal(JSON.stringify(await readDocument()).includes(CLIENT_SECRET), false);
@@ -676,7 +644,7 @@ globalThis.fetch = async (input, init = {}) => {
     assert.equal(JSON.stringify(rotatedBody).includes(CLIENT_SECRET), false);
     const rotateCalls = (await readCalls()).filter(call => call.grantType === "refresh_token");
     assert.equal(rotateCalls.length, 1);
-    assert.equal(rotateCalls[0].authorization, "Basic");
+    assert.equal(rotateCalls[0].authorization, "");
     assert.equal(rotateCalls[0].secretInBody, false);
     assert.equal(rotateCalls[0].secretInUrl, false);
     const rotatedAccount = await storedAccount();
