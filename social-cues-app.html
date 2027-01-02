@@ -1737,6 +1737,7 @@
           <div style="height:14px"></div>
           <div class="notice" id="quickPostUploadStatus">Write a caption to begin. Add an image or video when the destination needs media.</div>
           <div id="quickPostTikTokPrivacy" hidden>
+            <div class="notice" id="quickPostTikTokCreator">TikTok creator details load after you connect TikTok.</div>
             <label>
               <span class="small-label">TikTok privacy level</span>
               <select id="quickPostTikTokPrivacySelect" required>
@@ -1747,6 +1748,16 @@
                 <option value="SELF_ONLY">Only me</option>
               </select>
             </label>
+            <div class="stack" id="quickPostTikTokCommercial">
+              <label class="check-row"><input id="quickPostTikTokYourBrand" type="checkbox"> <span>Your Brand — this post promotes yourself or your own business</span></label>
+              <label class="check-row"><input id="quickPostTikTokBrandedContent" type="checkbox"> <span>Branded Content — this post promotes another brand or a paid partnership</span></label>
+            </div>
+            <div class="stack" id="quickPostTikTokInteractions">
+              <label class="check-row"><input id="quickPostTikTokAllowComment" type="checkbox"> <span>Allow Comment</span></label>
+              <label class="check-row"><input id="quickPostTikTokAllowDuet" type="checkbox"> <span>Allow Duet</span></label>
+              <label class="check-row"><input id="quickPostTikTokAllowStitch" type="checkbox"> <span>Allow Stitch</span></label>
+            </div>
+            <p class="notice" id="quickPostTikTokDeclaration">By posting, you agree to TikTok's Music Usage Confirmation.</p>
           </div>
           <progress class="upload-progress" id="quickPostUploadProgress" max="100" value="0" hidden></progress>
           <div class="actions" id="quickPostUploadActions" hidden>
@@ -3084,6 +3095,21 @@
               <button class="secondary" id="saveSecurity">Save security</button>
               <button class="danger" id="logoutButton">Log out</button>
             </div>
+          </div>
+          <div class="panel">
+            <h2>AI and account deletion</h2>
+            <p>YouTube comments and metrics are sent to OpenAI only if you opt in. Local Signal Score and deterministic cues still work when this is off. X content is not sent to OpenAI and is not used to train models.</p>
+            <label class="check-row"><input id="youtubeAiConsentToggle" type="checkbox"> <span>Allow Social Cues to send YouTube comments and metrics to OpenAI for audience briefs</span></label>
+            <div class="actions"><button class="secondary" id="saveYoutubeAiConsent" type="button">Save AI consent</button></div>
+            <p id="youtubeAiConsentStatus" role="status"></p>
+            <div style="height:12px"></div>
+            <p>Delete this Social Cues account, connected-account tokens, cached audience records, and workspace data. This cannot be undone.</p>
+            <label>
+              <span class="small-label">Type DELETE to confirm</span>
+              <input id="deleteAccountConfirm" autocomplete="off" placeholder="DELETE">
+            </label>
+            <div class="actions"><button class="danger" id="deleteAccountButton" type="button">Delete my account</button></div>
+            <p id="deleteAccountStatus" role="status"></p>
           </div>
           <div class="panel">
             <h2>Authenticator</h2>
@@ -8798,6 +8824,7 @@
             status: "draft",
             title: titleInput || (row.platformId === "youtube" && file?.name ? file.name.replace(/\.[^.]+$/, "") : ""),
             privacyLevel: row.platformId === "tiktok" ? clean($("#quickPostTikTokPrivacySelect")?.value || "") : "",
+            ...(row.platformId === "tiktok" ? readTikTokQuickPostChoices() : {}),
             copy: quickPostDescription(row.platformId, caption, input),
             contentFormat: quickPostFormatName(row.platformId, kind, format),
             destinationUrl: safeQuickPostUrl(input.destinationUrl),
@@ -10094,6 +10121,8 @@
       if (summary) {
         summary.innerHTML = `<strong>${escapeHtml(model.onboarding?.businessName || model.workspace?.name || "Private workspace")}</strong> - ${escapeHtml(selected.length ? `${selected.length} selected services` : "no services selected yet")} - ${escapeHtml(goals.length ? goals.join(", ") : "outcomes not set")}.`;
       }
+      const consent = $("#youtubeAiConsentToggle");
+      if (consent) consent.checked = model.settings?.youtubeAiConsent === true;
     }
 
     function renderHelpCenter() {
@@ -10143,6 +10172,46 @@
         return;
       }
       answer.textContent = "No exact setup article matched. Open Accounts to see the current provider blocker, or edit workspace setup to add the service to your guided list.";
+    }
+
+    async function saveYoutubeAiConsent() {
+      const enabled = Boolean($("#youtubeAiConsentToggle")?.checked);
+      const status = $("#youtubeAiConsentStatus");
+      try {
+        const response = await authedFetch("/api/workspace/ai-consent", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ youtubeAiConsent: enabled })
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.error || "AI consent could not be saved.");
+        model.settings = { ...(model.settings || {}), youtubeAiConsent: payload.youtubeAiConsent === true };
+        if (status) status.textContent = payload.youtubeAiConsent ? "YouTube AI consent is on." : "YouTube AI consent is off. Local cues still work.";
+      } catch (error) {
+        if (status) status.textContent = error.message;
+      }
+    }
+
+    async function deleteMyAccount() {
+      const confirmValue = clean($("#deleteAccountConfirm")?.value || "");
+      const status = $("#deleteAccountStatus");
+      if (confirmValue !== "DELETE") {
+        if (status) status.textContent = "Type DELETE to confirm account deletion.";
+        return;
+      }
+      if (!confirm("Delete this Social Cues account and stored workspace data? This cannot be undone.")) return;
+      try {
+        const response = await authedFetch("/api/account/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ confirm: "DELETE" })
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.error || "Account deletion failed.");
+        location.replace("/portal");
+      } catch (error) {
+        if (status) status.textContent = error.message;
+      }
     }
 
     function saveWorkspaceFeatures() {
@@ -10495,6 +10564,16 @@
       if (item.variant.platform === "tiktok") {
         const selectedPrivacy = clean(document.querySelector(`[data-tiktok-privacy="${CSS.escape(variantId)}"]`)?.value || item.variant.privacyLevel || $("#quickPostTikTokPrivacySelect")?.value || "");
         if (selectedPrivacy) item.variant.privacyLevel = selectedPrivacy;
+        item.variant.brandOrganicToggle = Boolean(document.querySelector(`[data-tiktok-your-brand="${CSS.escape(variantId)}"]`)?.checked);
+        item.variant.brandContentToggle = Boolean(document.querySelector(`[data-tiktok-branded-content="${CSS.escape(variantId)}"]`)?.checked);
+        item.variant.allowComment = Boolean(document.querySelector(`[data-tiktok-allow-comment="${CSS.escape(variantId)}"]`)?.checked);
+        item.variant.allowDuet = Boolean(document.querySelector(`[data-tiktok-allow-duet="${CSS.escape(variantId)}"]`)?.checked);
+        item.variant.allowStitch = Boolean(document.querySelector(`[data-tiktok-allow-stitch="${CSS.escape(variantId)}"]`)?.checked);
+        item.variant.musicUsageConfirmed = true;
+        if (item.variant.brandContentToggle && item.variant.privacyLevel === "SELF_ONLY") {
+          showAppResult("Branded Content visibility", "TikTok does not allow Branded Content with Only me visibility.", "error");
+          return;
+        }
       }
       if (status === "queued" && !confirm(`Final check: queue the approved ${platformName(item.variant.platform)} post for delivery?`)) return;
       item.variant.status = status;
@@ -10664,7 +10743,7 @@
           <span class="pill ${escapeHtml(statusClass(variant.status))}">${escapeHtml(displayStatus)}</span>
         </div>
         <textarea data-quick-copy="${escapeHtml(variant.id)}">${escapeHtml(variant.copy || "")}</textarea>
-        ${variant.platform === "tiktok" ? `<label class="field-label">TikTok privacy level<select data-tiktok-privacy="${escapeHtml(variant.id)}" required>${tiktokPrivacyOptionHtml(variant.privacyLevel)}</select></label>` : ""}
+        ${variant.platform === "tiktok" ? `${tiktokPublishControlsHtml(variant)}` : ""}
         ${mediaPreview}
         ${variant.destinationUrl ? `<div class="notice"><strong>Primary link</strong><br><a href="${escapeHtml(variant.destinationUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(variant.destinationUrl)}</a></div>` : ""}
         ${redditHandoff ? `<div class="notice"><strong>Reddit-hosted workflow.</strong> Live comments, replies, and moderation stay inside the installed Reddit app.</div>` : ""}
@@ -11304,15 +11383,75 @@
       return options.join("");
     }
 
+    let tiktokCreatorInfo = {};
+
+    function tiktokPublishControlsHtml(variant = {}) {
+      const branded = Boolean(variant.brandContentToggle);
+      return `<div class="stack" data-tiktok-controls="${escapeHtml(variant.id)}">
+        <div class="notice">${escapeHtml(tiktokCreatorInfo.creator_nickname || tiktokCreatorInfo.creator_username || "TikTok creator")}${tiktokCreatorInfo.max_video_post_duration_sec ? ` · max ${escapeHtml(String(tiktokCreatorInfo.max_video_post_duration_sec))}s` : ""}</div>
+        <label class="field-label">TikTok privacy level<select data-tiktok-privacy="${escapeHtml(variant.id)}" required>${tiktokPrivacyOptionHtml(branded && variant.privacyLevel === "SELF_ONLY" ? "" : variant.privacyLevel)}</select></label>
+        <label class="check-row"><input type="checkbox" data-tiktok-your-brand="${escapeHtml(variant.id)}" ${variant.brandOrganicToggle ? "checked" : ""}> <span>Your Brand</span></label>
+        <label class="check-row"><input type="checkbox" data-tiktok-branded-content="${escapeHtml(variant.id)}" ${variant.brandContentToggle ? "checked" : ""}> <span>Branded Content</span></label>
+        <label class="check-row"><input type="checkbox" data-tiktok-allow-comment="${escapeHtml(variant.id)}" ${variant.allowComment ? "checked" : ""} ${tiktokCreatorInfo.comment_disabled ? "disabled" : ""}> <span>Allow Comment</span></label>
+        <label class="check-row"><input type="checkbox" data-tiktok-allow-duet="${escapeHtml(variant.id)}" ${variant.allowDuet ? "checked" : ""} ${tiktokCreatorInfo.duet_disabled ? "disabled" : ""}> <span>Allow Duet</span></label>
+        <label class="check-row"><input type="checkbox" data-tiktok-allow-stitch="${escapeHtml(variant.id)}" ${variant.allowStitch ? "checked" : ""} ${tiktokCreatorInfo.stitch_disabled ? "disabled" : ""}> <span>Allow Stitch</span></label>
+        <p class="notice">By posting, you agree to TikTok's Music Usage Confirmation${branded ? " and Branded Content Policy" : ""}.</p>
+      </div>`;
+    }
+
+    function readTikTokQuickPostChoices() {
+      return {
+        privacyLevel: clean($("#quickPostTikTokPrivacySelect")?.value || ""),
+        brandOrganicToggle: Boolean($("#quickPostTikTokYourBrand")?.checked),
+        brandContentToggle: Boolean($("#quickPostTikTokBrandedContent")?.checked),
+        allowComment: Boolean($("#quickPostTikTokAllowComment")?.checked) && !$("#quickPostTikTokAllowComment")?.disabled,
+        allowDuet: Boolean($("#quickPostTikTokAllowDuet")?.checked) && !$("#quickPostTikTokAllowDuet")?.disabled,
+        allowStitch: Boolean($("#quickPostTikTokAllowStitch")?.checked) && !$("#quickPostTikTokAllowStitch")?.disabled,
+        musicUsageConfirmed: true,
+        maxVideoPostDurationSec: Number(tiktokCreatorInfo.max_video_post_duration_sec || 0) || undefined
+      };
+    }
+
+    function syncTikTokCommercialLockout() {
+      const branded = Boolean($("#quickPostTikTokBrandedContent")?.checked);
+      const privacy = $("#quickPostTikTokPrivacySelect");
+      const declaration = $("#quickPostTikTokDeclaration");
+      if (privacy) {
+        [...privacy.options].forEach(option => {
+          if (option.value === "SELF_ONLY") option.disabled = branded;
+        });
+        if (branded && privacy.value === "SELF_ONLY") privacy.value = "";
+      }
+      if (declaration) {
+        declaration.textContent = branded
+          ? "By posting, you agree to TikTok's Music Usage Confirmation and Branded Content Policy."
+          : "By posting, you agree to TikTok's Music Usage Confirmation.";
+      }
+    }
+
     async function refreshTikTokPrivacySelectors() {
       const select = $("#quickPostTikTokPrivacySelect");
       try {
         const response = await authedFetch("/api/tiktok/creator-info");
         const payload = await response.json().catch(() => ({}));
-        const options = payload?.creator?.privacy_level_options || payload?.privacy_level_options || [];
+        tiktokCreatorInfo = payload?.creator || payload || {};
+        const options = tiktokCreatorInfo.privacy_level_options || payload?.privacy_level_options || [];
         if (Array.isArray(options) && options.length) {
           tiktokPrivacyLevelOptions = options.filter(value => TIKTOK_PRIVACY_LABELS[value]);
         }
+        const creatorNode = $("#quickPostTikTokCreator");
+        if (creatorNode) {
+          const nickname = tiktokCreatorInfo.creator_nickname || tiktokCreatorInfo.creator_username || "Connected TikTok creator";
+          const duration = tiktokCreatorInfo.max_video_post_duration_sec ? ` Maximum video length: ${tiktokCreatorInfo.max_video_post_duration_sec} seconds.` : "";
+          creatorNode.textContent = `${nickname}.${duration}`;
+        }
+        const comment = $("#quickPostTikTokAllowComment");
+        const duet = $("#quickPostTikTokAllowDuet");
+        const stitch = $("#quickPostTikTokAllowStitch");
+        if (comment) { comment.disabled = Boolean(tiktokCreatorInfo.comment_disabled); if (comment.disabled) comment.checked = false; }
+        if (duet) { duet.disabled = Boolean(tiktokCreatorInfo.duet_disabled); if (duet.disabled) duet.checked = false; }
+        if (stitch) { stitch.disabled = Boolean(tiktokCreatorInfo.stitch_disabled); if (stitch.disabled) stitch.checked = false; }
+        syncTikTokCommercialLockout();
       } catch {
         // Keep the last known TikTok privacy options if creator info is unavailable.
       }
@@ -17521,6 +17660,9 @@
     $("#reconfigureWorkspaceHelp").addEventListener("click", reconfigureWorkspace);
     $("#saveWorkspaceFeatures").addEventListener("click", saveWorkspaceFeatures);
     $("#logoutButton").addEventListener("click", logoutUser);
+    $("#quickPostTikTokBrandedContent")?.addEventListener("change", syncTikTokCommercialLockout);
+    $("#saveYoutubeAiConsent")?.addEventListener("click", saveYoutubeAiConsent);
+    $("#deleteAccountButton")?.addEventListener("click", deleteMyAccount);
     $("#compileAnalytics").addEventListener("click", compileAnalytics);
     $("#refreshAutomation").addEventListener("click", refreshMetaState);
     $("#loadElevenlabsCatalog").addEventListener("click", loadElevenlabsCatalog);

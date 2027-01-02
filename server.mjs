@@ -59,8 +59,27 @@ import {
   mapMetaCommentToResponseEvent,
   mergeLocalResponseEvents,
   mergeProviderLiveMetrics,
+  tiktokDirectPostChoices,
   tiktokPrivacyChoice
 } from "./audience-signal-helpers.mjs";
+import {
+  dataDeletionBody,
+  privacyPolicyBody,
+  termsOfServiceBody
+} from "./legal-pages.mjs";
+import {
+  excludePlatformsFromCueEngineInput,
+  META_FAMILY_PLATFORMS,
+  purgeModelPlatformData,
+  X_PLATFORMS,
+  YOUTUBE_PLATFORMS,
+  youtubeAiConsentGranted
+} from "./compliance-purge.mjs";
+import {
+  purgeExpiredLocalAudienceData,
+  purgeExpiredSupabaseAudienceRows,
+  youtubeAccountNeedsRevalidation
+} from "./compliance-retention.mjs";
 import {
   requireWorkspaceManagementAccess as authorizeWorkspaceManagement
 } from "./workspace-management-authorization.mjs";
@@ -9428,6 +9447,7 @@ const sessionApiPaths = new Set([
   "/api/auth/device/heartbeat",
   "/api/auth/entitlement",
   "/api/auth/logout",
+  "/api/account/delete",
   "/api/auth/session",
   "/api/billing/checkout",
   "/api/billing/portal",
@@ -11738,15 +11758,223 @@ function disconnectMatchingMetaSignedRequestAccounts(model, metaUserId, source, 
   }
 }
 
+function hashMetaDeletionSubject(metaUserId = "") {
+  return crypto
+    .createHmac("sha256", authSessionSecret || oauthTokenEncryptionKeyMaterial())
+    .update(`meta-deletion:${String(metaUserId || "")}`)
+    .digest("hex");
+}
+
+function findMetaDeletionRecord(model = {}, code = "") {
+  return (model.metaDeletionRequests || []).find(item => item.confirmationCode === code) || null;
+}
+
+async function deleteSupabaseRows(pathname) {
+  if (!supabaseEnabled) return { ok: true, skipped: true };
+  await optionalSupabaseRequest(pathname, {
+    method: "DELETE",
+    headers: { Prefer: "return=minimal" }
+  });
+  return { ok: true };
+}
+
+async function purgeSupabasePlatformRows(user = {}, platforms = []) {
+  const workspaceId = workspaceModelIdForUser(user);
+  const ownerUserId = supabaseUserIdForUser(user);
+  if (!supabaseEnabled || !workspaceId || !ownerUserId || !platforms.length) return { ok: false, skipped: true };
+  for (const platform of platforms) {
+    await clearNormalizedProviderRowsForPlatform(user, platform);
+    await deleteSupabaseRows(`/response_events?workspace_id=eq.${encodeURIComponent(workspaceId)}&user_id=eq.${encodeURIComponent(ownerUserId)}&platform=eq.${encodeURIComponent(platform)}`);
+    await deleteSupabaseRows(`/response_events?workspace_id=eq.${encodeURIComponent(workspaceId)}&user_id=eq.${encodeURIComponent(ownerUserId)}&provider=eq.${encodeURIComponent(platform)}`);
+  }
+  if (platforms.some(platform => META_FAMILY_PLATFORMS.includes(platform) || platform === "youtube")) {
+    await deleteSupabaseRows(`/audience_briefs?workspace_id=eq.${encodeURIComponent(workspaceId)}&user_id=eq.${encodeURIComponent(ownerUserId)}`);
+  }
+  return { ok: true };
+}
+
+async function revokeGoogleOAuthToken(token = "") {
+  const value = String(token || "").trim();
+  if (!value) return { ok: false, skipped: true };
+  try {
+    const response = await fetch("https://oauth2.googleapis.com/revoke", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+      body: new URLSearchParams({ token: value }).toString(),
+      signal: AbortSignal.timeout(5000)
+    });
+    return { ok: response.ok || response.status === 400, status: response.status };
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error).slice(0, 200) };
+  }
+}
+
+async function revokeYouTubeAccountTokens(account = {}) {
+  const refresh = refreshTokenForYouTubeAccount(account);
+  const access = tokenForYouTubeAccount(account);
+  const results = [];
+  if (refresh) results.push(await revokeGoogleOAuthToken(refresh));
+  else if (access) results.push(await revokeGoogleOAuthToken(access));
+  return results;
+}
+
+async function purgeWorkspacePlatformData(model, user, platforms = []) {
+  purgeModelPlatformData(model, platforms);
+  if (user) await purgeSupabasePlatformRows(user, platforms);
+}
+
+async function deleteSupabaseAuthUser(user = {}) {
+  const userId = supabaseUserIdForUser(user);
+  if (!supabaseEnabled || !supabaseServiceKey || !userId) return { ok: true, skipped: true };
+  try {
+    const response = await fetch(`${supabaseUrl}/auth/v1/admin/users/${encodeURIComponent(userId)}`, {
+      method: "DELETE",
+      headers: supabaseHeaders(),
+      signal: AbortSignal.timeout(8000)
+    });
+    return { ok: response.ok || response.status === 404, status: response.status };
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error).slice(0, 200) };
+  }
+}
+
+async function deleteSignedInAccount(sharedModel, session) {
+  const user = session.user;
+  const model = await modelForSession(session, sharedModel);
+  for (const account of model.connectedAccounts || []) {
+    if (account.platform === "youtube" || account.oauthProvider === "youtube" || account.oauthProvider === "google") {
+      await revokeYouTubeAccountTokens(account);
+    }
+  }
+  const platforms = [...new Set((model.connectedAccounts || []).map(account => account.platform).filter(Boolean))];
+  for (const platform of platforms) {
+    await purgeWorkspacePlatformData(model, user, [platform]);
+    if (user) await clearNormalizedProviderRowsForPlatform(user, platform).catch(() => null);
+  }
+  model.connectedAccounts = [];
+  model.responseEvents = [];
+  model.providerLiveMetrics = [];
+  model.responses = [];
+  model.metaWebhookEvents = [];
+  model.audienceIntelligence = null;
+  model.campaigns = [];
+  model.quickPosts = [];
+  model.mediaAssets = [];
+  model.publishQueue = [];
+  if (session.device) {
+    session.device.revokedAt = new Date().toISOString();
+    session.device.trusted = false;
+  }
+  const workspaceId = workspaceIdForUser(user);
+  const deletedAt = new Date().toISOString();
+  const anonymize = record => {
+    if (!record || String(record.id) !== String(user.id)) return record;
+    return {
+      ...record,
+      email: `deleted-${hashMetaDeletionSubject(record.email || record.id)}@deleted.invalid`,
+      name: "Deleted account",
+      passwordHash: "",
+      deletedAt,
+      entitlement: { active: false, source: "deleted" }
+    };
+  };
+  const revokeSessions = list => (list || []).map(device =>
+    String(device.userId || "") === String(user.id) ? { ...device, revokedAt: deletedAt, trusted: false } : device
+  );
+  sharedModel.deviceSessions = revokeSessions(sharedModel.deviceSessions);
+  model.deviceSessions = revokeSessions(model.deviceSessions || sharedModel.deviceSessions);
+  sharedModel.authUsers = (sharedModel.authUsers || []).map(anonymize);
+  model.authUsers = (model.authUsers || sharedModel.authUsers || []).map(anonymize);
+  const context = requestModelContext.getStore();
+  if (context) context.localActor = user;
+  await saveModelForUser(model, user);
+  if (!localWorkspacePersistence) await saveModel(sharedModel);
+
+  const supabaseWorkspaceId = workspaceModelIdForUser(user);
+  const supabaseOwnerId = supabaseUserIdForUser(user);
+  if (supabaseEnabled && supabaseWorkspaceId && supabaseOwnerId) {
+    await deleteSupabaseRows(`/provider_tokens?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
+    await deleteSupabaseRows(`/connected_accounts?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
+    await deleteSupabaseRows(`/response_events?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
+    await deleteSupabaseRows(`/audience_briefs?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
+    await deleteSupabaseRows(`/media_assets?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
+    await deleteSupabaseRows(`/workspace_models?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
+    await deleteSupabaseRows(`/profiles?id=eq.${encodeURIComponent(supabaseOwnerId)}`);
+    await deleteSupabaseRows(`/workspaces?id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
+    await deleteSupabaseAuthUser(user);
+  }
+  return { workspaceId, platformsPurged: platforms };
+}
+
+async function runComplianceRetentionMaintenance() {
+  const now = new Date();
+  const supabaseResult = await purgeExpiredSupabaseAudienceRows({
+    request: (pathname, options = {}) => optionalSupabaseRequest(pathname, options),
+    now,
+    enabled: supabaseEnabled
+  });
+  const model = await getModel();
+  const localResult = purgeExpiredLocalAudienceData(model, now.getTime());
+  let youtubeChecked = 0;
+  let youtubePurged = 0;
+  for (const account of model.connectedAccounts || []) {
+    if (!youtubeAccountNeedsRevalidation(account, now.getTime())) continue;
+    youtubeChecked += 1;
+    if (!googleClientId || !googleClientSecret) {
+      account.youtubeTokenValidatedAt = now.toISOString();
+      continue;
+    }
+    try {
+      await refreshYouTubeAccount(model, account, null);
+      account.youtubeTokenValidatedAt = now.toISOString();
+    } catch (error) {
+      if (/invalid_grant|revoked|unauthorized|401|403|expired/i.test(String(error?.message || error))) {
+        await revokeYouTubeAccountTokens(account);
+        purgeModelPlatformData(model, YOUTUBE_PLATFORMS);
+        account.status = "not connected";
+        account.connectedAt = null;
+        for (const key of ["credential", "refreshCredential", "token", "accessToken", "refreshToken"]) delete account[key];
+        youtubePurged += 1;
+      }
+    }
+  }
+  const context = requestModelContext.getStore();
+  if (localWorkspacePersistence) {
+    for (const workspace of model.workspaces || []) {
+      const user = authUserById(model, workspace.ownerUserId);
+      if (!user) continue;
+      if (context) context.localActor = user;
+      await saveModelForUser(model, user).catch(() => null);
+    }
+  } else {
+    await saveModel(model).catch(() => null);
+  }
+  return {
+    ok: supabaseResult.ok !== false,
+    skipped: false,
+    supabase: supabaseResult,
+    local: localResult,
+    youtubeChecked,
+    youtubePurged
+  };
+}
+
 async function persistMetaSignedRequestDisconnect(sharedModel, metaUserId, source, mode) {
-  disconnectMatchingMetaSignedRequestAccounts(sharedModel, metaUserId, source, mode);
   const owners = await metaSignedRequestOwnerUsers(sharedModel, metaUserId, source);
+  disconnectMatchingMetaSignedRequestAccounts(sharedModel, metaUserId, source, mode);
+  if (mode === "delete") {
+    purgeModelPlatformData(sharedModel, META_FAMILY_PLATFORMS);
+  }
   const context = requestModelContext.getStore();
   for (const user of owners) {
     if (context) context.localActor = user;
     const workspaceModel = await modelForSession({ user }, sharedModel);
     if (workspaceModel !== sharedModel) {
       disconnectMatchingMetaSignedRequestAccounts(workspaceModel, metaUserId, source, mode);
+    }
+    if (mode === "delete") {
+      await purgeWorkspacePlatformData(workspaceModel, user, META_FAMILY_PLATFORMS);
+      if (workspaceModel !== sharedModel) purgeModelPlatformData(sharedModel, META_FAMILY_PLATFORMS);
     }
     workspaceModel.integrations = workspaceModel.integrations || {};
     workspaceModel.integrations.meta = mode === "delete" ? "User data deletion callback received" : "Meta deauthorization callback received";
@@ -19676,6 +19904,7 @@ async function sessionFromRequest(model, req) {
   if (!device) return null;
   if (device.expiresAt && Date.parse(device.expiresAt) < Date.now()) return null;
   let user = (model.authUsers || []).find(item => String(item.id || "") === String(device.userId || "") || String(item.supabaseUserId || "") === String(device.userId || ""));
+  if (user?.deletedAt) return null;
   if (!user && authMode === "supabase") {
     try {
       const supabaseUser = await getSupabaseAuthUser(token);
@@ -21672,73 +21901,30 @@ function legalPageHtml(title, body, canonicalPath = "/") {
 }
 
 function privacyPolicyHtml() {
-  return legalPageHtml("Privacy Policy — Social Cues", `
-    <h1>Social Cues Privacy Policy</h1>
-    <p><strong>Last updated:</strong> December 25, 2026</p>
-    <p><strong>Website:</strong> <a href="${brandHomeUrl}">${brandDomain}</a></p>
-    <p>Social Cues helps users plan, approve, schedule, and analyze social media campaigns. This policy explains what information Social Cues may collect and how it is used.</p>
-    <h2>Information we collect</h2>
-    <p>Social Cues may collect account connection details you choose to provide, campaign drafts, scheduled content, platform metadata, workspace settings, and basic usage or proof signals needed to operate the app.</p>
-    <h2>Audience comments, messages, and mentions</h2>
-    <p>When you connect supported accounts, Social Cues may read comments, direct messages, mentions, and similar audience conversations so the workspace can show an inbox, a 7-day audience digest, and Signal Score insights. This analysis is used to recommend the next useful action. Social Cues does not sell audience conversation data.</p>
-    <h2>AI briefs and voice generation</h2>
-    <p>Audience intelligence briefs may be generated with OpenAI using a sanitized digest of recent audience language. Campaign voiceovers may be generated with ElevenLabs using the approved script you submit. Provider credentials stay on the server.</p>
-    <h2>Connected platforms</h2>
-    <p>If you connect Facebook, Instagram, Threads, X, YouTube, TikTok, Bluesky, Mastodon, WooCommerce, Shopify, Etsy, or other supported services, Social Cues may request permissions needed to list connected assets, prepare publishing workflows, clip video with OpusClip when you connect that account, and support analytics or account status checks. Social Cues does not sell Meta or other platform data.</p>
-    <h2>How we use information</h2>
-    <p>Information is used to provide Social Cues features, maintain connected accounts, generate and queue approved content, improve campaign workflows, and support security, compliance, and troubleshooting.</p>
-    <h2>Storage and security</h2>
-    <p>Social Cues stores operational app data server-side. Access tokens and account identifiers should be stored only on the server or approved hosting environment, not in browser code.</p>
-    <h2>Sharing</h2>
-    <p>Social Cues only shares information with connected services when needed to perform actions you request, such as account connection, content publishing, clipping, voice generation, or analytics retrieval.</p>
-    <h2>Data deletion</h2>
-    <p>You can disconnect accounts in Social Cues, delete your Social Cues account, or request deletion of Meta-related data. See <a href="/data-deletion">Data deletion</a> for the customer steps. Social Cues also supports Meta's user data deletion callback and returns a confirmation code when a deletion request is received.</p>
-    <h2>Contact</h2>
-    <p>For privacy questions or deletion requests, contact Social Cues at <a href="mailto:${supportEmail}">${supportEmail}</a>.</p>
-  `, "/privacy");
+  return legalPageHtml("Privacy Policy — Social Cues", privacyPolicyBody({
+    supportEmail,
+    brandHomeUrl,
+    brandDomain
+  }), "/privacy");
 }
 
 function termsOfServiceHtml() {
-  return legalPageHtml("Terms of Service — Social Cues", `
-    <h1>Social Cues Terms of Service</h1>
-    <p><strong>Last updated:</strong> December 25, 2026</p>
-    <p><strong>Website:</strong> <a href="${brandHomeUrl}">${brandDomain}</a></p>
-    <p>Social Cues helps users plan, review, schedule, and analyze social media campaigns. By using Social Cues, you agree to use the service only for lawful, authorized, and platform-compliant social media workflows.</p>
-    <h2>Approval-first use</h2>
-    <p>Social Cues is designed to keep people in control. Content generated, queued, embedded, or prepared by the app should be reviewed and approved by an authorized user before publishing or external use.</p>
-    <h2>Connected accounts</h2>
-    <p>You may connect only accounts, Pages, profiles, shops, or other assets that you own or are authorized to manage. You are responsible for maintaining access, permissions, and compliance with each connected platform's terms.</p>
-    <h2>Meta platform use</h2>
-    <p>Facebook, Instagram, Threads, and oEmbed features are used only for the permitted purpose of the granted Meta permissions or features. Public embeds are for front-end views of public content. Publishing, insights, leads, ads, and business asset workflows require the correct assets, permissions, and user approval.</p>
-    <h2>Prohibited use</h2>
-    <p>You may not use Social Cues for spam, fake engagement, deceptive automation, unsupported claims, unauthorized scraping, impersonation, illegal content, or attempts to bypass platform limits or review requirements.</p>
-    <h2>Data and security</h2>
-    <p>Do not enter secrets, passwords, private tokens, or payment data into browser-visible fields unless the app explicitly asks for them through a secure backend flow. Social Cues stores provider token material server-side only.</p>
-    <h2>Availability and changes</h2>
-    <p>Social Cues is an evolving product. Features may change as provider APIs, app review requirements, and platform policies change.</p>
-    <h2>Contact</h2>
-    <p>For terms, access, or account questions, contact Social Cues at <a href="mailto:${supportEmail}">${supportEmail}</a>.</p>
-  `, "/terms");
+  return legalPageHtml("Terms of Service — Social Cues", termsOfServiceBody({
+    supportEmail,
+    brandHomeUrl,
+    brandDomain
+  }), "/terms");
 }
 
-function dataDeletionPageHtml({ status = false, code = "" } = {}) {
+function dataDeletionPageHtml({ status = false, code = "", record = null } = {}) {
   const title = status ? "Data Deletion Status — Social Cues" : "Data Deletion — Social Cues";
-  return legalPageHtml(title, `
-    <h1>${status ? "Data deletion status" : "Delete your Social Cues data"}</h1>
-    <p>Use this page to delete a Social Cues account and the social data stored for connected Meta and other platforms.</p>
-    <h2>Delete data from inside Social Cues</h2>
-    <ol>
-      <li>Sign in and open Accounts.</li>
-      <li>Disconnect each connected Facebook Page, Instagram account, and other social or store account you no longer want Social Cues to use.</li>
-      <li>To delete the Social Cues account itself, email <a href="mailto:${supportEmail}">${supportEmail}</a> from the account email and ask for account deletion.</li>
-    </ol>
-    <h2>Meta data deletion</h2>
-    <p>If you remove Social Cues from Facebook or Instagram, Meta can send a signed deletion request to Social Cues. That callback is processed at <a href="/api/meta/data-deletion">/api/meta/data-deletion</a>. After Meta accepts the request, Social Cues returns a confirmation code and a status URL.</p>
-    ${status ? `<p>Check a confirmation code with <code>/api/meta/data-deletion/status?code=YOUR_CODE</code>${code ? `. Current code: <strong>${escapeHtml(code)}</strong>` : ""}.</p>` : `<p>You can review a confirmation code on <a href="/data-deletion-status">/data-deletion-status</a>.</p>`}
-    <h2>What deletion covers</h2>
-    <p>Deletion removes stored connection tokens, workspace copies of connected-account identifiers, and Meta-related records tied to the deletion request, subject to security logs required to operate the service.</p>
-    <p>Questions: <a href="mailto:${supportEmail}">${supportEmail}</a>.</p>
-  `, status ? "/data-deletion-status" : "/data-deletion");
+  return legalPageHtml(title, dataDeletionBody({
+    supportEmail,
+    status,
+    code,
+    record,
+    escapeHtml
+  }), status ? "/data-deletion-status" : "/data-deletion");
 }
 
 function brandMarkSvg(size = 36) {
@@ -21967,6 +22153,7 @@ function portalPageHtml() {
           <p style="color:var(--muted);margin:0 0 12px">This device is remembered for your Social Cues workspace.</p>
           <button class="btn primary openAppBtn">Open command center</button>
           <button class="btn" id="logoutBtn">Log out this device</button>
+          <button class="btn" id="portalDeleteAccountBtn" type="button">Delete my account</button>
         </div>
       </aside>
     </section>
@@ -22017,7 +22204,7 @@ function portalPageHtml() {
     async function acceptWorkspaceInvite(){const token=pageParams.get("invite");if(!token)return false;const accepted=await api("/api/workspace/invites/accept",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({token})});history.replaceState({},document.title,"/portal?stay=1");$("authNotice").textContent="Workspace invitation accepted.";return Boolean(accepted.accepted)}
     async function refreshPortal(){let entitlement=null;let alphaDiscount=null;let session=null;try{session=await api("/api/auth/session");localStorage.removeItem(legacyTokenKey);renderSignedIn(session);renderDevices(session.devices||[]);entitlement=session.entitlement||null;alphaDiscount=session.alphaDiscount||session.user?.alphaDiscount||null;if(pageParams.get("invite"))await acceptWorkspaceInvite();try{const access=await api("/api/auth/entitlement");entitlement=access.entitlement||entitlement;alphaDiscount=access.alphaDiscount||alphaDiscount}catch{}}catch{}const [authReady,smtp,media]=await Promise.all([fetch("/api/auth/readiness").then(r=>r.json()),fetch("/api/auth/smtp/readiness").then(r=>r.json()),fetch("/api/media/storage/readiness").then(r=>r.json())]);const personalAlerts=(session?.alerts||[]).slice(0,3).map(item=>({label:item.label,status:item.status||"info",detail:item.detail||""}));const securityReady=authReady.emailVerificationRequired&&!authReady.alphaLocalFallback;const recoveryReady=authReady.passwordRecoveryReady&&authReady.loginAlertingReady&&authReady.rateLimitGuarded;const coreAlerts=[{label:"Access",status:entitlement?.active?"full access":"activation unavailable",detail:accessDetail(entitlement,alphaDiscount)},...(alphaDiscount?.eligible?[{label:"Alpha discount",status:"eligible",detail:alphaDiscount.label+" Choose Business, Growth, or Agency; checkout remains unavailable."}]:[]),{label:"Account security",status:securityReady?"ready":"in progress",detail:securityReady?"Verified email and remembered-device protection are active.":"Account protection is being prepared."},{label:"Recovery and alerts",status:recoveryReady?"ready":"in progress",detail:recoveryReady?"Email recovery, login alerts, and request limits are active.":"Email recovery, login alerts, and request limits are being prepared."},{label:"Account email",status:smtp.ready?"ready":"in progress",detail:smtp.ready?"Verification and recovery email delivery is ready.":"Email delivery is being prepared before public signup."},{label:"Checkout",status:"unavailable",detail:"Checkout and billing activation are unavailable."},{label:"Media storage",status:media.ready?"ready":"in progress",detail:media.ready?"Private media storage is ready.":"Private media storage is being prepared."}];renderAlerts(personalAlerts.length?[...personalAlerts,...coreAlerts]:coreAlerts);if(entitlement?.active&&pageParams.get("stay")!=="1")location.replace("/app")}
     async function openApp(){try{await api("/api/auth/session");localStorage.removeItem(legacyTokenKey);location.href="/app"}catch(error){$("authNotice").textContent="Log in again before opening the command center.";setCreateMode(false)}}
-    $("authBox").addEventListener("submit",event=>{event.preventDefault();auth(createMode?"create":"login")});$("loginBtn").addEventListener("click",event=>{if(createMode){event.preventDefault();setCreateMode(false)}});$("createBtn").addEventListener("click",event=>{if(!createMode){event.preventDefault();setCreateMode(true)}});$("resendVerifyBtn").addEventListener("click",resendVerification);$("forgotPasswordBtn").addEventListener("click",()=>openRecoveryBox());$("sendRecoveryBtn").addEventListener("click",requestPasswordRecovery);$("backToLoginBtn").addEventListener("click",()=>setCreateMode(false));document.querySelectorAll(".openAppBtn").forEach(btn=>btn.addEventListener("click",openApp));$("logoutBtn").addEventListener("click",async()=>{await api("/api/auth/logout",{method:"POST"}).catch(()=>{});localStorage.removeItem(legacyTokenKey);location.reload()});$("copyAppLink").addEventListener("click",async()=>{await navigator.clipboard.writeText(location.origin+"/app");alert("App link copied.")});if(hashParams.get("type")==="recovery"&&hashParams.get("access_token")){location.replace("/reset-password"+location.hash)}else{setCreateMode(createMode);if(pageParams.get("verified")==="1"){setCreateMode(false);$("authNotice").textContent="Email verified. Log in with that email and password to open Social Cues."}const inviteCode=pageParams.get("promo")||pageParams.get("code")||"";if(inviteCode)$("promoInput").value=inviteCode.toUpperCase();if(pageParams.get("mode")==="forgot-password"||pageParams.get("mode")==="reset-password")openRecoveryBox("Request a fresh password reset email. The new-password screen opens only from that email link.");refreshPortal()}
+    $("authBox").addEventListener("submit",event=>{event.preventDefault();auth(createMode?"create":"login")});$("loginBtn").addEventListener("click",event=>{if(createMode){event.preventDefault();setCreateMode(false)}});$("createBtn").addEventListener("click",event=>{if(!createMode){event.preventDefault();setCreateMode(true)}});$("resendVerifyBtn").addEventListener("click",resendVerification);$("forgotPasswordBtn").addEventListener("click",()=>openRecoveryBox());$("sendRecoveryBtn").addEventListener("click",requestPasswordRecovery);$("backToLoginBtn").addEventListener("click",()=>setCreateMode(false));document.querySelectorAll(".openAppBtn").forEach(btn=>btn.addEventListener("click",openApp));$("logoutBtn").addEventListener("click",async()=>{await api("/api/auth/logout",{method:"POST"}).catch(()=>{});localStorage.removeItem(legacyTokenKey);location.reload()});$("portalDeleteAccountBtn")?.addEventListener("click",async()=>{if(!confirm("Delete this Social Cues account? Type DELETE in the next prompt to confirm."))return;const typed=prompt("Type DELETE to confirm account deletion.");if(typed!=="DELETE")return;try{await api("/api/account/delete",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({confirm:"DELETE"})});localStorage.removeItem(legacyTokenKey);location.replace("/portal")}catch(error){$("authNotice").textContent=error.message}});$("copyAppLink").addEventListener("click",async()=>{await navigator.clipboard.writeText(location.origin+"/app");alert("App link copied.")});if(hashParams.get("type")==="recovery"&&hashParams.get("access_token")){location.replace("/reset-password"+location.hash)}else{setCreateMode(createMode);if(pageParams.get("verified")==="1"){setCreateMode(false);$("authNotice").textContent="Email verified. Log in with that email and password to open Social Cues."}const inviteCode=pageParams.get("promo")||pageParams.get("code")||"";if(inviteCode)$("promoInput").value=inviteCode.toUpperCase();if(pageParams.get("mode")==="forgot-password"||pageParams.get("mode")==="reset-password")openRecoveryBox("Request a fresh password reset email. The new-password screen opens only from that email link.");refreshPortal()}
   </script>
   <script>
     const billing = { ready: false };
@@ -22249,7 +22436,7 @@ function metaDeauthorizeUri(req) {
 }
 
 function metaDataDeletionStatusUri(code, req) {
-  return `${requestPublicBaseUrl(req, metaPublicAppUrl)}/api/meta/data-deletion/status?code=${encodeURIComponent(code)}`;
+  return `${requestPublicBaseUrl(req, metaPublicAppUrl)}/data-deletion-status?code=${encodeURIComponent(code)}`;
 }
 
 function signedOAuthStatePayload(payload = {}) {
@@ -23389,9 +23576,8 @@ async function clearShopifyProviderTokensForUser(user = {}, shop = "") {
       headers: { Prefer: "return=minimal" }
     });
     await optionalSupabaseRequest(`/connected_accounts?id=in.(${ids.map(id => encodeURIComponent(id)).join(",")})`, {
-      method: "PATCH",
-      headers: { Prefer: "return=minimal" },
-      body: JSON.stringify({ status: "not_connected", connected_at: null, updated_at: new Date().toISOString() })
+      method: "DELETE",
+      headers: { Prefer: "return=minimal" }
     });
   }
   return { ok: true, clearedAccounts: ids.length };
@@ -24899,12 +25085,20 @@ async function submitTikTokHostedMedia(account, input = {}) {
     error.status = privacy.status;
     throw error;
   }
+  const choices = tiktokDirectPostChoices(input, { privacyLevel: privacy.privacyLevel, mode });
+  if (!choices.ok) {
+    const error = new Error(choices.error);
+    error.status = choices.status;
+    throw error;
+  }
   const postInfo = {
     title: caption.slice(0, 2200),
     privacy_level: privacy.privacyLevel || "SELF_ONLY",
-    disable_comment: Boolean(input.disableComment),
-    disable_duet: Boolean(input.disableDuet),
-    disable_stitch: Boolean(input.disableStitch)
+    disable_comment: choices.disableComment,
+    disable_duet: choices.disableDuet,
+    disable_stitch: choices.disableStitch,
+    brand_content_toggle: choices.brandContentToggle,
+    brand_organic_toggle: choices.brandOrganicToggle
   };
   const endpoint = photoUrls.length ? "/v2/post/publish/content/init/" : (mode === "direct" ? "/v2/post/publish/video/init/" : "/v2/post/publish/inbox/video/init/");
   const sourceInfo = photoUrls.length
@@ -25267,7 +25461,24 @@ async function attemptQueuedVariantPublish(model, item, options = {}) {
       const privacy = tiktokPrivacyChoice(item.variant.privacyLevel, { required: mode === "direct" });
       if (!privacy.ok) return publishBlocked("tiktok", item, privacy.error);
       if (!live) return { ok: true, provider: "tiktok", dryRun: true, account: publicAccount(account), wouldSubmit: { caption: textValue, videoUrl, mode, privacyLevel: privacy.privacyLevel || item.variant.privacyLevel || "" }, ...base };
-      const submission = await submitTikTokHostedMedia(account, { caption: textValue, videoUrl, mode, privacyLevel: privacy.privacyLevel, disableComment: item.variant.disableComment, disableDuet: item.variant.disableDuet, disableStitch: item.variant.disableStitch });
+      const submission = await submitTikTokHostedMedia(account, {
+        caption: textValue,
+        videoUrl,
+        mode,
+        live: true,
+        privacyLevel: privacy.privacyLevel,
+        disableComment: item.variant.disableComment,
+        disableDuet: item.variant.disableDuet,
+        disableStitch: item.variant.disableStitch,
+        allowComment: item.variant.allowComment,
+        allowDuet: item.variant.allowDuet,
+        allowStitch: item.variant.allowStitch,
+        brandContentToggle: item.variant.brandContentToggle,
+        brandOrganicToggle: item.variant.brandOrganicToggle,
+        musicUsageConfirmed: item.variant.musicUsageConfirmed,
+        videoDurationSec: item.variant.videoDurationSec,
+        maxVideoPostDurationSec: item.variant.maxVideoPostDurationSec
+      });
       return { ok: true, provider: "tiktok", dryRun: false, submissionOnly: true, account: publicAccount(account), response: submission.response, publishId: submission.publishId, mode, endpoint: submission.endpoint, ...base };
     }
 
@@ -25551,10 +25762,14 @@ async function route(req, res) {
   }
 
   if ((url.pathname === "/data-deletion" || url.pathname === "/data-deletion-status") && req.method === "GET") {
-    return text(res, 200, dataDeletionPageHtml({
-      status: url.pathname === "/data-deletion-status",
-      code: url.searchParams.get("code") || ""
-    }), "text/html; charset=utf-8");
+    const status = url.pathname === "/data-deletion-status";
+    const code = String(url.searchParams.get("code") || "").trim();
+    let record = null;
+    if (status && code) {
+      const model = await getModel();
+      record = (model.metaDeletionRequests || []).find(item => item.confirmationCode === code) || null;
+    }
+    return text(res, 200, dataDeletionPageHtml({ status, code, record }), "text/html; charset=utf-8");
   }
 
   if (url.pathname === "/robots.txt" && (req.method === "GET" || req.method === "HEAD")) {
@@ -27296,8 +27511,7 @@ async function route(req, res) {
     model.integrations = model.integrations || {};
     model.integrations.meta = "Meta deauthorization callback received";
     const context = requestModelContext.getStore();
-    if (context?.localActor) await saveModelForUser(model, context.localActor);
-    else await saveModel(model);
+    if (!context?.localActor) await saveModel(model);
     return json(res, 200, { ok: true });
   }
 
@@ -27336,20 +27550,23 @@ async function route(req, res) {
     const confirmationCode = uid("meta-delete");
     const model = await getModel();
     model.metaDeletionRequests = model.metaDeletionRequests || [];
+    const receivedAt = new Date().toISOString();
     model.metaDeletionRequests.push({
       confirmationCode,
-      userId: metaUserId,
+      userIdHash: hashMetaDeletionSubject(metaUserId),
       source: signedRequestSource,
       issuedAt: payload.issued_at || null,
-      receivedAt: new Date().toISOString()
+      receivedAt,
+      completed: true,
+      completedAt: receivedAt,
+      status: "completed"
     });
 
     await persistMetaSignedRequestDisconnect(model, metaUserId, signedRequestSource, "delete");
     model.integrations = model.integrations || {};
     model.integrations.meta = "User data deletion callback received";
     const context = requestModelContext.getStore();
-    if (context?.localActor) await saveModelForUser(model, context.localActor);
-    else await saveModel(model);
+    if (!context?.localActor) await saveModel(model);
 
     return json(res, 200, {
       url: metaDataDeletionStatusUri(confirmationCode),
@@ -27360,13 +27577,14 @@ async function route(req, res) {
   if (url.pathname === "/api/meta/data-deletion/status" && req.method === "GET") {
     const code = url.searchParams.get("code") || "";
     const model = await getModel();
-    const request = (model.metaDeletionRequests || []).find(item => item.confirmationCode === code);
+    const request = findMetaDeletionRecord(model, code);
     if (!request) return json(res, 404, { ok: false, status: "not found" });
     return json(res, 200, {
       ok: true,
-      status: "completed",
+      status: request.status || "completed",
       confirmationCode: request.confirmationCode,
-      receivedAt: request.receivedAt
+      receivedAt: request.receivedAt,
+      completedAt: request.completedAt || request.receivedAt
     });
   }
 
@@ -29401,6 +29619,9 @@ async function route(req, res) {
     const googleBusinessMode = url.searchParams.get("service") === "business";
     const requestedScopes = googleBusinessMode ? googleBusinessScopes : youtubeScopes;
     const oauthLabel = googleBusinessMode ? "Google Business Profile" : "YouTube";
+    if (googleBusinessMode && runtimeMode === "vercel" && process.env.GOOGLE_BUSINESS_API_APPROVED !== "true") {
+      return html(res, 403, `<h1>Google Business Profile is not available yet</h1><p>Google Business Profile requires a separate API access approval. Social Cues keeps <code>business.manage</code> gated until that approval is in place.</p><p><a href="/app">Back to Social Cues</a></p>`);
+    }
     const model = await getModel();
     const session = await oauthStartSession(model, req);
     if (!session?.user) return html(res, 401, `<h1>Sign in required</h1><p>Open Social Cues, sign in, then connect ${escapeHtml(oauthLabel)} from inside the app.</p><p><a href="/app">Back to Social Cues</a></p>`);
@@ -30746,6 +30967,34 @@ async function route(req, res) {
     return json(res, 200, { ok: true, revoked: true });
   }
 
+  if (url.pathname === "/api/workspace/ai-consent" && req.method === "POST") {
+    const input = await bodyJson(req);
+    const sharedModel = await getModel();
+    const session = await hostedWriteRequiresSession(req, sharedModel);
+    if (!session) return json(res, 401, { ok: false, error: "Sign in before changing AI consent." });
+    const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
+    model.settings = { ...(model.settings || {}), youtubeAiConsent: input.youtubeAiConsent === true, openaiAudienceConsent: input.youtubeAiConsent === true };
+    await saveModelForUser(model, session?.user || null);
+    return json(res, 200, {
+      ok: true,
+      youtubeAiConsent: model.settings.youtubeAiConsent === true,
+      disclosure: "YouTube comments and metrics are sent to OpenAI only when this consent is on. Local deterministic cues still work when it is off. X content is never sent to OpenAI."
+    });
+  }
+
+  if (url.pathname === "/api/account/delete" && req.method === "POST") {
+    const input = await bodyJson(req);
+    const sharedModel = await getModel();
+    const session = await sessionFromRequest(sharedModel, req);
+    if (!session?.user) return json(res, 401, { ok: false, error: "Sign in before deleting this account." });
+    if (String(input.confirm || "") !== "DELETE") {
+      return json(res, 400, { ok: false, error: "Confirm account deletion by sending { confirm: \"DELETE\" }." });
+    }
+    const result = await deleteSignedInAccount(sharedModel, session);
+    setCookie(res, expiredSessionCookieValue());
+    return json(res, 200, { ok: true, deleted: true, ...result });
+  }
+
   if (url.pathname === "/api/auth/logout" && req.method === "POST") {
     const model = await getModel();
     const session = await sessionFromRequest(model, req);
@@ -30998,7 +31247,22 @@ async function route(req, res) {
     model[openaiCueSpendKey] = await readAuthoritativeCueSpend(cueEngineWorkspaceKey(session, model), model, session);
     const input = await bodyJson(req).catch(() => ({}));
     const events = await loadCueEngineEvents(model, session);
+    const youtubeConsent = youtubeAiConsentGranted(model);
+    const openaiPlatformsToExclude = [
+      ...(youtubeConsent ? [] : YOUTUBE_PLATFORMS),
+      ...X_PLATFORMS
+    ];
+    const openaiSafe = excludePlatformsFromCueEngineInput({
+      events,
+      liveMetrics: liveTimestampedMetrics(workspaceAnalyticsMetrics(model)),
+      platforms: openaiPlatformsToExclude
+    });
     const context = cueEngineContext(model, events);
+    const openaiContext = cueEngineContext({
+      ...model,
+      providerLiveMetrics: openaiSafe.liveMetrics,
+      analytics: { ...(model.analytics || {}), metrics: openaiSafe.liveMetrics }
+    }, openaiSafe.events);
     const localBrief = () => buildLocalCueEngineBrief({
       model,
       events,
@@ -31071,6 +31335,10 @@ async function route(req, res) {
     if (sparse) {
       return fallbackResponse("sparse_evidence", { aiSkippedReason: "sparse_evidence" });
     }
+    const openaiSparse = isSparseEvidence({ liveMetricCount: openaiContext.liveMetrics.length, responseCount: openaiContext.signal.responseCount });
+    if (openaiSparse) {
+      return fallbackResponse("youtube_ai_consent_required", { aiSkippedReason: youtubeConsent ? "sparse_evidence" : "youtube_ai_consent_required" });
+    }
     if (!openaiApiKey) {
       return fallbackResponse("openai_unconfigured", { aiSkippedReason: "openai_unconfigured" });
     }
@@ -31104,11 +31372,11 @@ async function route(req, res) {
         model: cueModel,
         instructions: "You are the Social Cues Audience Cue Engine. Translate the supplied Signal Score, live timestamped metrics, and sanitized audience voice digest into a concise operator brief. Every claimed signal must name supplied evidence. Never present connection readiness, placeholders, plans, computed capability counts, or raw personal data as audience behavior. When live evidence is sparse, say so, keep confidence low, and recommend measurements instead of inventing conclusions. Each nextMoves item must include actionType, ctaLabel, and prefill so the operator can act in one click.",
         input: JSON.stringify(cueEngineOpenaiInput({
-          profile: context.profile,
-          liveMetrics: context.liveMetrics,
-          digest: context.digest,
-          signal: context.signal,
-          commerceDigest: context.commerceDigest
+          profile: openaiContext.profile,
+          liveMetrics: openaiContext.liveMetrics,
+          digest: openaiContext.digest,
+          signal: openaiContext.signal,
+          commerceDigest: openaiContext.commerceDigest
         }))
       });
       const usageRecord = recordOpenaiUsage(model, session, "audience-brief", generated.result);
@@ -31615,6 +31883,7 @@ async function route(req, res) {
     // so a slow ledger read cannot hold job execution. Failures are logged and
     // never replace the tick result.
     let workerRunMaintenance = { ok: true, skipped: true, reason: "not-run", abandoned: 0, deleted: 0 };
+    let complianceRetention = { ok: true, skipped: true };
     const maintenanceTask = maintainWorkerRuns({
       request: (pathname, options = {}) => optionalSupabaseRequest(pathname, {
         ...options,
@@ -31647,8 +31916,13 @@ async function route(req, res) {
       });
     } finally {
       workerRunMaintenance = await maintenanceTask;
+      complianceRetention = await runComplianceRetentionMaintenance().catch(error => ({
+        ok: false,
+        skipped: true,
+        detail: String(error?.message || error).slice(0, 300)
+      }));
     }
-    return json(res, result.ready ? 200 : 503, { ...result, workerRunMaintenance });
+    return json(res, result.ready ? 200 : 503, { ...result, workerRunMaintenance, complianceRetention });
   }
 
   if (url.pathname === "/api/workers/status" && req.method === "GET") {
@@ -36111,6 +36385,8 @@ async function route(req, res) {
     }
     const privacy = tiktokPrivacyChoice(input.privacyLevel || input.privacy_level, { required: mode === "direct" });
     if (!privacy.ok) return json(res, privacy.status, { ok: false, error: privacy.error });
+    const tiktokChoices = tiktokDirectPostChoices(input, { privacyLevel: privacy.privacyLevel, mode });
+    if (!tiktokChoices.ok) return json(res, tiktokChoices.status, { ok: false, error: tiktokChoices.error });
     if (input.live !== true) {
       return json(res, 200, {
         ok: true,
@@ -36123,7 +36399,11 @@ async function route(req, res) {
           videoUrl: videoUrl || null,
           photoUrls,
           privacyLevel: privacy.privacyLevel || "",
-          commentDisabled: Boolean(input.disableComment)
+          commentDisabled: tiktokChoices.disableComment,
+          duetDisabled: tiktokChoices.disableDuet,
+          stitchDisabled: tiktokChoices.disableStitch,
+          brandContentToggle: tiktokChoices.brandContentToggle,
+          brandOrganicToggle: tiktokChoices.brandOrganicToggle
         },
         liveSubmitRequires: "Send { live: true } only after explicit user approval and TikTok scope review."
       });
@@ -37722,6 +38002,11 @@ async function route(req, res) {
     if (input.status === "not connected" || input.disconnect === true) {
       const matches = model.connectedAccounts.filter(item => item.platform === platform && (!session?.user || ownedByUser(item, session.user.id) || !hasOwnerMarker(item)));
       const clearKeys = ["credential", "refreshCredential", "token", "accessToken", "refreshToken", "oauthCode", "providerAccountId", "tokenType", "tokenExpiresAt", "refreshTokenExpiresAt", "profile", "scopes", "tokenStored", "connected", "needsReconnect", "lastTokenError", "refreshError", "tiktokPublishReceipts", "publicPostId", "postId", "providerPostId", "publishedUrl", "dpopPrivateJwk", "pdsUrl", "authServerIssuer", "tokenEndpoint", "instanceOrigin", "storeUrl", "keyId", "consumerKey", "consumerSecret"];
+      if (platform === "youtube") {
+        for (const item of matches.length ? matches : [account]) {
+          await revokeYouTubeAccountTokens(item);
+        }
+      }
       for (const item of matches.length ? matches : [account]) {
         if (platform === "bluesky") {
           clearBlueskyDpopKey(model, session?.user || {}, item);
@@ -37743,8 +38028,13 @@ async function route(req, res) {
         }
       }
       if ((platform === "bluesky" || platform === "woocommerce") && !localWorkspacePersistence) await saveModel(sharedModel);
-      const cleanup = input.disabled ? clearProviderWorkspaceCache(model, session?.user || null, platform) : null;
-      const normalizedCleanup = (input.disabled || platform === "woocommerce") && session?.user ? await clearNormalizedProviderRowsForPlatform(session.user, platform) : null;
+      const shouldPurgeProviderData = Boolean(input.disabled) || ["youtube", "x", "shopify", "meta", "facebook", "instagram", "threads"].includes(platform);
+      const cleanup = shouldPurgeProviderData ? clearProviderWorkspaceCache(model, session?.user || null, platform) : null;
+      if (shouldPurgeProviderData) {
+        const platforms = platform === "youtube" ? YOUTUBE_PLATFORMS : platform === "x" ? X_PLATFORMS : [platform];
+        await purgeWorkspacePlatformData(model, session?.user || null, platforms);
+      }
+      const normalizedCleanup = (shouldPurgeProviderData || platform === "woocommerce") && session?.user ? await clearNormalizedProviderRowsForPlatform(session.user, platform) : null;
       await saveModelForUser(model, session?.user || null);
       return json(res, 200, { ok: true, account: publicAccount(account), cleanup, normalizedCleanup });
     }
