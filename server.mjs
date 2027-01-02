@@ -7451,18 +7451,55 @@ async function collectProviderLiveMetricsForWorkspace(model, user) {
   return model.providerLiveMetrics;
 }
 
+const COMMERCE_DIGEST_PLATFORMS = ["woocommerce", "etsy", "patreon", "shopify"];
+
+function markProviderCredentialHydrationFailed(model = {}) {
+  if (!model || typeof model !== "object") return;
+  Object.defineProperty(model, "providerCredentialHydrationFailed", {
+    value: true,
+    enumerable: false,
+    configurable: true,
+    writable: true
+  });
+}
+
+function commerceAccountOwnedByUser(account = {}, user = null) {
+  return COMMERCE_DIGEST_PLATFORMS.includes(account.platform)
+    && (!user?.id || ownedByUser(account, user.id));
+}
+
+function commerceAccountNeedsReconnect(account = {}) {
+  return Boolean(
+    account?.needsReconnect
+    || account?.refreshError
+    || account?.lastTokenError
+    || account?.tokenValid === false
+  );
+}
+
+function hasRetainedCommerceAccount(model = {}, user = null) {
+  return (model.connectedAccounts || []).some(account =>
+    commerceAccountOwnedByUser(account, user)
+    && !account?.disabled
+    && (isRealConnectedAccount(account) || commerceAccountNeedsReconnect(account))
+  );
+}
+
 async function collectCommerceDigestForWorkspace(model, user) {
+  if (model?.providerCredentialHydrationFailed) return model.commerceDigest || null;
+  const hasCommerceAccount = (model.connectedAccounts || []).some(account =>
+    commerceAccountOwnedByUser(account, user) && isRealConnectedAccount(account)
+  );
+  if (!hasCommerceAccount) {
+    if (hasRetainedCommerceAccount(model, user)) return model.commerceDigest || null;
+    model.commerceDigest = null;
+    return null;
+  }
   if (commerceDigestIsFresh(model.commerceDigest)) return model.commerceDigest;
   const now = Date.now();
   const after = new Date(now - 14 * 24 * 60 * 60 * 1000).toISOString();
   const sources = { woocommerce: null, etsy: null, patreon: null, shopify: null };
   const outcomes = { woocommerce: "skipped", etsy: "skipped", patreon: "skipped", shopify: "skipped" };
-  const hasCommerceAccount = (model.connectedAccounts || []).some(account =>
-    ["woocommerce", "etsy", "patreon", "shopify"].includes(account.platform)
-    && isRealConnectedAccount(account)
-    && (!user?.id || ownedByUser(account, user.id))
-  );
-  if (!hasCommerceAccount) return model.commerceDigest || null;
 
   const connected = [];
   const woo = (model.connectedAccounts || []).find(account => account.platform === "woocommerce" && isRealConnectedAccount(account) && (!user?.id || ownedByUser(account, user.id)));
@@ -8454,12 +8491,14 @@ async function rehydrateProviderTokenAccounts(model = {}, user = {}) {
   const ownerUserId = supabaseUserIdForUser(user);
   if (!supabaseEnabled || !workspaceId || !ownerUserId) return false;
   const accountRows = await optionalSupabaseRequest(`/connected_accounts?workspace_id=eq.${encodeURIComponent(workspaceId)}&user_id=eq.${encodeURIComponent(ownerUserId)}&select=id,provider,platform,provider_account_id,display_name,handle,status,scopes,connected_at,public_profile&limit=200`);
+  if (accountRows == null) throw new Error("connected_accounts hydration returned no payload.");
   if (!Array.isArray(accountRows) || !accountRows.length) return false;
   const accountIds = accountRows.map(row => row.id).filter(Boolean);
   const tokenRows = accountIds.length
     ? await optionalSupabaseRequest(`/provider_tokens?connected_account_id=in.(${accountIds.map(id => encodeURIComponent(id)).join(",")})&token_kind=eq.oauth&select=connected_account_id,encrypted_token,encrypted_refresh_token,token_type,scopes,expires_at,refresh_expires_at,updated_at&limit=200`)
     : [];
-  const tokensByAccountId = new Map((Array.isArray(tokenRows) ? tokenRows : []).map(row => [row.connected_account_id, row]));
+  if (accountIds.length && !Array.isArray(tokenRows)) throw new Error("provider_tokens hydration returned no payload.");
+  const tokensByAccountId = new Map(tokenRows.map(row => [row.connected_account_id, row]));
   model.connectedAccounts = Array.isArray(model.connectedAccounts) ? model.connectedAccounts : [];
   let changed = false;
   for (const row of accountRows) {
@@ -8842,6 +8881,7 @@ async function supabaseGetWorkspaceModel(user = {}, sharedModel = null) {
     rehydrateBlueskyDpopKeys(model, user);
     rehydrateWooCommerceCredentials(model, user);
   } catch (error) {
+    markProviderCredentialHydrationFailed(model);
     lastPersistence = { driver: "supabase", ok: false, message: `provider token rehydrate failed: ${error.message}` };
     console.warn(JSON.stringify({
       event: "provider_token_rehydrate_failed",
@@ -30912,9 +30952,12 @@ async function route(req, res) {
     const model = session?.user ? await modelForSession(session, sharedModel) : sharedModel;
     if (session?.user) ensureUserWorkspace(model, session.user);
     if (session?.user) {
-      const previousDigestAt = model.commerceDigest?.observedAt || "";
+      const previousDigest = model.commerceDigest || null;
+      const previousDigestAt = previousDigest?.observedAt || "";
       await collectCommerceDigestForWorkspace(model, session.user).catch(() => null);
-      if (model.commerceDigest && model.commerceDigest.observedAt !== previousDigestAt) {
+      const digestCleared = Boolean(previousDigest) && !model.commerceDigest;
+      const digestUpdated = Boolean(model.commerceDigest) && model.commerceDigest.observedAt !== previousDigestAt;
+      if (digestCleared || digestUpdated) {
         await saveModelForUser(model, session.user).catch(() => null);
       }
     }

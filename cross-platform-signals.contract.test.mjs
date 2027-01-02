@@ -3,7 +3,7 @@
 // Run from the repository root: node --test cross-platform-signals.contract.test.mjs
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import crypto from "node:crypto";
+import crypto, { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -34,6 +34,7 @@ import {
   cueEngineOpenaiInput
 } from "./audience-cue-engine.mjs";
 import { generateBlueskyDpopKeyPair } from "./bluesky-oauth.mjs";
+import { stripMastodonHtml } from "./mastodon-oauth.mjs";
 
 const ENCRYPTION_KEY = "cross-platform-signals-encryption-key";
 const SESSION_SECRET = "cross-platform-signals-session-secret";
@@ -189,6 +190,17 @@ globalThis.fetch = async (input, init = {}) => {
   }
   if (target.hostname === "mastodon.social" && target.pathname === "/api/v1/accounts/verify_credentials") {
     return new Response(JSON.stringify({ id: "${MASTODON_ID}", username: "signals", acct: "signals", followers_count: 19, statuses_count: 8 }), { status: 200, headers: { "Content-Type": "application/json" } });
+  }
+  if (target.hostname === "woo-signals.example.test" && target.pathname === "/wp-json/wc/v3/orders") {
+    return new Response(JSON.stringify([{
+      id: 91,
+      number: "91",
+      status: "completed",
+      currency: "USD",
+      total: "55.00",
+      date_created: new Date().toISOString(),
+      line_items: [{ product_id: 21, name: "Reconnect Kit", quantity: 1, total: "55.00" }]
+    }]), { status: 200, headers: { "Content-Type": "application/json" } });
   }
   if (["http:", "https:"].includes(target.protocol) && !loopback.has(target.hostname)) {
     throw new Error("External HTTP request blocked: " + target.href);
@@ -347,6 +359,52 @@ async function readWorkspace(dataDir, workspaceId) {
   return document.workspaces?.[workspaceId]?.content || document;
 }
 
+function canonicalJson(value) {
+  if (value === null || typeof value === "boolean" || typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "number" && Number.isFinite(value)) return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+}
+
+async function writeWorkspaceContent(dataDir, workspaceId, mutator) {
+  const modelPath = path.join(dataDir, "model.json");
+  const document = JSON.parse(await readFile(modelPath, "utf8"));
+  const entry = document.workspaces[workspaceId];
+  mutator(entry.content, document);
+  const contentHash = createHash("sha256").update(canonicalJson(entry.content)).digest("hex");
+  for (const receipt of Object.values(entry.receipts || {})) {
+    if (receipt.revision === entry.revision) receipt.contentHash = contentHash;
+  }
+  await writeFile(modelPath, `${JSON.stringify(document)}\n`);
+}
+
+function staleCommerceDigest(observedAt) {
+  return {
+    windowDays: 7,
+    stores: [{ platform: "woocommerce", currency: "USD", orders7d: 3, revenue7d: 120, prevOrders7d: 1, prevRevenue7d: 40 }],
+    topProducts: [{ platform: "woocommerce", name: "Starter Kit", units: 3, revenue: 120 }],
+    memberships: { activePatrons: 0, newPatrons7d: 0, cancelled7d: 0 },
+    observedAt
+  };
+}
+
+function connectedWooCommerceAccount(session) {
+  return {
+    id: "acct-woo-signals",
+    platform: "woocommerce",
+    oauthProvider: "woocommerce",
+    providerAccountId: "https://woo-signals.example.test",
+    storeUrl: "https://woo-signals.example.test",
+    name: "Signal Woo",
+    status: "connected",
+    connectedAt: new Date().toISOString(),
+    credential: encryptCredential("ck_signalswookey01"),
+    refreshCredential: encryptCredential("cs_signalswoosecret01"),
+    ownerUserId: session.user.id,
+    workspaceId: session.workspace.id
+  };
+}
+
 test("Bluesky and Mastodon notification mapping keeps reply/mention voice and strips HTML", () => {
   const bluesky = mapBlueskyNotifications({
     notifications: [
@@ -368,6 +426,30 @@ test("Bluesky and Mastodon notification mapping keeps reply/mention voice and st
   assert.equal(mastodon.length, 1);
   assert.equal(mastodon[0].body, "Hello there");
   assert.equal(stripHtml("<p>Price?</p>"), "Price?");
+});
+
+test("HTML strippers decode entities without restoring literal tags", () => {
+  assert.equal(stripHtml("Tom &amp; Jerry &quot;sale&quot; &#39;now&#39;"), `Tom & Jerry "sale" 'now'`);
+  assert.equal(stripMastodonHtml("Tom &amp; Jerry &quot;sale&quot; &#39;now&#39;"), `Tom & Jerry "sale" 'now'`);
+  for (const payload of [
+    "&lt;script&gt;alert(1)&lt;/script&gt;",
+    "Hello &lt;img src=x onerror=alert(1)&gt; there",
+    "&#60;script&#62;alert(1)&#60;/script&#62;",
+    "&#x3c;iframe src=javascript:alert(1)&#x3e;",
+    "<p>Need the &lt;script&gt;price&lt;/script&gt;?</p>"
+  ]) {
+    const stripped = stripHtml(payload);
+    const mastodon = stripMastodonHtml(payload);
+    assert.equal(stripped.includes("<"), false, stripped);
+    assert.equal(stripped.includes(">"), false, stripped);
+    assert.equal(/<\/?[a-z]/i.test(stripped), false, stripped);
+    assert.equal(mastodon, stripped);
+  }
+  const encodedNotification = mapMastodonNotifications([
+    { id: "enc-1", type: "mention", account: { id: "9", acct: "fan" }, status: { id: "s-enc", content: "<p>Need &lt;script&gt;alert(1)&lt;/script&gt; help?</p>" } }
+  ]);
+  assert.equal(encodedNotification[0].body.includes("<script"), false);
+  assert.equal(encodedNotification[0].body.includes("<"), false);
 });
 
 test("commerce digest scrubs PII, uses a 7-day window, and builds top-product cues", () => {
@@ -658,6 +740,14 @@ test("Meta Graph errors preserve HTTP status so 429 backoff can run", async () =
   assert.match(collector, /connected\.push\("woocommerce"\)/);
   assert.match(collector, /connected\.push\("etsy"\)/);
   assert.match(collector, /connected\.push\("patreon"\)/);
+  assert.match(collector, /if \(!hasCommerceAccount\) \{/);
+  assert.match(collector, /model\.commerceDigest = null/);
+  assert.match(collector, /hasRetainedCommerceAccount/);
+  assert.match(collector, /providerCredentialHydrationFailed/);
+  assert.doesNotMatch(collector, /if \(!hasCommerceAccount\) return model\.commerceDigest \|\| null;/);
+  const rehydrate = source.slice(source.indexOf("async function supabaseGetWorkspaceModel("), source.indexOf("async function modelForSession("));
+  assert.match(rehydrate, /markProviderCredentialHydrationFailed\(model\)/);
+  assert.match(source, /provider_tokens hydration returned no payload/);
   assert.doesNotMatch(collector, /catch\(\(\) => \(\{ orders: \[\] \}\)\)/);
   assert.doesNotMatch(collector, /sources\.etsy = \{ receipts: \[\] \}/);
 });
@@ -861,6 +951,181 @@ test("local mode persists webhook comments, skips owners and duplicates, and blo
     const allowedBody = await allowedPrivacy.json();
     assert.equal(allowedPrivacy.status, 200, JSON.stringify(allowedBody));
     assert.equal(allowedBody.wouldSubmit.privacyLevel, "PUBLIC_TO_EVERYONE");
+  } finally {
+    await stopChild(app.child);
+    await graph.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("disconnecting every commerce store clears a stale digest while a connected-store outage preserves it", async () => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "cross-platform-commerce-digest-"));
+  const graph = await startGraphMock();
+  let app = await startApp({ dataDir, graphBase: graph.base });
+  try {
+    const session = await signup(app.base, `barton.cory.m+commerce-digest-${Date.now()}@gmail.com`);
+    const headers = { Authorization: `Bearer ${session.session.token}`, "Content-Type": "application/json" };
+    await stopChild(app.child);
+
+    const freshObservedAt = new Date().toISOString();
+    await writeWorkspaceContent(dataDir, session.workspace.id, content => {
+      content.connectedAccounts = (content.connectedAccounts || []).filter(account => !["woocommerce", "etsy", "patreon", "shopify"].includes(account.platform));
+      content.commerceDigest = staleCommerceDigest(freshObservedAt);
+    });
+    app = await startApp({ dataDir, graphBase: graph.base });
+    const clearedScore = await fetch(`${app.base}/api/intelligence/signal-score`, { headers });
+    const clearedBody = await clearedScore.json();
+    assert.equal(clearedScore.status, 200, JSON.stringify(clearedBody) + app.output.text);
+    assert.equal(clearedBody.commerceDigest, null, JSON.stringify(clearedBody.commerceDigest));
+    const afterClear = await readWorkspace(dataDir, session.workspace.id);
+    assert.equal(afterClear.commerceDigest == null, true, JSON.stringify(afterClear.commerceDigest));
+    await stopChild(app.child);
+
+    const staleObservedAt = new Date(Date.now() - 7 * 60 * 60 * 1000).toISOString();
+    await writeWorkspaceContent(dataDir, session.workspace.id, content => {
+      content.connectedAccounts = [{
+        ...connectedWooCommerceAccount(session),
+        providerAccountId: "https://woo-outage.example.test",
+        storeUrl: "https://woo-outage.example.test"
+      }];
+      content.commerceDigest = staleCommerceDigest(staleObservedAt);
+    });
+    app = await startApp({ dataDir, graphBase: graph.base });
+    const preservedScore = await fetch(`${app.base}/api/intelligence/signal-score`, { headers });
+    const preservedBody = await preservedScore.json();
+    assert.equal(preservedScore.status, 200, JSON.stringify(preservedBody) + app.output.text);
+    assert.equal(preservedBody.commerceDigest?.stores?.[0]?.revenue7d, 120);
+    assert.equal(preservedBody.commerceDigest?.topProducts?.[0]?.name, "Starter Kit");
+    assert.equal(preservedBody.commerceDigest?.observedAt, staleObservedAt);
+    const afterOutage = await readWorkspace(dataDir, session.workspace.id);
+    assert.equal(afterOutage.commerceDigest?.stores?.[0]?.revenue7d, 120);
+    assert.equal(afterOutage.commerceDigest?.observedAt, staleObservedAt);
+  } finally {
+    await stopChild(app.child);
+    await graph.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("needsReconnect commerce accounts preserve the prior digest instead of clearing it", async () => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "cross-platform-commerce-reconnect-"));
+  const graph = await startGraphMock();
+  let app = await startApp({ dataDir, graphBase: graph.base });
+  try {
+    const session = await signup(app.base, `barton.cory.m+commerce-reconnect-${Date.now()}@gmail.com`);
+    const headers = { Authorization: `Bearer ${session.session.token}`, "Content-Type": "application/json" };
+    await stopChild(app.child);
+    const staleObservedAt = new Date(Date.now() - 7 * 60 * 60 * 1000).toISOString();
+    await writeWorkspaceContent(dataDir, session.workspace.id, content => {
+      content.connectedAccounts = [
+        {
+          id: "acct-etsy-signals",
+          platform: "etsy",
+          oauthProvider: "etsy",
+          providerAccountId: "123456789",
+          name: "Signal Etsy",
+          status: "not connected",
+          needsReconnect: true,
+          lastTokenError: "Etsy token refresh failed: 503",
+          connectedAt: null,
+          credential: encryptCredential("etsy-access-token"),
+          refreshCredential: encryptCredential("etsy-refresh-token"),
+          ownerUserId: session.user.id,
+          workspaceId: session.workspace.id
+        },
+        {
+          id: "acct-patreon-signals",
+          platform: "patreon",
+          oauthProvider: "patreon",
+          providerAccountId: "patreon-campaign-1",
+          name: "Signal Patreon",
+          status: "not connected",
+          needsReconnect: true,
+          refreshError: "Patreon token refresh failed: 429",
+          connectedAt: null,
+          credential: encryptCredential("patreon-access-token"),
+          refreshCredential: encryptCredential("patreon-refresh-token"),
+          ownerUserId: session.user.id,
+          workspaceId: session.workspace.id
+        }
+      ];
+      content.commerceDigest = staleCommerceDigest(staleObservedAt);
+    });
+    app = await startApp({ dataDir, graphBase: graph.base });
+    const score = await fetch(`${app.base}/api/intelligence/signal-score`, { headers });
+    const body = await score.json();
+    assert.equal(score.status, 200, JSON.stringify(body) + app.output.text);
+    assert.equal(body.commerceDigest?.stores?.[0]?.revenue7d, 120);
+    assert.equal(body.commerceDigest?.topProducts?.[0]?.name, "Starter Kit");
+    assert.equal(body.commerceDigest?.observedAt, staleObservedAt);
+    const stored = await readWorkspace(dataDir, session.workspace.id);
+    assert.equal(stored.commerceDigest?.stores?.[0]?.revenue7d, 120);
+    assert.equal(stored.commerceDigest?.observedAt, staleObservedAt);
+  } finally {
+    await stopChild(app.child);
+    await graph.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("clearing a disconnected digest does not cache emptiness, so reconnecting a store refreshes immediately", async () => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "cross-platform-commerce-reconnect-refresh-"));
+  const graph = await startGraphMock();
+  let app = await startApp({ dataDir, graphBase: graph.base });
+  try {
+    const session = await signup(app.base, `barton.cory.m+commerce-refresh-${Date.now()}@gmail.com`);
+    const headers = { Authorization: `Bearer ${session.session.token}`, "Content-Type": "application/json" };
+    await stopChild(app.child);
+    await writeWorkspaceContent(dataDir, session.workspace.id, content => {
+      content.connectedAccounts = (content.connectedAccounts || []).filter(account => !["woocommerce", "etsy", "patreon", "shopify"].includes(account.platform));
+      content.commerceDigest = staleCommerceDigest(new Date().toISOString());
+    });
+    app = await startApp({ dataDir, graphBase: graph.base });
+    const cleared = await fetch(`${app.base}/api/intelligence/signal-score`, { headers });
+    const clearedBody = await cleared.json();
+    assert.equal(cleared.status, 200, JSON.stringify(clearedBody) + app.output.text);
+    assert.equal(clearedBody.commerceDigest, null);
+    await stopChild(app.child);
+
+    await writeWorkspaceContent(dataDir, session.workspace.id, content => {
+      content.connectedAccounts = [connectedWooCommerceAccount(session)];
+      content.commerceDigest = null;
+    });
+    app = await startApp({ dataDir, graphBase: graph.base });
+    const refreshed = await fetch(`${app.base}/api/intelligence/signal-score`, { headers });
+    const refreshedBody = await refreshed.json();
+    assert.equal(refreshed.status, 200, JSON.stringify(refreshedBody) + app.output.text);
+    assert.equal(refreshedBody.commerceDigest?.stores?.[0]?.platform, "woocommerce");
+    assert.equal(refreshedBody.commerceDigest?.stores?.[0]?.revenue7d, 55);
+    assert.equal(refreshedBody.commerceDigest?.topProducts?.[0]?.name, "Reconnect Kit");
+    assert.equal(Boolean(refreshedBody.commerceDigest?.observedAt), true);
+  } finally {
+    await stopChild(app.child);
+    await graph.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("degraded provider credential hydration preserves the prior commerce digest", async () => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "cross-platform-commerce-hydration-"));
+  const graph = await startGraphMock();
+  let app = await startApp({ dataDir, graphBase: graph.base });
+  try {
+    const session = await signup(app.base, `barton.cory.m+commerce-hydration-${Date.now()}@gmail.com`);
+    const headers = { Authorization: `Bearer ${session.session.token}`, "Content-Type": "application/json" };
+    await stopChild(app.child);
+    const staleObservedAt = new Date(Date.now() - 7 * 60 * 60 * 1000).toISOString();
+    await writeWorkspaceContent(dataDir, session.workspace.id, content => {
+      content.connectedAccounts = [];
+      content.commerceDigest = staleCommerceDigest(staleObservedAt);
+      content.providerCredentialHydrationFailed = true;
+    });
+    app = await startApp({ dataDir, graphBase: graph.base });
+    const score = await fetch(`${app.base}/api/intelligence/signal-score`, { headers });
+    const body = await score.json();
+    assert.equal(score.status, 200, JSON.stringify(body) + app.output.text);
+    assert.equal(body.commerceDigest?.stores?.[0]?.revenue7d, 120);
+    assert.equal(body.commerceDigest?.observedAt, staleObservedAt);
   } finally {
     await stopChild(app.child);
     await graph.close();

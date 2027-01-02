@@ -12,19 +12,36 @@ export const TIKTOK_PRIVACY_LEVELS = Object.freeze([
 export const TIKTOK_PRIVACY_LEVEL_SET = new Set(TIKTOK_PRIVACY_LEVELS);
 export const BLUESKY_VOICE_REASONS = new Set(["reply", "mention", "quote"]);
 
-export function stripHtml(value = "") {
+function decodeHtmlEntities(value = "") {
+  return String(value || "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0*39;/g, "'")
+    .replace(/&apos;/gi, "'")
+    .replace(/&#x0*27;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&#0*60;/g, "<")
+    .replace(/&#0*62;/g, ">")
+    .replace(/&#x0*3c;/gi, "<")
+    .replace(/&#x0*3e;/gi, ">")
+    .replace(/&amp;/gi, "&");
+}
+
+function stripHtmlTags(value = "") {
   return String(value || "")
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<\/p>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .replace(/\s+/g, " ")
-    .trim();
+    .replace(/<[^>]+>/g, " ");
+}
+
+export function stripHtml(value = "") {
+  // Decode before stripping so encoded markup such as &lt;script&gt; cannot
+  // survive as a literal tag after entity expansion. Decode &amp; last so a
+  // once-encoded sequence like &amp;lt; stays plain text rather than a tag.
+  let text = stripHtmlTags(decodeHtmlEntities(value));
+  text = stripHtmlTags(text);
+  return text.replace(/\s+/g, " ").trim();
 }
 
 export function isTikTokPrivacyLevel(value = "") {
