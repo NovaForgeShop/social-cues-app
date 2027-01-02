@@ -13,6 +13,7 @@ import { pathToFileURL } from "node:url";
 import {
   applyRetentionToModel,
   excludePlatformsFromCueEngineInput,
+  platformMatches,
   purgeModelPlatformData,
   youtubeAiConsentGranted
 } from "./compliance-purge.mjs";
@@ -259,6 +260,17 @@ test("purge and retention helpers drop platform rows and expired cache", () => {
   assert.equal(filtered.events.every(item => item.provider === "instagram"), true);
   purgeModelPlatformData(model, ["youtube"]);
   assert.equal(model.responseEvents.some(item => item.provider === "youtube"), false);
+  assert.equal(platformMatches("Social Cues Meta capability matrix", ["x"]), false);
+  assert.equal(platformMatches("X API", ["x"]), true);
+  const xSafe = {
+    responseEvents: [
+      { provider: "x", source: "X API", observedAt: new Date().toISOString() },
+      { provider: "meta", source: "Social Cues Meta capability matrix", observedAt: new Date().toISOString() }
+    ]
+  };
+  purgeModelPlatformData(xSafe, ["x"]);
+  assert.equal(xSafe.responseEvents.length, 1);
+  assert.equal(xSafe.responseEvents[0].source, "Social Cues Meta capability matrix");
   const retained = applyRetentionToModel({
     responseEvents: [
       { provider: "instagram", observedAt: new Date(Date.now() - 40 * 24 * 60 * 60 * 1000).toISOString() },
@@ -541,6 +553,113 @@ test("public legal routes, interactive deletion status, Meta purge, YouTube/X/Sh
     assert.doesNotMatch(serverSource, /shopifyScopes = \[[^\]]*read_orders/);
     assert.match(serverSource, /read_products/);
     assert.match(serverSource, /GOOGLE_BUSINESS_API_APPROVED/);
+    assert.match(appHtml, /syncTikTokVariantCommercialLockout/);
+    assert.match(appHtml, /videoDurationSec/);
+  } finally {
+    await stopChild(app.child);
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("unknown Meta user id does not wipe existing Meta workspace data", async () => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "social-cues-meta-unknown-"));
+  const app = await startApp(dataDir);
+  try {
+    const session = await signup(app.base, `barton.cory.m+meta-unknown-${Date.now()}@gmail.com`);
+    await patchWorkspace(dataDir, session.workspace.id, {
+      connectedAccounts: [{
+        id: "acct-ig-keep",
+        platform: "instagram",
+        oauthProvider: "instagram",
+        status: "connected",
+        providerAccountId: "111222333",
+        instagramUserId: "111222333",
+        credential: encryptCredential("ig-keep-token"),
+        workspaceId: session.workspace.id,
+        ownerUserId: session.user.id
+      }],
+      responseEvents: [{
+        id: "evt-ig-keep",
+        provider: "instagram",
+        platform: "instagram",
+        providerEventId: "keep-1",
+        body: "Keep this comment",
+        observedAt: new Date().toISOString(),
+        workspaceId: session.workspace.id,
+        ownerUserId: session.user.id
+      }]
+    });
+    const deletion = await fetch(`${app.base}/api/meta/data-deletion`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        signed_request: signedMetaRequest({
+          algorithm: "HMAC-SHA256",
+          user_id: "999999999",
+          issued_at: Math.floor(Date.now() / 1000)
+        }, INSTAGRAM_SECRET)
+      })
+    });
+    const deletionBody = await deletion.json();
+    assert.equal(deletion.status, 200, JSON.stringify(deletionBody) + app.output.text);
+    const after = await readDocument(dataDir);
+    const workspace = after.workspaces[session.workspace.id].content;
+    assert.equal((workspace.responseEvents || []).some(item => item.providerEventId === "keep-1"), true);
+    assert.equal((workspace.connectedAccounts || []).some(item => item.providerAccountId === "111222333" && item.status === "connected"), true);
+  } finally {
+    await stopChild(app.child);
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("non-owner account deletion does not destroy the owner workspace", async () => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "social-cues-member-delete-"));
+  const app = await startApp(dataDir);
+  try {
+    const owner = await signup(app.base, `barton.cory.m+owner-delete-${Date.now()}@gmail.com`);
+    const member = await signup(app.base, `barton.cory.m+member-delete-${Date.now()}@gmail.com`);
+    await patchWorkspace(dataDir, owner.workspace.id, {
+      campaigns: [{
+        id: "camp-owner-keep",
+        title: "Owner campaign",
+        brief: "Keep this campaign",
+        workspaceId: owner.workspace.id,
+        ownerUserId: owner.user.id
+      }],
+      connectedAccounts: [{
+        id: "acct-owner-keep",
+        platform: "instagram",
+        oauthProvider: "instagram",
+        status: "connected",
+        providerAccountId: "owner-ig",
+        workspaceId: owner.workspace.id,
+        ownerUserId: owner.user.id
+      }]
+    });
+    const document = await readDocument(dataDir);
+    const memberUser = (document.shared?.authUsers || []).find(user => user.id === member.user.id);
+    assert.ok(memberUser);
+    memberUser.workspaceId = owner.workspace.id;
+    await writeFile(path.join(dataDir, "model.json"), `${JSON.stringify(document)}\n`);
+
+    const deleted = await fetch(`${app.base}/api/account/delete`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${member.session.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ confirm: "DELETE" })
+    });
+    const deletedBody = await deleted.json();
+    assert.equal(deleted.status, 200, JSON.stringify(deletedBody) + app.output.text);
+    assert.equal(deletedBody.ownerDeletion, false);
+
+    const ownerModel = await fetch(`${app.base}/api/model`, {
+      headers: { Authorization: `Bearer ${owner.session.token}` }
+    });
+    const ownerBody = await ownerModel.json();
+    assert.equal(ownerModel.status, 200, JSON.stringify(ownerBody) + app.output.text);
+    const after = await readDocument(dataDir);
+    assert.equal(Boolean(after.workspaces?.[owner.workspace.id]), true);
+    assert.equal((after.workspaces[owner.workspace.id].content.campaigns || []).some(item => item.id === "camp-owner-keep"), true);
+    assert.equal((after.shared?.authUsers || []).some(user => user.id === owner.user.id && !user.deletedAt), true);
   } finally {
     await stopChild(app.child);
     await rm(dataDir, { recursive: true, force: true });

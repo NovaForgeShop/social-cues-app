@@ -11838,72 +11838,131 @@ async function deleteSupabaseAuthUser(user = {}) {
   }
 }
 
+async function callerOwnsWorkspace(user = {}, sharedModel = {}) {
+  const workspaceId = workspaceIdForUser(user);
+  if (supabaseEnabled) {
+    const supabaseWorkspaceId = workspaceModelIdForUser(user);
+    const supabaseOwnerId = supabaseUserIdForUser(user);
+    if (supabaseWorkspaceId && supabaseOwnerId) {
+      const workspaceRows = await optionalSupabaseRequest(`/workspaces?id=eq.${encodeURIComponent(supabaseWorkspaceId)}&select=id,owner_user_id&limit=1`);
+      if (Array.isArray(workspaceRows) && workspaceRows[0] && String(workspaceRows[0].owner_user_id || "") === String(supabaseOwnerId)) {
+        return true;
+      }
+      const memberRows = await optionalSupabaseRequest(`/workspace_members?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}&user_id=eq.${encodeURIComponent(supabaseOwnerId)}&select=role&limit=1`);
+      if (Array.isArray(memberRows) && String(memberRows[0]?.role || "").toLowerCase() === "owner") return true;
+      if (Array.isArray(workspaceRows) && workspaceRows[0]) return false;
+    }
+  }
+  const workspace = (sharedModel.workspaces || []).find(item => String(item.id) === String(workspaceId))
+    || (String(sharedModel.workspace?.id || "") === String(workspaceId) ? sharedModel.workspace : null);
+  return String(workspace?.ownerUserId || "") === String(user.id || "");
+}
+
+function anonymizeDeletedUser(record, user, deletedAt) {
+  if (!record || String(record.id) !== String(user.id)) return record;
+  return {
+    ...record,
+    email: `deleted-${hashMetaDeletionSubject(record.email || record.id)}@deleted.invalid`,
+    name: "Deleted account",
+    passwordHash: "",
+    deletedAt,
+    entitlement: { active: false, source: "deleted" }
+  };
+}
+
 async function deleteSignedInAccount(sharedModel, session) {
   const user = session.user;
+  const ownsWorkspace = await callerOwnsWorkspace(user, sharedModel);
   const model = await modelForSession(session, sharedModel);
-  for (const account of model.connectedAccounts || []) {
+  const ownedAccounts = (model.connectedAccounts || []).filter(account => !account.ownerUserId || String(account.ownerUserId) === String(user.id));
+  for (const account of ownedAccounts) {
     if (account.platform === "youtube" || account.oauthProvider === "youtube" || account.oauthProvider === "google") {
       await revokeYouTubeAccountTokens(account);
     }
   }
-  const platforms = [...new Set((model.connectedAccounts || []).map(account => account.platform).filter(Boolean))];
+  const platforms = [...new Set(ownedAccounts.map(account => account.platform).filter(Boolean))];
   for (const platform of platforms) {
-    await purgeWorkspacePlatformData(model, user, [platform]);
+    if (ownsWorkspace) await purgeWorkspacePlatformData(model, user, [platform]);
     if (user) await clearNormalizedProviderRowsForPlatform(user, platform).catch(() => null);
   }
-  model.connectedAccounts = [];
-  model.responseEvents = [];
-  model.providerLiveMetrics = [];
-  model.responses = [];
-  model.metaWebhookEvents = [];
-  model.audienceIntelligence = null;
-  model.campaigns = [];
-  model.quickPosts = [];
-  model.mediaAssets = [];
-  model.publishQueue = [];
+  if (ownsWorkspace) {
+    model.connectedAccounts = (model.connectedAccounts || []).filter(account => account.ownerUserId && String(account.ownerUserId) !== String(user.id));
+    model.responseEvents = [];
+    model.providerLiveMetrics = [];
+    model.responses = [];
+    model.metaWebhookEvents = [];
+    model.audienceIntelligence = null;
+    model.campaigns = [];
+    model.quickPosts = [];
+    model.mediaAssets = [];
+    model.publishQueue = [];
+  } else {
+    model.connectedAccounts = (model.connectedAccounts || []).filter(account => String(account.ownerUserId || "") !== String(user.id));
+  }
   if (session.device) {
     session.device.revokedAt = new Date().toISOString();
     session.device.trusted = false;
   }
   const workspaceId = workspaceIdForUser(user);
   const deletedAt = new Date().toISOString();
-  const anonymize = record => {
-    if (!record || String(record.id) !== String(user.id)) return record;
-    return {
-      ...record,
-      email: `deleted-${hashMetaDeletionSubject(record.email || record.id)}@deleted.invalid`,
-      name: "Deleted account",
-      passwordHash: "",
-      deletedAt,
-      entitlement: { active: false, source: "deleted" }
-    };
-  };
   const revokeSessions = list => (list || []).map(device =>
     String(device.userId || "") === String(user.id) ? { ...device, revokedAt: deletedAt, trusted: false } : device
   );
   sharedModel.deviceSessions = revokeSessions(sharedModel.deviceSessions);
   model.deviceSessions = revokeSessions(model.deviceSessions || sharedModel.deviceSessions);
-  sharedModel.authUsers = (sharedModel.authUsers || []).map(anonymize);
-  model.authUsers = (model.authUsers || sharedModel.authUsers || []).map(anonymize);
+  sharedModel.authUsers = (sharedModel.authUsers || []).map(record => anonymizeDeletedUser(record, user, deletedAt));
+  model.authUsers = (model.authUsers || sharedModel.authUsers || []).map(record => anonymizeDeletedUser(record, user, deletedAt));
   const context = requestModelContext.getStore();
-  if (context) context.localActor = user;
-  await saveModelForUser(model, user);
-  if (!localWorkspacePersistence) await saveModel(sharedModel);
+  if (ownsWorkspace) {
+    if (context) context.localActor = user;
+    await saveModelForUser(model, user);
+    if (!localWorkspacePersistence) await saveModel(sharedModel);
+  } else if (localWorkspacePersistence) {
+    const owner = (sharedModel.authUsers || []).find(item => String(item.id) === String((sharedModel.workspaces || []).find(workspace => String(workspace.id) === String(workspaceId))?.ownerUserId || ""));
+    if (owner) {
+      if (context) context.localActor = owner;
+      const ownerModel = await modelForSession({ user: owner }, sharedModel);
+      ownerModel.authUsers = sharedModel.authUsers;
+      ownerModel.deviceSessions = sharedModel.deviceSessions;
+      ownerModel.connectedAccounts = (ownerModel.connectedAccounts || []).filter(account => String(account.ownerUserId || "") !== String(user.id));
+      await saveModelForUser(ownerModel, owner);
+    }
+  } else {
+    await saveModel(sharedModel);
+  }
 
   const supabaseWorkspaceId = workspaceModelIdForUser(user);
   const supabaseOwnerId = supabaseUserIdForUser(user);
   if (supabaseEnabled && supabaseWorkspaceId && supabaseOwnerId) {
-    await deleteSupabaseRows(`/provider_tokens?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
-    await deleteSupabaseRows(`/connected_accounts?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
-    await deleteSupabaseRows(`/response_events?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
-    await deleteSupabaseRows(`/audience_briefs?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
-    await deleteSupabaseRows(`/media_assets?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
-    await deleteSupabaseRows(`/workspace_models?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
+    await deleteSupabaseRows(`/provider_tokens?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}&user_id=eq.${encodeURIComponent(supabaseOwnerId)}`);
+    await deleteSupabaseRows(`/connected_accounts?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}&user_id=eq.${encodeURIComponent(supabaseOwnerId)}`);
+    if (ownsWorkspace) {
+      await deleteSupabaseRows(`/provider_tokens?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
+      await deleteSupabaseRows(`/connected_accounts?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
+      await deleteSupabaseRows(`/response_events?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
+      await deleteSupabaseRows(`/audience_briefs?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
+      await deleteSupabaseRows(`/media_assets?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
+      await deleteSupabaseRows(`/workspace_models?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
+      await deleteSupabaseRows(`/workspaces?id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
+    } else {
+      await deleteSupabaseRows(`/workspace_members?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}&user_id=eq.${encodeURIComponent(supabaseOwnerId)}`);
+    }
     await deleteSupabaseRows(`/profiles?id=eq.${encodeURIComponent(supabaseOwnerId)}`);
-    await deleteSupabaseRows(`/workspaces?id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
     await deleteSupabaseAuthUser(user);
   }
-  return { workspaceId, platformsPurged: platforms };
+  return { workspaceId, platformsPurged: platforms, ownerDeletion: ownsWorkspace };
+}
+
+function youtubeTokenRevocationConfirmed(error) {
+  const status = Number(error?.status || error?.statusCode || 0);
+  if (status === 429 || status >= 500) return false;
+  if (status === 401 || status === 403) return true;
+  return /invalid_grant|revoked|unauthorized|\b401\b|\b403\b/i.test(String(error?.message || error));
+}
+
+async function isolatedWorkspaceModelForUser(sharedModel, user) {
+  if (isRegistryOnlyModel(sharedModel)) return workspaceModelForRegistryWrite(sharedModel, user);
+  return modelForSession({ user }, sharedModel);
 }
 
 async function runComplianceRetentionMaintenance() {
@@ -11913,42 +11972,56 @@ async function runComplianceRetentionMaintenance() {
     now,
     enabled: supabaseEnabled
   });
-  const model = await getModel();
-  const localResult = purgeExpiredLocalAudienceData(model, now.getTime());
+  const context = requestModelContext.getStore();
+  let localResult = { responseEvents: 0, xEvents: 0, metaWebhookEvents: 0, responses: 0 };
   let youtubeChecked = 0;
   let youtubePurged = 0;
-  for (const account of model.connectedAccounts || []) {
-    if (!youtubeAccountNeedsRevalidation(account, now.getTime())) continue;
-    youtubeChecked += 1;
-    if (!googleClientId || !googleClientSecret) {
-      account.youtubeTokenValidatedAt = now.toISOString();
-      continue;
-    }
-    try {
-      await refreshYouTubeAccount(model, account, null);
-      account.youtubeTokenValidatedAt = now.toISOString();
-    } catch (error) {
-      if (/invalid_grant|revoked|unauthorized|401|403|expired/i.test(String(error?.message || error))) {
+  const seedModel = await getModel();
+  const users = Array.isArray(seedModel.authUsers) ? seedModel.authUsers.filter(user => user?.id && !user.deletedAt) : [];
+  if (!users.length) {
+    localResult = purgeExpiredLocalAudienceData(seedModel, now.getTime());
+  }
+  for (const user of users) {
+    if (context) context.modelPromise = null;
+    const sharedModel = await getModel();
+    const workspaceModel = await isolatedWorkspaceModelForUser(sharedModel, user);
+    const retention = purgeExpiredLocalAudienceData(workspaceModel, now.getTime());
+    localResult = {
+      responseEvents: localResult.responseEvents + (retention.responseEvents || 0),
+      xEvents: localResult.xEvents + (retention.xEvents || 0),
+      metaWebhookEvents: localResult.metaWebhookEvents + (retention.metaWebhookEvents || 0),
+      responses: localResult.responses + (retention.responses || 0)
+    };
+    let changed = Object.values(retention).some(value => Number(value) > 0);
+    for (const account of workspaceModel.connectedAccounts || []) {
+      if (!youtubeAccountNeedsRevalidation(account, now.getTime())) continue;
+      youtubeChecked += 1;
+      if (!googleClientId || !googleClientSecret) {
+        account.youtubeTokenValidatedAt = now.toISOString();
+        changed = true;
+        continue;
+      }
+      try {
+        await refreshYouTubeAccount(workspaceModel, account, user);
+        account.youtubeTokenValidatedAt = now.toISOString();
+        changed = true;
+      } catch (error) {
+        if (!youtubeTokenRevocationConfirmed(error)) continue;
         await revokeYouTubeAccountTokens(account);
-        purgeModelPlatformData(model, YOUTUBE_PLATFORMS);
+        await purgeWorkspacePlatformData(workspaceModel, user, YOUTUBE_PLATFORMS);
         account.status = "not connected";
         account.connectedAt = null;
         for (const key of ["credential", "refreshCredential", "token", "accessToken", "refreshToken"]) delete account[key];
         youtubePurged += 1;
+        changed = true;
       }
     }
+    if (!changed) continue;
+    if (context) context.localActor = user;
+    await saveModelForUser(workspaceModel, user).catch(() => null);
+    if (context) context.persistenceError = null;
   }
-  const context = requestModelContext.getStore();
-  if (localWorkspacePersistence) {
-    for (const workspace of model.workspaces || []) {
-      const user = authUserById(model, workspace.ownerUserId);
-      if (!user) continue;
-      if (context) context.localActor = user;
-      await saveModelForUser(model, user).catch(() => null);
-    }
-  } else {
-    await saveModel(model).catch(() => null);
-  }
+  if (context) context.persistenceError = null;
   return {
     ok: supabaseResult.ok !== false,
     skipped: false,
@@ -11961,24 +12034,27 @@ async function runComplianceRetentionMaintenance() {
 
 async function persistMetaSignedRequestDisconnect(sharedModel, metaUserId, source, mode) {
   const owners = await metaSignedRequestOwnerUsers(sharedModel, metaUserId, source);
+  const matchedSharedAccount = (sharedModel.connectedAccounts || []).some(account =>
+    accountMatchesMetaSignedRequest(sharedModel, account, metaUserId, source)
+  );
   disconnectMatchingMetaSignedRequestAccounts(sharedModel, metaUserId, source, mode);
-  if (mode === "delete") {
-    purgeModelPlatformData(sharedModel, META_FAMILY_PLATFORMS);
-  }
   const context = requestModelContext.getStore();
   for (const user of owners) {
     if (context) context.localActor = user;
-    const workspaceModel = await modelForSession({ user }, sharedModel);
+    const workspaceModel = await isolatedWorkspaceModelForUser(sharedModel, user);
     if (workspaceModel !== sharedModel) {
       disconnectMatchingMetaSignedRequestAccounts(workspaceModel, metaUserId, source, mode);
     }
     if (mode === "delete") {
       await purgeWorkspacePlatformData(workspaceModel, user, META_FAMILY_PLATFORMS);
-      if (workspaceModel !== sharedModel) purgeModelPlatformData(sharedModel, META_FAMILY_PLATFORMS);
     }
     workspaceModel.integrations = workspaceModel.integrations || {};
     workspaceModel.integrations.meta = mode === "delete" ? "User data deletion callback received" : "Meta deauthorization callback received";
     await saveModelForUser(workspaceModel, user);
+  }
+  const singleTenantLocal = !supabaseEnabled && !localWorkspacePersistence;
+  if (mode === "delete" && owners.length === 0 && matchedSharedAccount && singleTenantLocal) {
+    purgeModelPlatformData(sharedModel, META_FAMILY_PLATFORMS);
   }
 }
 
@@ -27566,7 +27642,17 @@ async function route(req, res) {
     model.integrations = model.integrations || {};
     model.integrations.meta = "User data deletion callback received";
     const context = requestModelContext.getStore();
-    if (!context?.localActor) await saveModel(model);
+    if (!context?.localActor) {
+      const fallbackUser = (model.authUsers || []).find(user => user?.id && !user.deletedAt);
+      if (fallbackUser && localWorkspacePersistence) {
+        context.localActor = fallbackUser;
+        const workspaceModel = await isolatedWorkspaceModelForUser(model, fallbackUser);
+        workspaceModel.metaDeletionRequests = model.metaDeletionRequests;
+        await saveModelForUser(workspaceModel, fallbackUser);
+      } else {
+        await saveModel(model);
+      }
+    }
 
     return json(res, 200, {
       url: metaDataDeletionStatusUri(confirmationCode),
@@ -31337,7 +31423,8 @@ async function route(req, res) {
     }
     const openaiSparse = isSparseEvidence({ liveMetricCount: openaiContext.liveMetrics.length, responseCount: openaiContext.signal.responseCount });
     if (openaiSparse) {
-      return fallbackResponse("youtube_ai_consent_required", { aiSkippedReason: youtubeConsent ? "sparse_evidence" : "youtube_ai_consent_required" });
+      const skipReason = youtubeConsent ? "sparse_evidence" : "youtube_ai_consent_required";
+      return fallbackResponse(skipReason, { aiSkippedReason: skipReason });
     }
     if (!openaiApiKey) {
       return fallbackResponse("openai_unconfigured", { aiSkippedReason: "openai_unconfigured" });
@@ -31921,6 +32008,8 @@ async function route(req, res) {
         skipped: true,
         detail: String(error?.message || error).slice(0, 300)
       }));
+      const context = requestModelContext.getStore();
+      if (context) context.persistenceError = null;
     }
     return json(res, result.ready ? 200 : 503, { ...result, workerRunMaintenance, complianceRetention });
   }

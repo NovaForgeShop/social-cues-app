@@ -17,7 +17,16 @@ export function normalizePlatform(value = "") {
 
 export function platformMatches(value, platforms = []) {
   const normalized = normalizePlatform(value);
-  return platforms.some(platform => normalized === platform || normalized.includes(platform));
+  if (!normalized) return false;
+  return platforms.some(platform => {
+    const token = normalizePlatform(platform);
+    if (!token) return false;
+    return normalized === token
+      || normalized.startsWith(`${token}_`)
+      || normalized.startsWith(`${token}-`)
+      || normalized.startsWith(`${token}:`)
+      || normalized.startsWith(`${token} `);
+  });
 }
 
 export function recordMatchesPlatforms(record = {}, platforms = []) {

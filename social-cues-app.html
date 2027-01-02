@@ -10570,6 +10570,10 @@
         item.variant.allowDuet = Boolean(document.querySelector(`[data-tiktok-allow-duet="${CSS.escape(variantId)}"]`)?.checked);
         item.variant.allowStitch = Boolean(document.querySelector(`[data-tiktok-allow-stitch="${CSS.escape(variantId)}"]`)?.checked);
         item.variant.musicUsageConfirmed = true;
+        const variantVideo = document.querySelector(`[data-approval-variant="${CSS.escape(variantId)}"] video`);
+        const variantDuration = Number(variantVideo?.duration);
+        if (Number.isFinite(variantDuration) && variantDuration > 0) item.variant.videoDurationSec = variantDuration;
+        if (tiktokCreatorInfo.max_video_post_duration_sec) item.variant.maxVideoPostDurationSec = Number(tiktokCreatorInfo.max_video_post_duration_sec);
         if (item.variant.brandContentToggle && item.variant.privacyLevel === "SELF_ONLY") {
           showAppResult("Branded Content visibility", "TikTok does not allow Branded Content with Only me visibility.", "error");
           return;
@@ -11399,6 +11403,12 @@
       </div>`;
     }
 
+    function uploadedTikTokVideoDurationSec() {
+      const preview = document.querySelector("#quickPostTikTokPrivacy video, [data-quick-variant] video, video");
+      const duration = Number(preview?.duration);
+      return Number.isFinite(duration) && duration > 0 ? duration : undefined;
+    }
+
     function readTikTokQuickPostChoices() {
       return {
         privacyLevel: clean($("#quickPostTikTokPrivacySelect")?.value || ""),
@@ -11408,8 +11418,19 @@
         allowDuet: Boolean($("#quickPostTikTokAllowDuet")?.checked) && !$("#quickPostTikTokAllowDuet")?.disabled,
         allowStitch: Boolean($("#quickPostTikTokAllowStitch")?.checked) && !$("#quickPostTikTokAllowStitch")?.disabled,
         musicUsageConfirmed: true,
-        maxVideoPostDurationSec: Number(tiktokCreatorInfo.max_video_post_duration_sec || 0) || undefined
+        maxVideoPostDurationSec: Number(tiktokCreatorInfo.max_video_post_duration_sec || 0) || undefined,
+        videoDurationSec: uploadedTikTokVideoDurationSec()
       };
+    }
+
+    function syncTikTokVariantCommercialLockout(variantId = "") {
+      const branded = Boolean(document.querySelector(`[data-tiktok-branded-content="${CSS.escape(variantId)}"]`)?.checked);
+      const privacy = document.querySelector(`[data-tiktok-privacy="${CSS.escape(variantId)}"]`);
+      if (!privacy) return;
+      [...privacy.options].forEach(option => {
+        if (option.value === "SELF_ONLY") option.disabled = branded;
+      });
+      if (branded && privacy.value === "SELF_ONLY") privacy.value = "";
     }
 
     function syncTikTokCommercialLockout() {
@@ -17661,6 +17682,10 @@
     $("#saveWorkspaceFeatures").addEventListener("click", saveWorkspaceFeatures);
     $("#logoutButton").addEventListener("click", logoutUser);
     $("#quickPostTikTokBrandedContent")?.addEventListener("change", syncTikTokCommercialLockout);
+    document.addEventListener("change", event => {
+      const branded = event.target?.closest?.("[data-tiktok-branded-content]");
+      if (branded) syncTikTokVariantCommercialLockout(branded.getAttribute("data-tiktok-branded-content") || "");
+    });
     $("#saveYoutubeAiConsent")?.addEventListener("click", saveYoutubeAiConsent);
     $("#deleteAccountButton")?.addEventListener("click", deleteMyAccount);
     $("#compileAnalytics").addEventListener("click", compileAnalytics);
