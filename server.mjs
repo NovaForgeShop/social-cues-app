@@ -7772,7 +7772,7 @@ const workspaceScopedCollectionKeys = ["campaigns", "quickPosts", "actions", "pr
 const serverRetainedWorkspaceCollectionKeys = new Set(["mediaAssets", "mediaRenderJobs", "publishQueue", "analyticsSnapshots", "providerStateSnapshots"]);
 const serverOwnedCommentToDmRuntimeKey = "commentToDmRuntime";
 const serverOwnedElevenlabsTtsUsageKey = ELEVENLABS_TTS_USAGE_KEY;
-const sharedRegistryKeys = ["authUsers", "authPromoClaims", "deviceSessions", "oauthStates", "oauthConsumedStates", "heygenOAuthStates", "heygenOAuthClient", "opusclipOAuthStates", "opusclipOAuthClient", "blueskyOAuthStates", "blueskyDpopKeys", "mastodonOAuthStates", "mastodonOAuthClients", "woocommerceOAuthStates", "woocommerceCredentials", "oauthEvents", "metaDeletionRequests", "billing", "integrations"];
+const sharedRegistryKeys = ["authUsers", "authPromoClaims", "deviceSessions", "oauthStates", "oauthConsumedStates", "heygenOAuthStates", "heygenOAuthClient", "opusclipOAuthStates", "opusclipOAuthClient", "blueskyOAuthStates", "blueskyDpopKeys", "mastodonOAuthStates", "mastodonOAuthClients", "woocommerceOAuthStates", "woocommerceCredentials", "oauthEvents", "metaDeletionRequests", "billing", "integrations", "complianceRetentionRanAt"];
 const remoteMcpOAuthRegistryKeys = Object.freeze(["heygenOAuthStates", "heygenOAuthClient", "opusclipOAuthStates", "opusclipOAuthClient", "blueskyOAuthStates", "blueskyDpopKeys", "mastodonOAuthStates", "mastodonOAuthClients", "woocommerceOAuthStates", "woocommerceCredentials"]);
 
 function copyRemoteMcpOAuthRegistryKeys(target = {}, source = {}) {
@@ -11965,8 +11965,88 @@ async function isolatedWorkspaceModelForUser(sharedModel, user) {
   return modelForSession({ user }, sharedModel);
 }
 
+const COMPLIANCE_RETENTION_INTERVAL_MS = 60 * 60 * 1000;
+let complianceRetentionLastRunMs = 0;
+
+function authUserMatchingOwnerId(users = [], ownerUserId = "") {
+  const expected = String(ownerUserId || "");
+  if (!expected) return null;
+  return users.find(user => String(user.id || "") === expected || String(user.supabaseUserId || "") === expected) || null;
+}
+
+async function listHostedWorkspaceOwnerRows() {
+  const rows = [];
+  for (let offset = 0; offset < 20000; offset += 1000) {
+    const page = await optionalSupabaseRequest(`/workspaces?select=id,owner_user_id&order=id.asc&limit=1000&offset=${offset}`);
+    if (!Array.isArray(page) || page.length === 0) break;
+    rows.push(...page);
+    if (page.length < 1000) break;
+  }
+  return rows;
+}
+
+async function complianceRetentionWorkspaceOwners(sharedModel = {}) {
+  const users = (sharedModel.authUsers || []).filter(user => user?.id && !user.deletedAt);
+  const owners = [];
+  const seenWorkspaces = new Set();
+  if (supabaseEnabled) {
+    for (const row of await listHostedWorkspaceOwnerRows()) {
+      const workspaceId = String(row?.id || "");
+      if (!workspaceId || seenWorkspaces.has(workspaceId)) continue;
+      seenWorkspaces.add(workspaceId);
+      const owner = authUserMatchingOwnerId(users, row.owner_user_id);
+      if (owner) owners.push(owner);
+    }
+    return owners;
+  }
+  for (const workspace of sharedModel.workspaces || []) {
+    const workspaceId = String(workspace?.id || "");
+    if (!workspaceId || seenWorkspaces.has(workspaceId)) continue;
+    seenWorkspaces.add(workspaceId);
+    const owner = authUserMatchingOwnerId(users, workspace.ownerUserId);
+    if (owner) owners.push(owner);
+  }
+  return owners;
+}
+
+async function persistComplianceRetentionRanAt(ranAt) {
+  const context = requestModelContext.getStore();
+  if (context) context.modelPromise = null;
+  const sharedModel = await getModel();
+  sharedModel.complianceRetentionRanAt = ranAt;
+  const owners = await complianceRetentionWorkspaceOwners(sharedModel);
+  const owner = owners[0];
+  try {
+    if (owner && localWorkspacePersistence) {
+      if (context) context.localActor = owner;
+      const workspaceModel = await isolatedWorkspaceModelForUser(sharedModel, owner);
+      workspaceModel.complianceRetentionRanAt = ranAt;
+      await saveModelForUser(workspaceModel, owner);
+    } else if (!localWorkspacePersistence) {
+      await saveModel(sharedModel);
+    }
+  } catch {
+    // The in-memory hour guard still prevents a same-process retry storm.
+  }
+  if (context) context.persistenceError = null;
+}
+
 async function runComplianceRetentionMaintenance() {
   const now = new Date();
+  const seedModel = await getModel();
+  const lastRunMs = Math.max(
+    complianceRetentionLastRunMs,
+    Date.parse(seedModel.complianceRetentionRanAt || "") || 0
+  );
+  if (lastRunMs && now.getTime() - lastRunMs < COMPLIANCE_RETENTION_INTERVAL_MS) {
+    return {
+      ok: true,
+      skipped: true,
+      reason: "hourly_throttle",
+      lastRunAt: new Date(lastRunMs).toISOString()
+    };
+  }
+  complianceRetentionLastRunMs = now.getTime();
   const supabaseResult = await purgeExpiredSupabaseAudienceRows({
     request: (pathname, options = {}) => optionalSupabaseRequest(pathname, options),
     now,
@@ -11976,51 +12056,57 @@ async function runComplianceRetentionMaintenance() {
   let localResult = { responseEvents: 0, xEvents: 0, metaWebhookEvents: 0, responses: 0 };
   let youtubeChecked = 0;
   let youtubePurged = 0;
-  const seedModel = await getModel();
-  const users = Array.isArray(seedModel.authUsers) ? seedModel.authUsers.filter(user => user?.id && !user.deletedAt) : [];
-  if (!users.length) {
+  let workspaceFailures = 0;
+  const owners = await complianceRetentionWorkspaceOwners(seedModel);
+  if (!owners.length) {
     localResult = purgeExpiredLocalAudienceData(seedModel, now.getTime());
   }
-  for (const user of users) {
-    if (context) context.modelPromise = null;
-    const sharedModel = await getModel();
-    const workspaceModel = await isolatedWorkspaceModelForUser(sharedModel, user);
-    const retention = purgeExpiredLocalAudienceData(workspaceModel, now.getTime());
-    localResult = {
-      responseEvents: localResult.responseEvents + (retention.responseEvents || 0),
-      xEvents: localResult.xEvents + (retention.xEvents || 0),
-      metaWebhookEvents: localResult.metaWebhookEvents + (retention.metaWebhookEvents || 0),
-      responses: localResult.responses + (retention.responses || 0)
-    };
-    let changed = Object.values(retention).some(value => Number(value) > 0);
-    for (const account of workspaceModel.connectedAccounts || []) {
-      if (!youtubeAccountNeedsRevalidation(account, now.getTime())) continue;
-      youtubeChecked += 1;
-      if (!googleClientId || !googleClientSecret) {
-        account.youtubeTokenValidatedAt = now.toISOString();
-        changed = true;
-        continue;
+  for (const owner of owners) {
+    try {
+      if (context) context.modelPromise = null;
+      const sharedModel = await getModel();
+      const workspaceModel = await isolatedWorkspaceModelForUser(sharedModel, owner);
+      const retention = purgeExpiredLocalAudienceData(workspaceModel, now.getTime());
+      localResult = {
+        responseEvents: localResult.responseEvents + (retention.responseEvents || 0),
+        xEvents: localResult.xEvents + (retention.xEvents || 0),
+        metaWebhookEvents: localResult.metaWebhookEvents + (retention.metaWebhookEvents || 0),
+        responses: localResult.responses + (retention.responses || 0)
+      };
+      let changed = Object.values(retention).some(value => Number(value) > 0);
+      for (const account of workspaceModel.connectedAccounts || []) {
+        if (!youtubeAccountNeedsRevalidation(account, now.getTime())) continue;
+        youtubeChecked += 1;
+        if (!googleClientId || !googleClientSecret) {
+          account.youtubeTokenValidatedAt = now.toISOString();
+          changed = true;
+          continue;
+        }
+        try {
+          await refreshYouTubeAccount(workspaceModel, account, owner);
+          account.youtubeTokenValidatedAt = now.toISOString();
+          changed = true;
+        } catch (error) {
+          if (!youtubeTokenRevocationConfirmed(error)) continue;
+          await revokeYouTubeAccountTokens(account);
+          await purgeWorkspacePlatformData(workspaceModel, owner, YOUTUBE_PLATFORMS);
+          account.status = "not connected";
+          account.connectedAt = null;
+          for (const key of ["credential", "refreshCredential", "token", "accessToken", "refreshToken"]) delete account[key];
+          youtubePurged += 1;
+          changed = true;
+        }
       }
-      try {
-        await refreshYouTubeAccount(workspaceModel, account, user);
-        account.youtubeTokenValidatedAt = now.toISOString();
-        changed = true;
-      } catch (error) {
-        if (!youtubeTokenRevocationConfirmed(error)) continue;
-        await revokeYouTubeAccountTokens(account);
-        await purgeWorkspacePlatformData(workspaceModel, user, YOUTUBE_PLATFORMS);
-        account.status = "not connected";
-        account.connectedAt = null;
-        for (const key of ["credential", "refreshCredential", "token", "accessToken", "refreshToken"]) delete account[key];
-        youtubePurged += 1;
-        changed = true;
-      }
+      if (!changed) continue;
+      if (context) context.localActor = owner;
+      await saveModelForUser(workspaceModel, owner);
+    } catch {
+      workspaceFailures += 1;
+    } finally {
+      if (context) context.persistenceError = null;
     }
-    if (!changed) continue;
-    if (context) context.localActor = user;
-    await saveModelForUser(workspaceModel, user).catch(() => null);
-    if (context) context.persistenceError = null;
   }
+  await persistComplianceRetentionRanAt(now.toISOString());
   if (context) context.persistenceError = null;
   return {
     ok: supabaseResult.ok !== false,
@@ -12028,7 +12114,8 @@ async function runComplianceRetentionMaintenance() {
     supabase: supabaseResult,
     local: localResult,
     youtubeChecked,
-    youtubePurged
+    youtubePurged,
+    workspaceFailures
   };
 }
 

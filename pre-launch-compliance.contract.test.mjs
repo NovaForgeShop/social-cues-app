@@ -665,3 +665,78 @@ test("non-owner account deletion does not destroy the owner workspace", async ()
     await rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test("retention processes each workspace as its owner even when a member is listed first", async () => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "social-cues-retention-owner-"));
+  const app = await startApp(dataDir);
+  try {
+    const owner = await signup(app.base, `barton.cory.m+retention-owner-${Date.now()}@gmail.com`);
+    const member = await signup(app.base, `barton.cory.m+retention-member-${Date.now()}@gmail.com`);
+    await patchWorkspace(dataDir, owner.workspace.id, {
+      campaigns: [{
+        id: "camp-retention-owner",
+        title: "Owner retention campaign",
+        brief: "Keep this campaign",
+        workspaceId: owner.workspace.id,
+        ownerUserId: owner.user.id
+      }],
+      connectedAccounts: [{
+        id: "acct-retention-owner",
+        platform: "instagram",
+        oauthProvider: "instagram",
+        status: "connected",
+        providerAccountId: "owner-retention-ig",
+        workspaceId: owner.workspace.id,
+        ownerUserId: owner.user.id
+      }],
+      responseEvents: [{
+        id: "evt-retention-old",
+        provider: "instagram",
+        platform: "instagram",
+        providerEventId: "retention-old",
+        body: "Expired owner event",
+        observedAt: new Date(Date.now() - 40 * 24 * 60 * 60 * 1000).toISOString(),
+        workspaceId: owner.workspace.id,
+        ownerUserId: owner.user.id
+      }]
+    });
+    const document = await readDocument(dataDir);
+    const memberUser = (document.shared?.authUsers || []).find(user => user.id === member.user.id);
+    const ownerUser = (document.shared?.authUsers || []).find(user => user.id === owner.user.id);
+    assert.ok(memberUser && ownerUser);
+    memberUser.workspaceId = owner.workspace.id;
+    document.shared.authUsers = [memberUser, ownerUser, ...(document.shared.authUsers || []).filter(user => user.id !== member.user.id && user.id !== owner.user.id)];
+    await writeFile(path.join(dataDir, "model.json"), `${JSON.stringify(document)}\n`);
+
+    const cron = await fetch(`${app.base}/api/cron/workers`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const cronBody = await cron.json();
+    assert.equal([200, 503].includes(cron.status), true, JSON.stringify(cronBody) + app.output.text);
+    assert.equal(cronBody.complianceRetention?.skipped, false);
+
+    const after = await readDocument(dataDir);
+    const ownerWorkspace = (after.shared?.workspaces || []).find(workspace => workspace.id === owner.workspace.id);
+    assert.equal(ownerWorkspace?.ownerUserId, owner.user.id);
+    assert.equal((after.workspaces[owner.workspace.id].content.campaigns || []).some(item => item.id === "camp-retention-owner"), true);
+    assert.equal((after.workspaces[owner.workspace.id].content.connectedAccounts || []).some(item => item.id === "acct-retention-owner" && item.status === "connected"), true);
+    assert.equal((after.workspaces[owner.workspace.id].content.responseEvents || []).some(item => item.providerEventId === "retention-old"), false);
+    assert.equal((after.shared?.authUsers || [])[0]?.id, member.user.id);
+    assert.notEqual((after.shared?.authUsers || []).find(user => user.id === member.user.id)?.role, "owner");
+
+    const throttled = await fetch(`${app.base}/api/cron/workers`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const throttledBody = await throttled.json();
+    assert.equal(throttledBody.complianceRetention?.skipped, true);
+    assert.equal(throttledBody.complianceRetention?.reason, "hourly_throttle");
+
+    const serverSource = await readFile(new URL("./server.mjs", import.meta.url), "utf8");
+    const retentionStart = serverSource.indexOf("async function runComplianceRetentionMaintenance(");
+    const retentionEnd = serverSource.indexOf("async function persistMetaSignedRequestDisconnect(", retentionStart);
+    const retentionFn = serverSource.slice(retentionStart, retentionEnd);
+    assert.match(retentionFn, /complianceRetentionWorkspaceOwners/);
+    assert.match(retentionFn, /refreshYouTubeAccount\(workspaceModel, account, owner\)/);
+    assert.match(retentionFn, /saveModelForUser\(workspaceModel, owner\)/);
+    assert.doesNotMatch(retentionFn, /for \(const user of users\)/);
+  } finally {
+    await stopChild(app.child);
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
