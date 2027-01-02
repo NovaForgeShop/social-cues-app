@@ -234,6 +234,28 @@ export function createStripeBillingGateway(options = {}) {
     return subscriptionProjection(payload, environment);
   }
 
+  async function cancelSubscription(input = {}) {
+    const subscriptionId = providerId(input.subscriptionId, "subscription", "subscription_id_invalid");
+    const payload = await stripeRequest(`/v1/subscriptions/${encodeURIComponent(subscriptionId)}`, {
+      method: "DELETE",
+      idempotencyKey: input.idempotencyKey
+    });
+    return subscriptionProjection(payload, environment);
+  }
+
+  async function expireCheckoutSession(input = {}) {
+    const checkoutSessionId = providerId(input.checkoutSessionId, "checkout", "checkout_session_id_invalid");
+    const payload = await stripeRequest(`/v1/checkout/sessions/${encodeURIComponent(checkoutSessionId)}/expire`, {
+      method: "POST",
+      idempotencyKey: input.idempotencyKey
+    });
+    return Object.freeze({
+      environment: providerEnvironment(payload.livemode, environment),
+      checkoutSessionId: providerId(payload.id, "checkout", "checkout_response_invalid"),
+      status: text(payload.status, "checkout_response_invalid", 40).toLowerCase()
+    });
+  }
+
   async function verifyWebhookEvent(input = {}) {
     if (!(input.rawBody instanceof Uint8Array)) fail("webhook_raw_bytes_required", "provider_verification_failure");
     if (input.environment !== environment || input.webhookSecret !== webhookSecret) {
@@ -261,6 +283,8 @@ export function createStripeBillingGateway(options = {}) {
     createCheckoutSession,
     createPortalSession,
     verifyWebhookEvent,
-    retrieveSubscription
+    retrieveSubscription,
+    cancelSubscription,
+    expireCheckoutSession
   });
 }

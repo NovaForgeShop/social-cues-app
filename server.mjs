@@ -109,6 +109,12 @@ import {
   STRIPE_BILLING_RELEASE_STAGE
 } from "./stripe-billing-configuration.mjs";
 import { createStripeBillingApplication } from "./stripe-billing-application.mjs";
+import { createStripeBillingGateway } from "./stripe-billing-gateway.mjs";
+import {
+  AccountDeletionError,
+  isMissingSupabaseRelation,
+  prepareWorkspaceBillingForAccountDeletion
+} from "./account-deletion-billing.mjs";
 import {
   createVizardConnectionService,
   isVizardJsonMediaType,
@@ -6361,6 +6367,60 @@ const stripeBillingApplication = createStripeBillingApplication({
   generateEventId: () => `evt_${crypto.randomBytes(16).toString("hex")}`
 });
 
+const stripeBillingDeletionGateway = stripeBillingConfiguration.internal?.gatewayConfiguration
+  ? createStripeBillingGateway({
+    configuration: stripeBillingConfiguration.internal.gatewayConfiguration,
+    request: stripeBillingGatewayRequest
+  })
+  : null;
+
+async function readWorkspaceStripeRows(pathname) {
+  try {
+    const rows = await supabaseRequest(pathname);
+    return Array.isArray(rows) ? rows : [];
+  } catch (error) {
+    if (isMissingSupabaseRelation(error)) return null;
+    throw error;
+  }
+}
+
+async function prepareOwnedWorkspaceBillingForDeletion(user = {}) {
+  if (!supabaseEnabled) return { skipped: true, reason: "supabase_disabled" };
+  const workspaceId = workspaceModelIdForUser(user);
+  if (!isUuid(workspaceId)) return { skipped: true, reason: "workspace_unhosted" };
+  return prepareWorkspaceBillingForAccountDeletion({
+    workspaceId,
+    configuredEnvironment: stripeBillingConfiguration.mode === "disabled" ? "" : stripeBillingConfiguration.mode,
+    listBindings: id => readWorkspaceStripeRows(`/stripe_billing_bindings?workspace_id=eq.${encodeURIComponent(id)}&select=workspace_id,stripe_environment,stripe_customer_id,stripe_subscription_id,subscription_status`),
+    listCheckoutSessions: id => readWorkspaceStripeRows(`/stripe_checkout_sessions?workspace_id=eq.${encodeURIComponent(id)}&select=workspace_id,stripe_environment,stripe_session_id,lifecycle_status`),
+    retrieveSubscription: stripeBillingDeletionGateway
+      ? input => stripeBillingDeletionGateway.retrieveSubscription(input)
+      : null,
+    cancelSubscription: stripeBillingDeletionGateway
+      ? input => stripeBillingDeletionGateway.cancelSubscription(input)
+      : null,
+    expireCheckoutSession: stripeBillingDeletionGateway
+      ? input => stripeBillingDeletionGateway.expireCheckoutSession(input)
+      : null,
+    releaseBillingRecords: async id => {
+      try {
+        await supabaseRequest("/rpc/social_cues_release_workspace_stripe_billing", {
+          method: "POST",
+          body: JSON.stringify({ p_workspace_id: id })
+        });
+      } catch (error) {
+        if (isMissingSupabaseRelation(error)) {
+          throw new AccountDeletionError(
+            "Account deletion stopped because billing records could not be released.",
+            { status: 409, code: "billing_release_failed" }
+          );
+        }
+        throw error;
+      }
+    }
+  });
+}
+
 function vizardConnectionService() {
   return createVizardConnectionService({
     request: (pathname, options = {}) => supabaseRequest(pathname, {
@@ -11879,6 +11939,7 @@ function anonymizeDeletedUser(record, user, deletedAt) {
 async function deleteSignedInAccount(sharedModel, session) {
   const user = session.user;
   const ownsWorkspace = await callerOwnsWorkspace(user, sharedModel);
+  if (ownsWorkspace) await prepareOwnedWorkspaceBillingForDeletion(user);
   const model = await modelForSession(session, sharedModel);
   const ownedAccounts = (model.connectedAccounts || []).filter(account => !account.ownerUserId || String(account.ownerUserId) === String(user.id));
   for (const account of ownedAccounts) {
@@ -11947,6 +12008,7 @@ async function deleteSignedInAccount(sharedModel, session) {
       await deleteSupabaseRows(`/connected_accounts?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
       await deleteSupabaseRows(`/response_events?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
       await deleteSupabaseRows(`/audience_briefs?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
+      await deleteSupabaseRows(`/heygen_media_jobs?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
       await deleteSupabaseRows(`/media_assets?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
       await deleteSupabaseRows(`/workspace_models?workspace_id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
       await deleteSupabaseRows(`/workspaces?id=eq.${encodeURIComponent(supabaseWorkspaceId)}`);
@@ -31335,7 +31397,15 @@ async function route(req, res) {
     if (String(input.confirm || "") !== "DELETE") {
       return json(res, 400, { ok: false, error: "Confirm account deletion by sending { confirm: \"DELETE\" }." });
     }
-    const result = await deleteSignedInAccount(sharedModel, session);
+    let result;
+    try {
+      result = await deleteSignedInAccount(sharedModel, session);
+    } catch (error) {
+      if (error instanceof AccountDeletionError) {
+        return json(res, error.status, { ok: false, error: error.message, code: error.code });
+      }
+      throw error;
+    }
     setCookie(res, expiredSessionCookieValue());
     return json(res, 200, { ok: true, deleted: true, ...result });
   }

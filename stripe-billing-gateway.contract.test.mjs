@@ -44,12 +44,26 @@ const responses = {
     current_period_end: 1_801_000_000,
     cancel_at_period_end: false,
     items: { data: [{ price: { id: "price_business000001" } }] }
+  },
+  "/v1/checkout/sessions/cs_test_synthetic000001/expire": {
+    id: "cs_test_synthetic000001",
+    livemode: false,
+    status: "expired"
   }
 };
 
 async function request(url, options) {
   calls.push({ url, options });
   const pathname = new URL(url).pathname;
+  if (pathname === "/v1/subscriptions/sub_synthetic000001" && options.method === "DELETE") {
+    return {
+      status: 200,
+      body: JSON.stringify({
+        ...responses["/v1/subscriptions/sub_synthetic000001"],
+        status: "canceled"
+      })
+    };
+  }
   const body = responses[pathname];
   return { status: body ? 200 : 404, body: JSON.stringify(body || { error: { message: "not found" } }) };
 }
@@ -120,6 +134,22 @@ equal(subscription.customerId, "cus_synthetic000001");
 equal(subscription.subscriptionId, "sub_synthetic000001");
 equal(subscription.priceId, "price_business000001");
 equal(subscription.status, "active");
+
+const canceled = await gateway.cancelSubscription({
+  subscriptionId: "sub_synthetic000001",
+  idempotencyKey: "account-deletion:workspace:sub_synthetic000001"
+});
+equal(canceled.status, "canceled");
+equal(canceled.subscriptionId, "sub_synthetic000001");
+const cancelCall = calls.find(call => call.options.method === "DELETE");
+equal(cancelCall.options.headers["Idempotency-Key"], "account-deletion:workspace:sub_synthetic000001");
+
+const expiredCheckout = await gateway.expireCheckoutSession({
+  checkoutSessionId: "cs_test_synthetic000001",
+  idempotencyKey: "account-deletion-checkout:workspace:cs_test_synthetic000001"
+});
+equal(expiredCheckout.status, "expired");
+equal(expiredCheckout.checkoutSessionId, "cs_test_synthetic000001");
 
 const callsBeforeUnsafe = calls.length;
 responses["/v1/billing_portal/sessions"] = { url: "https://example.com/steal" };

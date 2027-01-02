@@ -50,6 +50,7 @@
     "test:heygen-durable-persistence:postgrest": "node heygen-durable-persistence.postgrest.test.mjs",
     "test:workspace-authorization": "node workspace-management-authorization.contract.test.mjs",
     "test:pre-launch-compliance": "node --test pre-launch-compliance.contract.test.mjs",
+    "test:account-deletion-billing": "node account-deletion-billing.contract.test.mjs && node --test account-deletion-stripe.contract.test.mjs",
     "test:e2e": "playwright test",
     "test:tester-loop": "node scripts/run-tester-loop.mjs",
     "test:local-audit": "node scripts/run-tester-loop.mjs tests/social-cues-button-audit.spec.ts tests/social-cues-tester-loop.spec.ts",
