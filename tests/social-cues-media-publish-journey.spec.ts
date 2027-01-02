@@ -1,4 +1,5 @@
 import { expect, test, type Page, type Response, type Route } from '@playwright/test';
+import { fillOptionalOnboardingWebsite } from '../scripts/browser-onboarding-helpers.mjs';
 
 // This journey owns the synthetic upload boundary. A previously installed PWA
 // worker can satisfy the request before Playwright sees it, especially in WebKit.
@@ -104,7 +105,7 @@ async function createIsolatedWorkspace(page: Page, projectName: string): Promise
 
   await expect(page.locator('#onboarding')).toBeVisible();
   await page.locator('#businessNameInput').fill('Media Journey Brand');
-  await page.locator('#websiteInput').fill('https://socialcuesapp.com');
+  await fillOptionalOnboardingWebsite(page, 'https://socialcuesapp.com');
   await page.locator('[data-onboarding-platform][value="facebook"]').check();
   await page.locator('#completeOnboarding').click();
   await expect(page.locator('body')).not.toHaveClass(/onboarding-scene/);
@@ -193,7 +194,9 @@ async function completeOnboardingIfVisible(page: Page) {
     await businessName.fill('Media Journey Brand');
   }
   const website = page.locator('#websiteInput');
-  if (await website.isVisible().catch(() => false)) {
+  if (await page.locator('#onboardingMoreDetails').count()) {
+    await fillOptionalOnboardingWebsite(page, 'https://socialcuesapp.com');
+  } else if (await website.isVisible().catch(() => false)) {
     await website.fill('https://socialcuesapp.com');
   }
   const facebook = page.locator('[data-onboarding-platform][value="facebook"]');

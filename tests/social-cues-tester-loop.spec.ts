@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { fillOptionalOnboardingWebsite } from '../scripts/browser-onboarding-helpers.mjs';
 
 const activePlatforms = ['facebook'];
 
@@ -37,7 +38,7 @@ test('25-step Social Cues tester loop reaches the workstation and checks safe fu
 
   await test.step('02 - portal loads login shell', async () => {
     await page.goto('/portal?stay=1');
-    await expect(page.getByRole('heading', { name: /Manage access before opening the app/i })).toBeVisible();
+    await expect(page.getByRole('heading', { name: /Your workspace starts here/i })).toBeVisible();
     await expect(page.locator('#emailInput')).toBeVisible();
     await expect(page.locator('#passwordInput')).toBeVisible();
   });
@@ -79,7 +80,7 @@ test('25-step Social Cues tester loop reaches the workstation and checks safe fu
 
   await test.step('06 - onboarding creates a focused workspace and returns the app shell', async () => {
     await page.locator('#businessNameInput').fill('Tester Loop Company');
-    await page.locator('#websiteInput').fill('https://socialcuesapp.com');
+    await fillOptionalOnboardingWebsite(page, 'https://socialcuesapp.com');
     await page.locator('[data-onboarding-platform][value="facebook"]').check();
     await page.locator('#completeOnboarding').click();
     await expect(page.locator('body')).not.toHaveClass(/onboarding-scene/);
